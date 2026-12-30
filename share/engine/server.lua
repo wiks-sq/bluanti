@@ -39,6 +39,7 @@ function core.cancel_async_callback(id)
 	return false
 end
 function core.register_async_dofile() return true end
+function core.get_async_threading_capacity() return 1 end
 
 -- Channels between mods here and on clients. Nobody has joined one while no client mods can connect.
 local channel_methods = {}
@@ -134,6 +135,7 @@ end
 -- Events from the engine. The numbers are those in host.blood.
 local events = {}
 events[1] = function(dtime)
+	E.step_clock(dtime)
 	E.uptime = (E.uptime or 0) + dtime
 	core.run_callbacks(core.registered_globalsteps, 0, dtime)
 	local ready = jobs
@@ -146,6 +148,16 @@ events[1] = function(dtime)
 end
 events[2] = function()
 	core.run_callbacks(core.registered_on_shutdown, 0)
+	return E.save_world() and 0 or 1
+end
+events[3] = function()
+	E.chunk_made()
 	return 0
 end
+events[4] = function(_, _, data)
+	local n = E.ffi.cast("const int32_t *", data)
+	for i = 0, #data / 4 - 1, 5 do E.emerged(n[i], n[i + 1], n[i + 2], n[i + 3], n[i + 4]) end
+	return 0
+end
+events[5] = function() return E.save_world() and 0 or 1 end
 E.set_dispatch(function(kind, a, b, data) return events[kind](a, b, data) end)

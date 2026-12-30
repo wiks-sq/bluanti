@@ -82,13 +82,9 @@ pub fn Climate.new() -> Climate { Climate { heat: [], humidity: [], blend: [], c
 
 priv const UNSEEN: (u32, u32) = (1, 0)
 
-priv const HEAT: NoiseParams = NoiseParams { offset: 50.0, scale: 50.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 5349, octaves: 3, persist: 0.5 }
-priv const HUMIDITY: NoiseParams = NoiseParams { offset: 50.0, scale: 50.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 842, octaves: 3, persist: 0.5 }
-priv const HEAT_BLEND: NoiseParams = NoiseParams { offset: 0.0, scale: 1.5, sx: 8.0, sy: 8.0, sz: 8.0, seed: 13, octaves: 2, persist: 1.0 }
-priv const HUMIDITY_BLEND: NoiseParams = NoiseParams { offset: 0.0, scale: 1.5, sx: 8.0, sy: 8.0, sz: 8.0, seed: 90003, octaves: 2, persist: 1.0 }
 
 /// Computes the climate for a chunk whose first node is `lo`. Heights from `lo.y - 1` up to `ny` more can be asked about.
-pub fn Climate.prepare(mut c: Climate, seed: i32, lo: Pos, nx: i32, ny: i32, nz: i32, mut s: Scratch) {
+pub fn Climate.prepare(mut c: Climate, v: V7, seed: i32, lo: Pos, nx: i32, ny: i32, nz: i32, mut s: Scratch) {
     let x0 = lo.x
     let z0 = lo.z
     let n = nx.to_u64() * nz.to_u64()
@@ -106,11 +102,11 @@ pub fn Climate.prepare(mut c: Climate, seed: i32, lo: Pos, nx: i32, ny: i32, nz:
     for _ in 0..ny + 1 { c.spans.push(UNSEEN) }
     let w = nx.to_u64()
     let h = nz.to_u64()
-    map2(HEAT, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.heat)
-    map2(HEAT_BLEND, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.blend)
+    map2(v.heat, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.heat)
+    map2(v.heat_blend, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.blend)
     for i in 0..n { c.heat[i] += c.blend[i] }
-    map2(HUMIDITY, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.humidity)
-    map2(HUMIDITY_BLEND, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.blend)
+    map2(v.humidity, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.humidity)
+    map2(v.humidity_blend, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.blend)
     for i in 0..n { c.humidity[i] += c.blend[i] }
 }
 

@@ -1,20 +1,163 @@
 /// The part of a world that is in memory, as blocks of 16 by 16 by 16 nodes.
 namespace bluanti
 
-pub struct WorldMap { pub blocks: Map<Pos, Block> }
+/// Stands for a block that is not in memory.
+pub const NOWHERE: u32 = 0xffff_ffff
 
-pub fn WorldMap.new() -> WorldMap { WorldMap { blocks: Map.new() } }
+/// The way to each of the six neighbours, in the order Luanti's lighting uses. Direction `5 - d` leads back.
+pub const AROUND: [Pos; 6] = [Pos { x: 1 }, Pos { y: 1 }, Pos { z: 1 }, Pos { z: -1 }, Pos { y: -1 }, Pos { x: -1 }]
+
+/// Blocks in numbered slots. A block stays in its slot, and its nodes at the same address, until it leaves memory.
+pub struct WorldMap {
+    pub blocks: Vec<Block>
+    /// Block position of each slot.
+    pub places: Vec<Pos>
+    /// Slots of the six neighbours, in the order of [[AROUND]].
+    pub near: Vec<[u32; 6]>
+    priv free: Vec<u32>
+    /// A hash table from positions to slots with room for twice the blocks. Lua searches it too; see `world.lua`.
+    pub keys: Vec<u64>
+    pub slots: Vec<u32>
+    pub count: u64
+    /// Changes whenever a block enters or leaves memory.
+    pub version: u32
+    /// Slots filled since [[show]] last told Lua about them.
+    pub fresh: Vec<u32>
+}
+
+pub fn WorldMap.new() -> WorldMap {
+    WorldMap { blocks: [], places: [], near: [], free: [], keys: Vec.filled(1024, 0), slots: Vec.filled(1024, NOWHERE), count: 0, version: 0, fresh: [] }
+}
+
+/// A position as four 16-bit numbers: x, y, z and 1. Empty places in the table hold 0.
+@inline
+@overflow(wrap)
+priv fn key_of(p: Pos) -> u64 {
+    (p.x.cast_unsigned() & 0xffff).to_u64() | (p.y.cast_unsigned() & 0xffff).to_u64() << 16 | (p.z.cast_unsigned() & 0xffff).to_u64() << 32 | 1u64 << 48
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_of(p: Pos) -> u64 {
+    let h = p.x.cast_unsigned() * 73856093 ^ p.y.cast_unsigned() * 19349663 ^ p.z.cast_unsigned() * 83492791
+    (h ^ h >> 15).to_u64()
+}
+
+/// The slot of the block at `p`, or [[NOWHERE]].
+@inline
+@overflow(wrap)
+pub fn WorldMap.find(m: WorldMap, p: Pos) -> u32 {
+    let mask = m.keys.len() - 1
+    let key = key_of(p)
+    let i = hash_of(p) & mask
+    loop {
+        if m.keys[i] == key { return m.slots[i] }
+        if m.keys[i] == 0 { return NOWHERE }
+        i = (i + 1) & mask
+    }
+}
+
+@overflow(wrap)
+priv fn WorldMap.enter(mut m: WorldMap, p: Pos, slot: u32) {
+    let mask = m.keys.len() - 1
+    let i = hash_of(p) & mask
+    while m.keys[i] != 0 { i = (i + 1) & mask }
+    m.keys[i] = key_of(p)
+    m.slots[i] = slot
+}
+
+/// Puts a block where there is none yet and returns its slot.
+@overflow(wrap)
+pub fn WorldMap.insert(mut m: WorldMap, p: Pos, move b: Block) -> u32 {
+    if 2 * (m.count + 1) > m.keys.len() {
+        let old = std.mem.take(mut m.slots)
+        let taken = std.mem.take(mut m.keys)
+        m.keys = Vec.filled(2 * taken.len(), 0)
+        m.slots = Vec.filled(2 * taken.len(), NOWHERE)
+        for i in 0..taken.len() { if taken[i] != 0 { m.enter(m.places[old[i].to_u64()], old[i]) } }
+    }
+    let slot = m.free.pop() ?? NOWHERE
+    if slot == NOWHERE {
+        slot = m.blocks.len().to_u32()
+        m.blocks.push(b)
+        m.places.push(p)
+        m.near.push([NOWHERE; 6])
+    } else {
+        m.blocks[slot.to_u64()] = b
+        m.places[slot.to_u64()] = p
+    }
+    m.enter(p, slot)
+    m.fresh.push(slot)
+    for d in 0..6u64 {
+        let other = m.find(p.plus(AROUND[d]))
+        m.near[slot.to_u64()][d] = other
+        if other != NOWHERE { m.near[other.to_u64()][5 - d] = slot }
+    }
+    m.count += 1
+    m.version += 1
+    slot
+}
+
+/// Takes the block in `slot` out of memory.
+@overflow(wrap)
+pub fn WorldMap.take(mut m: WorldMap, slot: u32) -> Block {
+    let p = m.places[slot.to_u64()]
+    for d in 0..6u64 {
+        let other = m.near[slot.to_u64()][d]
+        if other != NOWHERE { m.near[other.to_u64()][5 - d] = NOWHERE }
+    }
+    let mask = m.keys.len() - 1
+    let hole = hash_of(p) & mask
+    while m.keys[hole] != key_of(p) { hole = (hole + 1) & mask }
+    // Entries behind the hole move up, unless that would put them before the place their hash points to.
+    let i = (hole + 1) & mask
+    while m.keys[i] != 0 {
+        let home = hash_of(m.places[m.slots[i].to_u64()]) & mask
+        if ((i - home) & mask) >= ((i - hole) & mask) {
+            m.keys[hole] = m.keys[i]
+            m.slots[hole] = m.slots[i]
+            hole = i
+        }
+        i = (i + 1) & mask
+    }
+    m.keys[hole] = 0
+    m.slots[hole] = NOWHERE
+    m.free.push(slot)
+    m.count -= 1
+    m.version += 1
+    std.mem.replace(mut m.blocks[slot.to_u64()], Block.empty())
+}
+
+/// Slots of all blocks in memory.
+pub fn WorldMap.all(m: WorldMap) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..m.keys.len() { if m.keys[i] != 0 { out.push(m.slots[i]) } }
+    out
+}
+
+@inline
+pub fn block_of(p: Pos) -> Pos { Pos.at(p.x >> 4, p.y >> 4, p.z >> 4) }
+
+/// Index of a node within its block.
+@inline
+pub fn within(p: Pos) -> u64 { ((p.z & 15) << 8 | (p.y & 15) << 4 | p.x & 15).to_u64() }
+
+@inline
+pub fn node_in(block: Pos, i: u64) -> Pos {
+    Pos.at(block.x * 16 + (i & 15).to_i32(), block.y * 16 + (i >> 4 & 15).to_i32(), block.z * 16 + (i >> 8).to_i32())
+}
 
 /// Copies the blocks under `vol` into it. Missing ones read as [[IGNORE]]. The volume must start and end on block edges.
 @overflow(wrap)
 pub fn WorldMap.read(m: WorldMap, mut vol: Volume) {
     for bz in 0..vol.nz / 16 { for by in 0..vol.ny / 16 { for bx in 0..vol.nx / 16 {
         let p = Pos.at((vol.min.x >> 4) + bx, (vol.min.y >> 4) + by, (vol.min.z >> 4) + bz)
-        let found = m.blocks.get_view(p)
+        let slot = m.find(p)
         let from: u64 = 0
         for z in 0..16i32 { for y in 0..16i32 {
             let at = vol.index(p.x * 16, p.y * 16 + y, p.z * 16 + z)
-            if found is .Some(b) {
+            if slot != NOWHERE {
+                let b: view Block = m.blocks[slot.to_u64()]
                 std.slice.copy_from(mut vol.ids[at..at + 16], b.ids[from..from + 16])
                 std.slice.copy_from(mut vol.light[at..at + 16], b.light[from..from + 16])
                 std.slice.copy_from(mut vol.param2[at..at + 16], b.param2[from..from + 16])
@@ -36,18 +179,19 @@ pub fn WorldMap.write(mut m: WorldMap, vol: Volume) {
     let ez = vol.nz / 16
     for bz in 0..ez { for by in 0..ey { for bx in 0..ex {
         let p = Pos.at((vol.min.x >> 4) + bx, (vol.min.y >> 4) + by, (vol.min.z >> 4) + bz)
-        let b = m.blocks.remove(p) ?? Block.blank()
+        let slot = m.find(p)
+        if slot == NOWHERE { slot = m.insert(p, Block.blank()) }
+        let s = slot.to_u64()
         let from: u64 = 0
         for z in 0..16i32 { for y in 0..16i32 {
             let at = vol.index(p.x * 16, p.y * 16 + y, p.z * 16 + z)
-            std.slice.copy_from(mut b.ids[from..from + 16], vol.ids[at..at + 16])
-            std.slice.copy_from(mut b.light[from..from + 16], vol.light[at..at + 16])
-            std.slice.copy_from(mut b.param2[from..from + 16], vol.param2[at..at + 16])
+            std.slice.copy_from(mut m.blocks[s].ids[from..from + 16], vol.ids[at..at + 16])
+            std.slice.copy_from(mut m.blocks[s].light[from..from + 16], vol.light[at..at + 16])
+            std.slice.copy_from(mut m.blocks[s].param2[from..from + 16], vol.param2[at..at + 16])
             from += 16
         } }
-        b.dirty = true
-        b.edition += 1
-        if bx > 0 && by > 0 && bz > 0 && bx < ex - 1 && by < ey - 1 && bz < ez - 1 { b.generated = true }
-        m.blocks.insert(p, move b)
+        m.blocks[s].dirty = true
+        m.blocks[s].edition += 1
+        if bx > 0 && by > 0 && bz > 0 && bx < ex - 1 && by < ey - 1 && bz < ez - 1 { m.blocks[s].generated = true }
     } } }
 }

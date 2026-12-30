@@ -1,0 +1,457 @@
+/// Light on the running map: what changes when a node does. Follows Luanti's `voxelalgorithms.cpp`.
+///
+/// Every node has two light levels in one byte, 0 to 15: by day in the low half (`bank` 0), at night in the high half
+/// (`bank` 4). Level 15 is direct sunlight, which shines down without fading.
+namespace bluanti
+
+/// Nodes waiting for their light to change, one list per level. An entry holds the slot of the block, the direction
+/// the change came from (6 for none) and the index of the node, from high bits to low.
+pub struct Relight {
+    priv dark: Vec<Vec<u64>>
+    priv bright: Vec<Vec<u64>>
+    /// Columns that sunlight or shadow still travels down, by index within the block; bit 8 is set for sunlight.
+    priv columns: Vec<u64>
+    /// Blocks changed since the caller last emptied the list. Each is listed once.
+    pub touched: Vec<u32>
+}
+
+pub fn Relight.new() -> Relight {
+    let r = Relight { dark: [], bright: [], columns: [], touched: [] }
+    for _ in 0..16u64 {
+        r.dark.push([])
+        r.bright.push([])
+    }
+    r
+}
+
+/// Index steps to a neighbour, by direction, and the bits of the index that tell whether it lies in the next block.
+priv const STEP: [i64; 6] = [1, 16, 256, -256, -16, -1]
+priv const AXIS: [u64; 6] = [15, 240, 3840, 3840, 240, 15]
+priv const EDGE: [u64; 6] = [15, 240, 3840, 0, 0, 0]
+
+/// The slot and index of the neighbour in direction `d`.
+@inline(always)
+@overflow(wrap)
+priv fn WorldMap.step(m: WorldMap, slot: u32, i: u64, d: u64) -> (u32, u64) {
+    if i & AXIS[d] == EDGE[d] { (m.near[slot.to_u64()][d], i ^ AXIS[d]) } else { (slot, (i.cast_signed() + STEP[d]).cast_unsigned()) }
+}
+
+@inline(always)
+priv fn WorldMap.optics(m: WorldMap, nodes: Nodes, slot: u32, i: u64) -> u8 { nodes.optics[m.blocks[slot.to_u64()].ids[i].to_u64()] }
+
+/// The stored light, or 0 for nodes that store none.
+@inline(always)
+@overflow(wrap)
+priv fn WorldMap.stored(m: WorldMap, slot: u32, i: u64, bank: u8, optics: u8) -> u8 {
+    if optics & CLEAR != 0 { m.blocks[slot.to_u64()].light[i] >> bank & 15 } else { 0 }
+}
+
+/// The light at a node, its own included.
+@inline(always)
+@overflow(wrap)
+priv fn WorldMap.lit(m: WorldMap, slot: u32, i: u64, bank: u8, optics: u8) -> u8 { std.num.max(m.stored(slot, i, bank, optics), optics & 15) }
+
+@inline(always)
+@overflow(wrap)
+priv fn WorldMap.set_light(mut m: WorldMap, slot: u32, i: u64, bank: u8, optics: u8, level: u8) {
+    if optics & CLEAR != 0 {
+        let s = slot.to_u64()
+        m.blocks[s].light[i] = m.blocks[s].light[i] & (0xf0 >> bank) | level << bank
+    }
+}
+
+/// Notes that light at the edge of a block is unfinished because its neighbour is not in memory, or that it is done.
+@cold
+priv fn Block.mark_edge(mut b: Block, bank: u8, d: u64, done: bool) {
+    let bit: u16 = 1u16 << (if bank == 0 { d } else { d + 6 }).to_u16()
+    b.light_done = if done { b.light_done | bit } else { b.light_done & ~bit }
+}
+
+pub fn Relight.touch(mut r: Relight, mut m: WorldMap, slot: u32) {
+    let s = slot.to_u64()
+    m.blocks[s].dirty = true
+    if !m.blocks[s].touched {
+        m.blocks[s].touched = true
+        r.touched.push(slot)
+    }
+}
+
+@inline(always)
+priv fn entry(slot: u32, from: u64, i: u64) -> u64 { slot.to_u64() << 16 | from << 12 | i }
+
+/// Takes away the light that the nodes in `dark` may have passed on. Nodes that other light can reach go to `bright`.
+@overflow(wrap)
+priv fn Relight.unspread(mut r: Relight, mut m: WorldMap, nodes: Nodes, bank: u8) {
+    let level: u8 = 16
+    while level > 0 {
+        level -= 1
+        while r.dark[level.to_u64()].try_pop() is .Some(e) {
+            let slot = (e >> 16).to_u32()
+            let from = e >> 12 & 15
+            let i = e & 4095
+            let optics = m.optics(nodes, slot, i)
+            // A node that glows behaves as if it had a brighter neighbour.
+            let best = (optics & 15) + 1
+            let source: u64 = 6
+            for d in 0..6u64 {
+                if from + d == 5 { continue }
+                let (s, j) = m.step(slot, i, d)
+                if s == NOWHERE {
+                    m.blocks[slot.to_u64()].mark_edge(bank, d, false)
+                    continue
+                }
+                let o = m.optics(nodes, s, j)
+                let light = m.stored(s, j, bank, o)
+                if o & CLEAR != 0 && light < level {
+                    if light > 0 {
+                        m.set_light(s, j, bank, o, 0)
+                        r.dark[light.to_u64()].push(entry(s, d, j))
+                        if s != slot { r.touch(mut m, s) }
+                    }
+                } else {
+                    let most = std.num.max(light, o & 15)
+                    if best < most {
+                        best = most
+                        source = d
+                    }
+                }
+            }
+            if best > 1 && optics & CLEAR != 0 { r.bright[(best - 1).to_u64()].push(entry(slot, if source == 6 { 6 } else { 5 - source }, i)) }
+        }
+    }
+}
+
+/// Gives the nodes in `bright` the light they wait for.
+@overflow(wrap)
+priv fn Relight.settle(mut r: Relight, mut m: WorldMap, nodes: Nodes, bank: u8, highest: u8) {
+    for level in 0..highest + 1 {
+        for k in 0..r.bright[level.to_u64()].len() {
+            let e = r.bright[level.to_u64()][k]
+            let slot = (e >> 16).to_u32()
+            m.set_light(slot, e & 4095, bank, m.optics(nodes, slot, e & 4095), level)
+        }
+    }
+}
+
+/// Spreads light from the nodes in `bright`, which must have the level they are listed under.
+@overflow(wrap)
+priv fn Relight.spread(mut r: Relight, mut m: WorldMap, nodes: Nodes, bank: u8) {
+    let level: u8 = 16
+    while level > 0 {
+        level -= 1
+        while r.bright[level.to_u64()].try_pop() is .Some(e) {
+            if level == 0 { continue }
+            let slot = (e >> 16).to_u32()
+            let from = e >> 12 & 15
+            let i = e & 4095
+            for d in 0..6u64 {
+                if from + d == 5 { continue }
+                let (s, j) = m.step(slot, i, d)
+                if s == NOWHERE {
+                    m.blocks[slot.to_u64()].mark_edge(bank, d, false)
+                    continue
+                }
+                let o = m.optics(nodes, s, j)
+                if o & CLEAR != 0 && m.stored(s, j, bank, o) < level - 1 {
+                    m.set_light(s, j, bank, o, level - 1)
+                    r.bright[(level - 1).to_u64()].push(entry(s, d, j))
+                    if s != slot { r.touch(mut m, s) }
+                }
+            }
+        }
+    }
+}
+
+/// Whether direct sunlight comes from the node above. Where nothing is known, blocks above ground count as lit.
+priv fn sun_above(m: WorldMap, nodes: Nodes, slot: u32, i: u64) -> bool {
+    let (s, j) = m.step(slot, i, 1)
+    if s == NOWHERE { return !m.blocks[slot.to_u64()].underground }
+    if m.blocks[s.to_u64()].ids[j] == IGNORE { return !m.blocks[s.to_u64()].underground }
+    m.lit(s, j, 0, m.optics(nodes, s, j)) == 15
+}
+
+/// Corrects the light around a node that was just replaced. `light` and `optics` are those of the node that was there;
+/// the new node must have no light yet.
+@overflow(wrap)
+pub fn Relight.replaced(mut r: Relight, mut m: WorldMap, nodes: Nodes, slot: u32, i: u64, light: u8, optics: u8) {
+    r.touch(mut m, slot)
+    let o = m.optics(nodes, slot, i)
+    for bank in [0u8, 4] {
+        let old = std.num.max(if optics & CLEAR != 0 { light >> bank & 15 } else { 0 }, optics & 15)
+        let new = o & 15
+        if o & CLEAR != 0 {
+            if bank == 0 && o & SUN != 0 && sun_above(m, nodes, slot, i) { new = 15 } else {
+                for d in 0..6u64 {
+                    let (s, j) = m.step(slot, i, d)
+                    if s == NOWHERE { continue }
+                    let near = m.lit(s, j, bank, m.optics(nodes, s, j))
+                    // A neighbour at least as bright as this node was cannot have had its light from here.
+                    if near > new && near >= old { new = near - 1 }
+                }
+            }
+        }
+        if new > 0 { r.bright[new.to_u64()].push(entry(slot, 6, i)) }
+        if new < old {
+            m.set_light(slot, i, bank, o, 0)
+            r.dark[old.to_u64()].push(entry(slot, 6, i))
+        }
+        if new != old && bank == 0 && (old == 15 || new == 15) {
+            // The column below falls into shadow, or comes out of it.
+            let (s, j) = m.step(slot, i, 4)
+            while s != NOWHERE {
+                let below = m.optics(nodes, s, j)
+                let sunny = m.lit(s, j, 0, below) == 15
+                if new < old {
+                    if !sunny { break }
+                    m.set_light(s, j, 0, below, 0)
+                    r.dark[15].push(entry(s, 4, j))
+                } else {
+                    if sunny || below & SUN == 0 { break }
+                    r.bright[15].push(entry(s, 4, j))
+                }
+                r.touch(mut m, s)
+                let (s2, j2) = m.step(s, j, 4)
+                s = s2
+                j = j2
+            }
+        }
+        r.unspread(mut m, nodes, bank)
+        r.settle(mut m, nodes, bank, 15)
+        r.spread(mut m, nodes, bank)
+    }
+}
+
+/// Whether a node has the light its neighbours call for.
+priv fn settled(m: WorldMap, nodes: Nodes, slot: u32, i: u64, bank: u8) -> bool {
+    let o = m.optics(nodes, slot, i)
+    if o & CLEAR == 0 { return true }
+    let best = (o & 15) + 1
+    for d in 0..6u64 {
+        let (s, j) = m.step(slot, i, d)
+        if s != NOWHERE { best = std.num.max(best, m.lit(s, j, bank, m.optics(nodes, s, j))) }
+    }
+    best == m.lit(slot, i, bank, o) + 1
+}
+
+/// Indexes of the nodes on the side of a block that faces direction `d`.
+@overflow(wrap)
+priv fn side(d: u64, k: u64) -> u64 {
+    let a = k & 15
+    let b = k >> 4
+    if d == 0 || d == 5 { EDGE[d] & 15 | a << 4 | b << 8 } else if d == 1 || d == 4 { EDGE[d] & 240 | a | b << 8 } else { EDGE[d] & 3840 | a | b << 4 }
+}
+
+/// Finishes light at the edges of a block that has just been loaded, where it waited for neighbours.
+pub fn Relight.joined(mut r: Relight, mut m: WorldMap, nodes: Nodes, slot: u32) {
+    for bank in [0u8, 4] {
+        for d in 0..6u64 {
+            let other = m.near[slot.to_u64()][d]
+            if other == NOWHERE { continue }
+            let shift: u16 = if bank == 0 { 0 } else { 6 }
+            if m.blocks[slot.to_u64()].light_done >> (shift + d.to_u16()) & 1 != 0 && m.blocks[other.to_u64()].light_done >> (shift + 5 - d.to_u16()) & 1 != 0 { continue }
+            m.blocks[slot.to_u64()].mark_edge(bank, d, true)
+            m.blocks[other.to_u64()].mark_edge(bank, 5 - d, true)
+            for (s, face) in [(slot, d), (other, 5 - d)] {
+                for k in 0..256u64 {
+                    let i = side(face, k)
+                    let o = m.optics(nodes, s, i)
+                    let light = m.lit(s, i, bank, o)
+                    if light < 15 && !settled(m, nodes, s, i, bank) {
+                        m.set_light(s, i, bank, o, 0)
+                        r.touch(mut m, s)
+                        r.dark[light.to_u64()].push(entry(s, 6, i))
+                    }
+                }
+            }
+        }
+        r.unspread(mut m, nodes, bank)
+        r.settle(mut m, nodes, bank, 15)
+        r.spread(mut m, nodes, bank)
+    }
+}
+
+/// Which columns of the block at `p` get sunlight from above: one bit per x in one number per z.
+fn sun_over(m: WorldMap, nodes: Nodes, p: Pos) -> [u16; 16] {
+    let above = m.find(p.plus(AROUND[1]))
+    if above == NOWHERE || !m.blocks[above.to_u64()].generated {
+        let slot = m.find(p)
+        return if slot != NOWHERE && !m.blocks[slot.to_u64()].underground { [0xffff; 16] } else { [0; 16] }
+    }
+    let out: [u16; 16] = [0; 16]
+    for k in 0..256u64 {
+        let i = side(4, k)
+        if m.lit(above, i, 0, m.optics(nodes, above, i)) == 15 { out[k >> 4] = out[k >> 4] | 1u16 << (k & 15).to_u16() }
+    }
+    out
+}
+
+/// Lets sunlight and shadow travel on from the bottom of the block above `p`, down through what was not changed.
+@overflow(wrap)
+fn Relight.shine_down(mut r: Relight, mut m: WorldMap, nodes: Nodes, p: Pos, sun: [u16; 16]) {
+    r.columns.clear()
+    for k in 0..256u64 { r.columns.push(k | (sun[k >> 4] >> (k & 15).to_u16() & 1).to_u64() << 8) }
+    let at = p
+    while !r.columns.is_empty() {
+        let slot = m.find(at)
+        if slot == NOWHERE {
+            r.columns.clear()
+            return
+        }
+        let changed = false
+        let k: u64 = 0
+        while k < r.columns.len() {
+            let c = r.columns[k]
+            let y: u64 = 16
+            let ended = false
+            while y > 0 {
+                let i = (c & 15) | (y - 1) << 4 | (c >> 4 & 15) << 8
+                let o = m.optics(nodes, slot, i)
+                let sunny = m.stored(slot, i, 0, o) == 15
+                if c >> 8 != 0 {
+                    if sunny || o & SUN == 0 {
+                        ended = true
+                        break
+                    }
+                    m.set_light(slot, i, 0, o, 15)
+                    r.bright[15].push(entry(slot, 4, i))
+                } else {
+                    if !sunny {
+                        ended = true
+                        break
+                    }
+                    m.set_light(slot, i, 0, o, 0)
+                    r.dark[15].push(entry(slot, 4, i))
+                }
+                changed = true
+                y -= 1
+            }
+            if ended {
+                r.columns[k] = r.columns[r.columns.len() - 1]
+                r.columns.truncate(r.columns.len() - 1)
+            } else { k += 1 }
+        }
+        if changed { r.touch(mut m, slot) }
+        at = at.plus(AROUND[4])
+    }
+}
+
+/// The last part of every large change: takes away what `dark` holds, then lets the blocks from `lo` to `hi` and
+/// everything around them light up again.
+@overflow(wrap)
+pub fn Relight.finish(mut r: Relight, mut m: WorldMap, nodes: Nodes, bank: u8, lo: Pos, hi: Pos) {
+    r.unspread(mut m, nodes, bank)
+    for x in lo.x..hi.x + 1 { for y in lo.y..hi.y + 1 { for z in lo.z..hi.z + 1 {
+        let slot = m.find(Pos.at(x, y, z))
+        if slot == NOWHERE { continue }
+        for i in 0..BLOCK {
+            let light = m.lit(slot, i, bank, m.optics(nodes, slot, i))
+            if light > 1 { r.bright[light.to_u64()].push(entry(slot, 6, i)) }
+        }
+    } } }
+    r.settle(mut m, nodes, bank, if bank == 0 { 14 } else { 15 })
+    r.spread(mut m, nodes, bank)
+}
+
+/// A box of whole blocks whose nodes lie in arrays elsewhere, with x running fastest.
+@derive(Copy)
+pub struct Box3 { pub min: Pos, pub nx: i32, pub ny: i32, pub nz: i32 }
+
+@overflow(wrap)
+pub fn Box3.over(lo: Pos, hi: Pos) -> Box3 {
+    Box3 { min: Pos.at(lo.x * 16, lo.y * 16, lo.z * 16), nx: (hi.x - lo.x + 1) * 16, ny: (hi.y - lo.y + 1) * 16, nz: (hi.z - lo.z + 1) * 16 }
+}
+@inline
+@overflow(wrap)
+pub fn Box3.index(b: Box3, p: Pos) -> u64 { (((p.z - b.min.z) * b.ny + p.y - b.min.y) * b.nx + p.x - b.min.x).cast_unsigned().to_u64() }
+@overflow(wrap)
+/// Whether a node lies in the box.
+pub fn Box3.holds(b: Box3, p: Pos) -> bool {
+    p.x >= b.min.x && p.y >= b.min.y && p.z >= b.min.z && p.x < b.min.x + b.nx && p.y < b.min.y + b.ny && p.z < b.min.z + b.nz
+}
+
+pub fn Box3.len(b: Box3) -> u64 { b.nx.to_u64() * b.ny.to_u64() * b.nz.to_u64() }
+pub fn Box3.lo(b: Box3) -> Pos { block_of(b.min) }
+@overflow(wrap)
+pub fn Box3.hi(b: Box3) -> Pos { block_of(Pos.at(b.min.x + b.nx - 1, b.min.y + b.ny - 1, b.min.z + b.nz - 1)) }
+
+/// Before the nodes in `ids` replace those of the map: gives them fresh sunlight and collects what turns darker.
+/// `gone` is not 0 for nodes the box has nothing for. The blocks above the box must be in memory if they exist.
+@overflow(wrap)
+pub fn prepare_light(mut day: Relight, mut night: Relight, mut m: WorldMap, nodes: Nodes, area: Box3, ids: [u16], mut light: [u8], gone: [u8]) {
+    let lo = area.lo()
+    let hi = area.hi()
+    let down = area.nx.to_u64()
+    for bx in lo.x..hi.x + 1 { for bz in lo.z..hi.z + 1 {
+        let sun = sun_over(m, nodes, Pos.at(bx, hi.y, bz))
+        for z in 0..16i32 { for x in 0..16i32 {
+            let i = area.index(Pos.at(bx * 16 + x, hi.y * 16 + 15, bz * 16 + z))
+            let bright = sun[z.to_u64()] >> x.to_u16() & 1 != 0
+            for _ in 0..area.ny {
+                if gone[i] == 0 && ids[i] != IGNORE {
+                    let o = nodes.optics[ids[i].to_u64()]
+                    if o & SUN == 0 { bright = false }
+                    if o & CLEAR != 0 { light[i] = if bright { 15 } else { 0 } }
+                }
+                i -= down
+            }
+            if !bright { sun[z.to_u64()] = sun[z.to_u64()] & ~(1u16 << x.to_u16()) }
+        } }
+        day.shine_down(mut m, nodes, Pos.at(bx, lo.y - 1, bz), sun)
+    } }
+    for bx in lo.x..hi.x + 1 { for by in lo.y..hi.y + 1 { for bz in lo.z..hi.z + 1 {
+        let at = Pos.at(bx, by, bz)
+        let slot = m.find(at)
+        if slot == NOWHERE { continue }
+        for d in 0..6u64 { for k in 0..256u64 {
+            let i = side(d, k)
+            if on_earlier_side(d, i) { continue }
+            let o = m.optics(nodes, slot, i)
+            let j = area.index(node_in(at, i))
+            let id = if gone[j] == 0 { ids[j] } else { IGNORE }
+            let o2 = nodes.optics[id.to_u64()]
+            let new = if o2 & CLEAR != 0 { light[j] } else { 0 }
+            for bank in [0u8, 4] {
+                let old = if o & CLEAR != 0 { m.lit(slot, i, bank, o) } else { 15 }
+                if old > std.num.max(new >> bank & 15, o2 & 15) {
+                    if bank == 0 { day.dark[old.to_u64()].push(entry(slot, 6, i)) } else { night.dark[old.to_u64()].push(entry(slot, 6, i)) }
+                }
+            }
+        } }
+    } } }
+}
+
+/// Whether a node at the side `d` was already met at another side: edges belong to the x sides first, then to the y sides.
+priv fn on_earlier_side(d: u64, i: u64) -> bool {
+    let x = i & 15
+    let y = i >> 4 & 15
+    if d == 0 || d == 5 { false } else if d == 1 || d == 4 { x == 0 || x == 15 } else { x == 0 || x == 15 || y == 0 || y == 15 }
+}
+
+/// Works out the light of one block and its surroundings anew. The block above must be in memory if it exists.
+@overflow(wrap)
+pub fn repair_light(mut day: Relight, mut night: Relight, mut m: WorldMap, nodes: Nodes, slot: u32) {
+    let at = m.places[slot.to_u64()]
+    day.touch(mut m, slot)
+    let sun = sun_over(m, nodes, at)
+    for k in 0..256u64 {
+        let bright = sun[k >> 4] >> (k & 15).to_u16() & 1 != 0
+        for y in 0..16u64 {
+            let i = (k & 15) | (15 - y) << 4 | (k >> 4) << 8
+            if m.blocks[slot.to_u64()].ids[i] == IGNORE { continue }
+            let o = m.optics(nodes, slot, i)
+            if o & SUN == 0 { bright = false }
+            if o & CLEAR != 0 { m.blocks[slot.to_u64()].light[i] = if bright { 15 } else { 0 } }
+        }
+        if !bright { sun[k >> 4] = sun[k >> 4] & ~(1u16 << (k & 15).to_u16()) }
+    }
+    day.shine_down(mut m, nodes, at.plus(AROUND[4]), sun)
+    for d in 0..6u64 { for k in 0..256u64 {
+        let i = side(d, k)
+        if on_earlier_side(d, i) { continue }
+        let o = m.optics(nodes, slot, i)
+        if m.lit(slot, i, 0, o) < 15 { day.dark[15].push(entry(slot, 6, i)) }
+        if m.lit(slot, i, 4, o) < 15 { night.dark[15].push(entry(slot, 6, i)) }
+    } }
+    day.finish(mut m, nodes, 0, at, at)
+    night.finish(mut m, nodes, 4, at, at)
+}

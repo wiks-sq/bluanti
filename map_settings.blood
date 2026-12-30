@@ -1,0 +1,179 @@
+/// The settings of one world's map, kept in its `map_meta.txt`. They win over the server's, so that a world keeps its
+/// shape when those change.
+namespace bluanti
+
+priv const END: str = "[end_of_params]"
+
+/// Reads the map's settings. A new world gets the settings now in force, with `defaults` naming all that count.
+pub fn read_map_settings(c: Config, defaults: Settings, dir: str) -> Settings needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let text = read_if_there("${dir}/map_meta.txt")?
+    if text != "" { return Settings.parse(before_end(text)) }
+    let s = Settings.new()
+    let kind = if c.get("mg_name") != "" { c.get("mg_name") } else { defaults.get("mg_name") ?? "v7" }
+    for name in defaults.entries.keys() {
+        // Other generators do not know these.
+        if name.starts_with("mgv7_np_") && kind != "v7" { continue }
+        if c.find(name) is .Some(v) { s.entries.insert(name.clone(), v.to_owned()) } else if defaults.entries.get_view(name) is .Some(v) { s.entries.insert(name.clone(), v.to_owned()) }
+    }
+    let wanted = c.get("fixed_map_seed")
+    let seed = if wanted == "" { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) } else { read_seed(wanted) }
+    s.entries.insert("seed", .Text("${seed}"))
+    s.write_map_settings(dir)?
+    s
+}
+
+priv fn before_end(text: str) -> str { text.split(END)[0].clone() }
+
+pub fn Settings.write_map_settings(s: Settings, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/map_meta.txt"
+    let old = read_if_there(path)?
+    let new = "${s.rewrite(before_end(old))}${END}\n"
+    if new != old { std.sys.Fs.write_atomic(path, std.bytes.of_str(new))? }
+}
+
+/// The number behind a seed: decimal, hexadecimal after `0x`, or a hash of any other text.
+@overflow(wrap)
+pub fn read_seed(text: str) -> u64 {
+    let b = std.bytes.of_str(text)
+    let hex = text.starts_with("0x")
+    let base: u64 = if hex { 16 } else { 10 }
+    let at: u64 = if hex { 2 } else { 0 }
+    let n: u64 = 0
+    let full = false
+    while at < b.len() {
+        let c = b[at] | 32
+        let digit: u64 = if b[at] >= 48 && b[at] <= 57 { (b[at] - 48).to_u64() } else if hex && c >= 97 && c <= 102 { (c - 87).to_u64() } else { return hash_text(b) }
+        full = full || n > (std.u64.MAX - digit) / base
+        n = n * base + digit
+        at += 1
+    }
+    if full { std.u64.MAX } else { n }
+}
+
+/// MurmurHash64A, as Luanti applies it to seeds in words.
+@overflow(wrap)
+priv fn hash_text(b: [u8]) -> u64 {
+    let m: u64 = 0xc6a4a7935bd1e995
+    let h = 0x1337u64 ^ b.len() * m
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        let k = std.bytes.load_u64_le(b, at) * m
+        h = (h ^ (k ^ k >> 47) * m) * m
+        at += 8
+    }
+    if at < b.len() {
+        for i in at..b.len() { h = h ^ b[i].to_u64() << 8 * (i - at) }
+        h = h * m
+    }
+    h = (h ^ h >> 47) * m
+    h ^ h >> 47
+}
+
+/// The number a text starts with, or 0.
+priv fn leading_float(text: str) -> f64 {
+    let t = text.trim()
+    let end = t.len()
+    while end > 0 {
+        if (try std.num.parse_f64(t[0..end])) is .Ok(x) { return x }
+        end -= 1
+    }
+    0.0
+}
+
+/// Where the map's settings are read from: the world's own, those mods suggested while loading, the server's.
+pub fn Config.find_map(c: Config, name: str) -> Option<view Setting> from { c } {
+    if c.map.entries.get_view(name) is .Some(v) { return .Some(v) }
+    if c.map_defaults.entries.get_view(name) is .Some(v) { return .Some(v) }
+    c.find(name)
+}
+
+priv fn Config.map_text(c: Config, name: str) -> str { if c.find_map(name) is .Some(.Text(t)) { t.clone() } else { "" } }
+pub fn Config.map_int(c: Config, name: str) -> i32 { std.num.clamp(leading_int(c.map_text(name)), -2_000_000_000, 2_000_000_000).to_i32() }
+priv fn Config.map_float(c: Config, name: str) -> f32 { leading_float(c.map_text(name)).to_f32() }
+
+/// Whether a list of flags such as `caves, nodungeons` turns `flag` on; `otherwise` when it does not say.
+priv fn flag_of(list: str, flag: str, otherwise: bool) -> bool {
+    let on = otherwise
+    for part in list.split(",") {
+        let p = part.trim()
+        if p == flag { on = true } else if p == "no${flag}" { on = false }
+    }
+    on
+}
+
+priv fn Settings.float(s: Settings, name: str, otherwise: f32) -> f32 { if s.get(name) is .Some(t) { leading_float(t).to_f32() } else { otherwise } }
+
+priv fn Config.map_noise(c: Config, name: str, mut np: NoiseParams) {
+    match c.find_map(name) {
+        .Some(.Group(g)) => {
+            let spread = (g.get("spread") ?? "").replace("(", "").replace(")", "").split(",")
+            np.offset = g.float("offset", np.offset)
+            np.scale = g.float("scale", np.scale)
+            if spread.len() == 3 {
+                np.sx = leading_float(spread[0]).to_f32()
+                np.sy = leading_float(spread[1]).to_f32()
+                np.sz = leading_float(spread[2]).to_f32()
+            }
+            if g.get("seed") is .Some(t) { np.seed = leading_int(t).to_i32() }
+            if g.get("octaves") is .Some(t) { np.octaves = std.num.clamp(leading_int(t), 1, 16).to_u64() }
+            np.persist = g.float("persistence", np.persist)
+            np.lacunarity = g.float("lacunarity", np.lacunarity)
+            let flags = g.get("flags") ?? "defaults"
+            np.flags = 0
+            if flag_of(flags, "defaults", false) { np.flags = np.flags | DEFAULTS }
+            if flag_of(flags, "eased", false) { np.flags = np.flags | EASED }
+            if flag_of(flags, "absvalue", false) { np.flags = np.flags | ABSVALUE }
+        }
+        _ => {}
+    }
+}
+
+/// The generator's settings. Fails when the world needs something this generator cannot do, because generating it
+/// differently would leave seams in the world.
+pub fn V7.read(c: Config) -> V7 fails { BadWorld } {
+    let kind = c.map_text("mg_name")
+    let special = c.map_text("mgv7_spflags")
+    let flags = c.map_text("mg_flags")
+    if flag_of(special, "floatlands", false) { fail BadWorld { why: "the map has floatlands, which bluanti cannot generate yet" } }
+    if kind != "v7" && kind != "singlenode" { fail BadWorld { why: "the map was made with the generator ${kind}; bluanti only has v7 and singlenode" } }
+    let v = V7 {
+        single: kind == "singlenode"
+        water_level: c.map_int("water_level"), mount_zero: c.map_int("mgv7_mount_zero_level"), cave_width: c.map_float("mgv7_cave_width")
+        large_cave_depth: c.map_int("mgv7_large_cave_depth"), small_caves_min: c.map_int("mgv7_small_cave_num_min")
+        small_caves_max: c.map_int("mgv7_small_cave_num_max"), large_caves_min: c.map_int("mgv7_large_cave_num_min")
+        large_caves_max: c.map_int("mgv7_large_cave_num_max"), large_cave_flooded: c.map_float("mgv7_large_cave_flooded")
+        cavern_limit: c.map_float("mgv7_cavern_limit"), cavern_taper: c.map_float("mgv7_cavern_taper")
+        cavern_threshold: c.map_float("mgv7_cavern_threshold"), dungeon_min: c.map_int("mgv7_dungeon_ymin"), dungeon_max: c.map_int("mgv7_dungeon_ymax")
+        mountains: flag_of(special, "mountains", true), ridges: flag_of(special, "ridges", true), caverns: flag_of(special, "caverns", true)
+        caves: flag_of(flags, "caves", true), dungeons: flag_of(flags, "dungeons", true), decorations: flag_of(flags, "decorations", true)
+        ores: flag_of(flags, "ores", true), biomes: flag_of(flags, "biomes", true), lit: flag_of(flags, "light", true)
+    }
+    c.map_noise("mgv7_np_terrain_base", mut v.terrain_base)
+    c.map_noise("mgv7_np_terrain_alt", mut v.terrain_alt)
+    c.map_noise("mgv7_np_terrain_persist", mut v.terrain_persist)
+    c.map_noise("mgv7_np_height_select", mut v.height_select)
+    c.map_noise("mgv7_np_filler_depth", mut v.filler_depth)
+    c.map_noise("mgv7_np_mount_height", mut v.mount_height)
+    c.map_noise("mgv7_np_ridge_uwater", mut v.ridge_uwater)
+    c.map_noise("mgv7_np_mountain", mut v.mountain)
+    c.map_noise("mgv7_np_ridge", mut v.ridge)
+    c.map_noise("mgv7_np_cavern", mut v.cavern)
+    c.map_noise("mgv7_np_cave1", mut v.cave1)
+    c.map_noise("mgv7_np_cave2", mut v.cave2)
+    c.map_noise("mgv7_np_dungeons", mut v.dungeon)
+    c.map_noise("mg_biome_np_heat", mut v.heat)
+    c.map_noise("mg_biome_np_humidity", mut v.humidity)
+    c.map_noise("mg_biome_np_heat_blend", mut v.heat_blend)
+    c.map_noise("mg_biome_np_humidity_blend", mut v.humidity_blend)
+    v
+}
+
+priv fn size_in(text: str) -> i32 { std.num.clamp(leading_int(text), 1, 999).to_i32() }
+
+/// Size of a chunk in blocks: one number, or three in brackets.
+pub fn Config.chunk_size(c: Config) -> Pos {
+    let text = c.map_text("chunksize")
+    let parts = text.replace("(", "").replace(")", "").split(",")
+    let p = if parts.len() == 3 { Pos.at(size_in(parts[0]), size_in(parts[1]), size_in(parts[2])) } else if text.trim() != "" { Pos.at(size_in(parts[0]), size_in(parts[0]), size_in(parts[0])) } else { Pos.at(5, 5, 5) }
+    if p.x.to_i64() * p.y.to_i64() * p.z.to_i64() > 2000 { Pos.at(5, 5, 5) } else { p }
+}

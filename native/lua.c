@@ -1,5 +1,6 @@
 /* The thin layer between Blood and LuaJIT: opening a Lua state, running files in it, handing over function addresses. */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "lua.h"
 #include "lauxlib.h"
@@ -13,6 +14,31 @@
 /* Text on its way from Blood to Lua. Valid until the next call on the same thread. */
 static _Thread_local struct { const uint8_t *p; size_t n; } mail;
 void lu_mail(const uint8_t *p, size_t n) { mail.p = p; mail.n = n; }
+
+/* The blocks in memory, as Lua sees them: where the nodes of each slot are, and the table that finds a slot by position.
+   Lua reads it directly, so blocks must be shown here before any call that changed them returns to Lua. */
+struct page { const uint16_t *ids; const uint8_t *light; const uint8_t *param2; };
+static struct { struct page *pages; const uint64_t *keys; const uint32_t *slots; uint32_t mask, version; } view;
+static size_t page_count;
+int32_t lu_show_block(uint32_t slot, const uint16_t *ids, size_t n1, const uint8_t *light, size_t n2, const uint8_t *param2, size_t n3) {
+	if (n1 != 4096 || n2 != 4096 || n3 != 4096) return 0;
+	if (slot >= page_count) {
+		size_t wanted = page_count ? page_count * 2 : 1024;
+		while (slot >= wanted) wanted *= 2;
+		struct page *p = realloc(view.pages, wanted * sizeof *p);
+		if (!p) return 0;
+		view.pages = p;
+		page_count = wanted;
+	}
+	view.pages[slot] = (struct page){ ids, light, param2 };
+	return 1;
+}
+void lu_show_table(const uint64_t *keys, size_t n, const uint32_t *slots, size_t n2, uint32_t version) {
+	view.keys = keys;
+	view.slots = slots;
+	view.mask = (uint32_t)(n < n2 ? n : n2) - 1;
+	view.version = version;
+}
 
 static char dispatch_key;
 
@@ -42,6 +68,8 @@ lua_State *lu_open(uint64_t engine) {
 	lua_setfield(L, -2, "engine");
 	lua_pushlightuserdata(L, &mail);
 	lua_setfield(L, -2, "mail");
+	lua_pushlightuserdata(L, &view);
+	lua_setfield(L, -2, "view");
 	lua_pushcfunction(L, set_dispatch);
 	lua_setfield(L, -2, "set_dispatch");
 	lua_newtable(L);

@@ -321,8 +321,15 @@ priv fn Maker.walk_cave(mut m: Maker, w: World, start: Lcg, large: bool, top: i3
     c.pz = (c.r.next() % c.az.cast_unsigned()).to_f32() + 0.5
     c.py = c.r.range(from, to).to_f32() + 0.5
     c.px = (c.r.next() % c.ax.cast_unsigned()).to_f32() + 0.5
+    m.vol.notes.push(Note { kind: if large { NOTE_LARGE_CAVE_BEGIN } else { NOTE_CAVE_BEGIN }, at: c.place() })
     for j in 0..points.to_u32() { m.walk_part(w, mut c, j % turn_every == 0) }
+    m.vol.notes.push(Note { kind: if large { NOTE_LARGE_CAVE_END } else { NOTE_CAVE_END }, at: c.place() })
     c.r
+}
+
+/// Where the walk is, as a node.
+priv fn Walk.place(c: Walk) -> Pos {
+    Pos.at((c.of.x.to_f32() + c.px).to_i32(), (c.of.y.to_f32() + c.py).to_i32(), (c.of.z.to_f32() + c.pz).to_i32())
 }
 
 @inline

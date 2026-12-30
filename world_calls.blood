@@ -1,0 +1,452 @@
+/// The running world as Lua sees it: the functions of `native/bridge.def` that work on a [[Live]].
+namespace bluanti
+
+/// Lets Lua read the blocks that came into memory. Has to happen before Lua runs again, because it reads them directly.
+priv fn Live.show(mut w: Live) needs { LuaVm, std.Unsafe } {
+    if w.map.version == w.shown { return }
+    for slot in std.mem.take(mut w.map.fresh) {
+        let b: view Block = w.map.blocks[slot.to_u64()]
+        // A slot can be filled and emptied again before Lua looks.
+        if b.ids.len() == BLOCK && LuaVm.show_block(slot, b.ids, b.light, b.param2) == 0 { w.trouble = .Some("not enough memory for the map") }
+    }
+    LuaVm.show_table(w.map.keys, w.map.slots, w.map.version)
+    w.shown = w.map.version
+}
+
+priv fn Live.answer(mut w: Live, move text: Vec<u8>) -> i64 needs { LuaVm, std.Unsafe } {
+    w.reply = text
+    LuaVm.mail(w.reply)
+    w.reply.len().to_i64()
+}
+
+/// Opens the world with what the game registered and returns its handle. 0 when that fails, with the reason in the mailbox.
+@c_fn("bl_world_open")
+pub fn bl_world_open(engine: u64) -> u64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Engine, u64>(engine, |mut e: Engine| -> u64 {
+            let .Some(registry) = std.mem.replace(mut e.registry, .None) else { return 0 }
+            try {
+                // Mods can change these until now.
+                e.config.map.write_map_settings(e.paths.world)?
+                let v7 = V7.read(e.config)?
+                let seed = read_seed(e.config.map.get("seed") ?? "0")
+                let world = registry.finish((seed & 0xffff_ffff).to_u32().cast_signed(), v7)
+                e.live = std.hot.box_new(Live.open(e.paths.world, world, e.config.chunk_size(), e.config.map_int("mapgen_limit"))?)
+                e.live
+            } catch {
+                BadWorld { why } => {
+                    e.say(why)
+                    0
+                }
+                std.sys.IoError { kind, path } => {
+                    e.say("${path}: ${kind.message()}")
+                    0
+                }
+            }
+        }) ?? 0
+    }
+}
+
+/// The seed as the generator uses it.
+@c_fn("bl_world_seed")
+pub fn bl_world_seed(world: u64) -> i32 {
+    provide { std.Unsafe } { std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 { w.world.seed }) ?? 0 }
+}
+
+/// Reads the blocks between two block positions from disk where they are not in memory. Returns how many exist.
+@c_fn("bl_fetch")
+pub fn bl_fetch(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let n = 0
+            for bz in z1..z2 + 1 { for by in y1..y2 + 1 { for bx in x1..x2 + 1 { if w.fetch(Pos.at(bx, by, bz)) != NOWHERE { n += 1 } } } }
+            w.show()
+            n
+        }) ?? 0
+    }
+}
+
+/// Replaces a node. Returns 1, or 0 where nothing is in memory.
+@c_fn("bl_set_node")
+pub fn bl_set_node(world: u64, x: i32, y: i32, z: i32, id: u16, param1: u8, param2: u8) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            if w.set_node(Pos.at(x, y, z), id, param1, param2) { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// Works out the light of blocks anew. Returns 0 when some of them were never generated.
+@c_fn("bl_repair_light")
+pub fn bl_repair_light(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let ok = w.repair(Pos.at(x1, y1, z1), Pos.at(x2, y2, z2))
+            w.show()
+            if ok { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// The part of the daylight at a node that comes from the sun.
+@c_fn("bl_sunlight")
+pub fn bl_sunlight(world: u64, x: i32, y: i32, z: i32) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let level = w.sunlight(Pos.at(x, y, z))
+            w.show()
+            level.to_i32()
+        }) ?? 0
+    }
+}
+
+/// Copies the blocks around two nodes out of the map into the arrays of a larger box, where it knows nothing about them yet.
+@c_fn("bl_copy_out")
+pub fn bl_copy_out(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, mut ids: [u16], mut light: [u8], mut param2: [u8], mut gone: [u8]) {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        let w = std.hot.box_take<Live>(world)
+        let area = Box3 { min: Pos.at(x, y, z), nx, ny, nz }
+        let from = Pos.at(x1, y1, z1)
+        let to = Pos.at(x2, y2, z2)
+        let n = area.len()
+        if ids.len() != n || light.len() != n || param2.len() != n || gone.len() != n || !area.holds(from) || !area.holds(to) {
+            w.trouble = .Some("arrays of the wrong size")
+        } else { w.copy_out(area, block_of(from), block_of(to), mut ids, mut light, mut param2, mut gone) }
+        w.show()
+        std.hot.box_put<Live>(world, move w)
+    }
+}
+
+/// Lights a box of nodes like the map generator does; see [[light_box]].
+@c_fn("bl_light_box")
+pub fn bl_light_box(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, shadow: i32, ids: [u16], mut light: [u8]) {
+    let area = Box3 { min: Pos.at(x, y, z), nx, ny, nz }
+    if ids.len() != area.len() || light.len() != ids.len() || !area.holds(Pos.at(x1, y1, z1)) || !area.holds(Pos.at(x2, y2, z2)) { return }
+    let w = std.hot.box_take<Live>(world)
+    let vol = Volume { min: area.min, nx, ny, nz, ids: ids.to_vec(), light: light.to_vec(), param2: [], mark: Vec.filled(ids.len(), 0) }
+    light_box(w.world.nodes, mut vol, Pos.at(x1, y1, z1), Pos.at(x2, y2, z2), w.world.v7.water_level, shadow != 0)
+    std.slice.copy_from(mut light, vol.light)
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// Has the liquids of a box of nodes flow where they can.
+@c_fn("bl_flow_box")
+pub fn bl_flow_box(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, ids: [u16]) {
+    let area = Box3 { min: Pos.at(x, y, z), nx, ny, nz }
+    if ids.len() != area.len() || ids.is_empty() { return }
+    let w = std.hot.box_take<Live>(world)
+    let vol = Volume { min: area.min, nx, ny, nz, ids: ids.to_vec(), light: [], param2: [], mark: Vec.filled(ids.len(), 0) }
+    flowing_in(w.world.nodes, mut vol, mut w.flowing)
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// The way back: replaces the nodes of the map. `relight` is 1 to work out the light as well.
+@c_fn("bl_copy_in")
+pub fn bl_copy_in(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, ids: [u16], mut light: [u8], param2: [u8], gone: [u8], relight: i32) {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        let w = std.hot.box_take<Live>(world)
+        let area = Box3.over(Pos.at(x1, y1, z1), Pos.at(x2, y2, z2))
+        let n = area.len()
+        if ids.len() != n || light.len() != n || param2.len() != n || gone.len() != n { w.trouble = .Some("arrays of the wrong size") } else { w.copy_in(area, ids, mut light, param2, gone, relight != 0) }
+        w.show()
+        std.hot.box_put<Live>(world, move w)
+    }
+}
+
+/// Finds the nodes of the given kinds between two positions, block by block as Luanti does. Leaves four 16-bit numbers for
+/// each: x, y, z and which kind it was.
+@c_fn("bl_find_nodes")
+pub fn bl_find_nodes(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, kinds: [u16]) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let found = w.find_nodes(Pos.at(x1, y1, z1), Pos.at(x2, y2, z2), kinds)
+            w.answer(found)
+        }) ?? -1
+    }
+}
+
+/// Whether any node between two positions is of one of the given kinds.
+@c_fn("bl_any_node")
+pub fn bl_any_node(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, kinds: [u16]) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            if w.any_node(Pos.at(x1, y1, z1), Pos.at(x2, y2, z2), kinds) { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// The name of a node, also when no loaded mod defines it.
+@c_fn("bl_node_name")
+pub fn bl_node_name(world: u64, id: u16) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let name = std.bytes.of_str(w.world.nodes.names[id.to_u64()]).clone()
+            if name.is_empty() { -1 } else { w.answer(name) }
+        }) ?? -1
+    }
+}
+
+/// All metadata of a block in the form of [[pack_meta]], reading the block from disk if needed. -1 when it does not exist.
+@c_fn("bl_meta_get")
+pub fn bl_meta_get(world: u64, x: i32, y: i32, z: i32) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let slot = w.fetch(Pos.at(x, y, z))
+            w.show()
+            if slot == NOWHERE { return -1 }
+            let data = pack_meta(w.map.blocks[slot.to_u64()].meta)
+            w.answer(data)
+        }) ?? -1
+    }
+}
+
+/// Replaces all metadata of a block. Returns 0 when the block is not in memory or the data makes no sense.
+@c_fn("bl_meta_set")
+pub fn bl_meta_set(world: u64, x: i32, y: i32, z: i32, data: [u8]) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let slot = w.map.find(Pos.at(x, y, z))
+            if slot == NOWHERE { return 0 }
+            let .Some(meta) = unpack_meta(data) else { return 0 }
+            w.map.blocks[slot.to_u64()].meta = meta
+            w.map.blocks[slot.to_u64()].dirty = true
+            w.map.blocks[slot.to_u64()].edition += 1
+            1
+        }) ?? 0
+    }
+}
+
+/// Timers of nodes: 0 gives the time it runs for, 1 the time that passed, 2 sets it, 3 removes it.
+@c_fn("bl_timer")
+pub fn bl_timer(world: u64, x: i32, y: i32, z: i32, what: i32, timeout: f32, elapsed: f32) -> f64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, f64>(world, |mut w: Live| -> f64 {
+            let r = w.timer(Pos.at(x, y, z), what, timeout, elapsed)
+            w.show()
+            r
+        }) ?? 0.0
+    }
+}
+
+/// Positions of blocks as triples of 16-bit numbers: 0 those in memory, 1 those on disk.
+@c_fn("bl_blocks")
+pub fn bl_blocks(world: u64, which: i32) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let list = if which == 0 { w.map.all().map { s => w.map.places[s.to_u64()] } } else { w.saved() }
+            let out: Vec<u8> = []
+            for p in list { push_place(mut out, p) }
+            w.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Removes a block from memory and disk. Returns 0 when that failed.
+@c_fn("bl_delete_block")
+pub fn bl_delete_block(world: u64, x: i32, y: i32, z: i32) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let ok = w.delete(Pos.at(x, y, z))
+            w.show()
+            if ok { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// Has a liquid look whether it must flow.
+@c_fn("bl_flow")
+pub fn bl_flow(world: u64, x: i32, y: i32, z: i32) {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+            w.flowing.push(Pos.at(x, y, z))
+            true
+        })
+    }
+}
+
+/// Asks for a block to be loaded or generated. Lua hears about it with the given number.
+@c_fn("bl_emerge")
+pub fn bl_emerge(world: u64, x: i32, y: i32, z: i32, ticket: i32) {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+            w.wanted.push(Wanted { at: Pos.at(x, y, z), ticket })
+            true
+        })
+    }
+}
+
+/// Copies the nodes that a maker just generated, with their surroundings, into arrays. Returns 0 when they do not fit.
+@c_fn("bl_made_nodes")
+pub fn bl_made_nodes(world: u64, maker: i32, mut ids: [u16], mut light: [u8], mut param2: [u8]) -> i32 {
+    let w = std.hot.box_take<Live>(world)
+    let i = maker.to_u64()
+    let fits = i < w.makers.len() && ids.len() == w.makers[i].vol.ids.len() && light.len() == ids.len() && param2.len() == ids.len()
+    if fits {
+        std.slice.copy_from(mut ids, w.makers[i].vol.ids)
+        std.slice.copy_from(mut light, w.makers[i].vol.light)
+        std.slice.copy_from(mut param2, w.makers[i].vol.param2)
+    }
+    std.hot.box_put<Live>(world, move w)
+    if fits { 1 } else { 0 }
+}
+
+/// The last chunk a maker made: first and last node and Luanti's number for it, as 32-bit numbers.
+@c_fn("bl_made_chunk")
+pub fn bl_made_chunk(world: u64, maker: i32) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            if maker < 0 || maker.to_u64() >= w.makers.len() { return -1 }
+            let m: view Maker = w.makers[maker.to_u64()]
+            let out: Vec<u8> = []
+            for c in [m.lo.x, m.lo.y, m.lo.z, m.hi.x, m.hi.y, m.hi.z] { push_number(mut out, c.cast_unsigned().to_u64()) }
+            push_number(mut out, m.blockseed.to_u64())
+            w.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Writes changed blocks to disk. Returns 0 when that failed; the server stops then.
+@c_fn("bl_save")
+pub fn bl_save(world: u64) -> i32 {
+    provide { std.Unsafe, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let done = try w.save()
+            if done is .Err(BadWorld { why }) {
+                w.trouble = .Some(why.clone())
+                return 0
+            }
+            1
+        }) ?? 0
+    }
+}
+
+/// What the generator made in its last chunk: 32-bit numbers for the kind and the position. See [[Note]].
+@c_fn("bl_made_notes")
+pub fn bl_made_notes(world: u64, maker: i32) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            if maker < 0 || maker.to_u64() >= w.makers.len() { return -1 }
+            let out: Vec<u8> = []
+            for n in w.makers[maker.to_u64()].vol.notes {
+                push_number(mut out, n.kind.to_u64())
+                for c in [n.at.x, n.at.y, n.at.z] { push_number(mut out, c.cast_unsigned().to_u64()) }
+            }
+            w.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Says whether mods want to hear where a decoration was placed.
+@c_fn("bl_note_decoration")
+pub fn bl_note_decoration(world: u64, which: i32, on: i32) {
+    provide { std.Unsafe } {
+        let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+            if which < 0 || which.to_u64() >= w.world.decorations.len() { return false }
+            w.world.decorations[which.to_u64()].noted = on != 0
+            true
+        })
+    }
+}
+
+/// One number for each column that a maker just generated: 0 the height of the ground, 1 the biome, 2 heat, 3 humidity.
+/// Returns 0 when they do not fit.
+@c_fn("bl_made_columns")
+pub fn bl_made_columns(world: u64, maker: i32, what: i32, mut out: [f32]) -> i32 {
+    let w = std.hot.box_take<Live>(world)
+    let i = maker.to_u64()
+    let fits = i < w.makers.len() && w.makers[i].columns(what, mut out)
+    std.hot.box_put<Live>(world, move w)
+    if fits { 1 } else { 0 }
+}
+
+fn push_place(mut out: Vec<u8>, p: Pos) {
+    push_half(mut out, p.x.cast_unsigned())
+    push_half(mut out, p.y.cast_unsigned())
+    push_half(mut out, p.z.cast_unsigned())
+}
+
+/// The low 16 bits of a number, low byte first.
+fn push_half(mut out: Vec<u8>, v: u32) {
+    out.push_byte((v & 255).to_u8())
+    out.push_byte((v >> 8 & 255).to_u8())
+}
+
+fn push_number(mut out: Vec<u8>, n: u64) {
+    let v = n.to_u32()
+    for shift in [0u32, 8, 16, 24] { out.push_byte((v >> shift & 255).to_u8()) }
+}
+
+/// Metadata for Lua: for each node its index, the number of values, name, value and privacy of each, and the inventory.
+/// Numbers have 32 bits, low byte first, and stand before every text to tell its length.
+fn pack_meta(all: [NodeMeta]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for m in all {
+        push_number(mut out, m.at.to_u64())
+        push_number(mut out, m.vars.len())
+        for v in m.vars {
+            push_number(mut out, v.name.len())
+            out.push_bytes(v.name)
+            push_number(mut out, v.value.len())
+            out.push_bytes(v.value)
+            push_number(mut out, if v.hidden { 1 } else { 0 })
+        }
+        push_number(mut out, m.inventory.len())
+        out.push_bytes(m.inventory)
+    }
+    out
+}
+
+priv fn take_number(data: [u8], mut at: u64) -> Option<u64> {
+    if data.len() - at < 4 { return .None }
+    let n = std.bytes.load_u32_le(data, at).to_u64()
+    at += 4
+    .Some(n)
+}
+
+priv fn take_text(data: [u8], mut at: u64) -> Option<Vec<u8>> {
+    let n = take_number(data, mut at)?
+    if data.len() - at < n { return .None }
+    at += n
+    .Some(data[at - n..at].to_vec())
+}
+
+fn unpack_meta(data: [u8]) -> Option<Vec<NodeMeta>> {
+    let out: Vec<NodeMeta> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let index = take_number(data, mut at)?
+        if index >= BLOCK { return .None }
+        let m = NodeMeta { at: index.to_u16(), vars: [], inventory: [] }
+        for _ in 0..take_number(data, mut at)? {
+            let name = take_text(data, mut at)?
+            let value = take_text(data, mut at)?
+            m.vars.push(MetaVar { name, value, hidden: take_number(data, mut at)? != 0 })
+        }
+        m.inventory = take_text(data, mut at)?
+        out.push(m)
+    }
+    .Some(out)
+}
+
+/// What became of a wanted block, as Lua numbers it.
+pub const EMERGE_CANCELLED: i32 = 0
+pub const EMERGE_FROM_MEMORY: i32 = 2
+pub const EMERGE_FROM_DISK: i32 = 3
+pub const EMERGE_GENERATED: i32 = 4
+
+/// Deals with the next wanted block: the request and what became of it. A generated chunk is in the first maker.
+pub fn work_on_wanted(world: u64) -> Option<(Wanted, i32)> needs { LuaVm, std.Unsafe, std.sys.Fs } {
+    let w = std.hot.box_take<Live>(world)
+    let done: Option<(Wanted, i32)> = if w.next_wanted < w.wanted.len() {
+        let next = w.wanted[w.next_wanted]
+        w.next_wanted += 1
+        .Some((next, w.provide_block(next.at)))
+    } else {
+        w.wanted.clear()
+        w.next_wanted = 0
+        .None
+    }
+    w.show()
+    std.hot.box_put<Live>(world, move w)
+    done
+}

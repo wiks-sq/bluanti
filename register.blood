@@ -207,7 +207,7 @@ pub fn Registry.finish(move r: Registry, seed: i32, move v7: V7) -> World {
     World {
         seed, biomes: Biomes.new(list), ores, decorations, v7, stone: r.lookup(.Nil, "mapgen_stone", AIR), water
         river_water: r.lookup(.Nil, "mapgen_river_water_source", water), lava: r.lookup(.Nil, "mapgen_lava_source", water)
-        cobble: r.nodes.id("mapgen_cobble"), nodes: r.nodes
+        cobble: r.nodes.id("mapgen_cobble"), single: r.lookup(.Nil, "mapgen_singlenode", AIR), nodes: r.nodes
     }
 }
 

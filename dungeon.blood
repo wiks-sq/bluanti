@@ -108,6 +108,7 @@ priv fn Digger.dig(mut d: Digger, mut vol: Volume) {
     for i in 0..d.rooms {
         d.room(mut vol, size, place)
         let center = place.plus(Pos.at(size.x / 2, 1, size.z / 2))
+        vol.notes.push(Note { kind: NOTE_DUNGEON, at: center })
         if i + 1 == d.rooms { return }
         if d.r.range(0, 2) != 0 { d.pos = last } else {
             d.pos = center

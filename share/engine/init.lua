@@ -23,7 +23,12 @@ end
 E.engine = engine
 E.set_dispatch = bridge.set_dispatch
 
+-- An empty table with room for `n` values.
+local new_table = require("table.new")
+function E.new_array(n) return new_table(n, 0) end
+
 local mail = ffi.cast("struct { const uint8_t *p; size_t n; } *", bridge.mail)
+E.mail, E.view = mail, bridge.view
 -- Text that a Blood function left in the mailbox. `n` is what the function returned.
 function E.answer(n)
 	if n < 0 then return nil end
@@ -40,7 +45,7 @@ end
 
 local core = {}
 E.core = core
-for _, file in ipairs({ "sandbox", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "players", "server", "missing" }) do
+for _, file in ipairs({ "sandbox", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "players", "server", "object", "world", "meta", "voxel", "random", "missing" }) do
 	assert(loadfile(E.share .. "/engine/" .. file .. ".lua"))(E, core)
 end
 E.close_sandbox()
@@ -60,3 +65,4 @@ for _, name in ipairs(E.mods) do
 end
 E.finish_loading()
 E.loading = false
+E.open_world()

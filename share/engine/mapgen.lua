@@ -132,6 +132,11 @@ function core.set_gen_notify(flags, decorations, custom)
 	for _, id in ipairs(type(custom) == "table" and custom or {}) do notify.custom[id] = true end
 	if not notify.flags.decoration then notify.decorations = {} end
 	if not notify.flags.custom then notify.custom = {} end
+	if E.world_handle then E.apply_gen_notify() end
+end
+-- Tells the generator which decorations to write down.
+function E.apply_gen_notify()
+	for index = 0, #lists.decoration - 1 do E.bl_note_decoration(E.world_handle, index, notify.decorations[index] and 1 or 0) end
 end
 function core.get_gen_notify()
 	local flags, ids, custom = {}, {}, {}
@@ -142,30 +147,84 @@ function core.get_gen_notify()
 	return table.concat(flags, ", "), ids, custom
 end
 
--- Settings of the generator: those of the world win over those of the server.
-local own = {}
-function core.get_mapgen_setting(name)
-	name = text(name, 1)
-	if name == "seed" then return E.seed end
-	return own[name] or core.settings:get(name)
+-- Settings of the generator: those of the world win, then what mods set, then those of the server. -4 and -5 are the
+-- first two for the engine.
+local WORLD, MODS, DEFAULTS = -4, -5, -3
+local function setting(name)
+	local value = E.answer(E.bl_setting_get(E.engine, WORLD, name, #name))
+	if not value and name == "seed" then value = core.settings:get("fixed_map_seed") end
+	return value
 end
-function core.set_mapgen_setting(name, value, override)
-	name, value = text(name, 1), text(value, 2)
-	if own[name] and not override then return end
-	own[name] = value
+-- Size of a chunk in blocks: one number, or three in brackets.
+function E.chunk_size()
+	local value = setting("chunksize") or "5"
+	local x, y, z = value:match("(%d+)%s*,%s*(%d+)%s*,%s*(%d+)")
+	if not x then x = value:match("%d+") or 5 end
+	return tonumber(x), tonumber(y or x), tonumber(z or x)
 end
-function core.get_mapgen_setting_noiseparams(name) return E.noise_setting(0, text(name, 1)) end
+local function set_setting(name, value, override)
+	if not E.loading then
+		E.log(1, "set_mapgen_setting: cannot set '" .. name .. "' after initialization")
+		return
+	end
+	E.bl_setting_set(E.engine, override and WORLD or MODS, name, #name, value, #value)
+end
+function core.get_mapgen_setting(name) return setting(text(name, 1)) end
+function core.set_mapgen_setting(name, value, override) set_setting(text(name, 1), text(value, 2), override) end
+function core.get_mapgen_setting_noiseparams(name) return E.noise_setting(WORLD, text(name, 1)) end
 function core.set_mapgen_setting_noiseparams(name, np, override)
 	name = text(name, 1)
-	if E.noise_setting(0, name) and not override then return end
-	E.set_noise_setting(0, name, np)
+	if type(np) ~= "table" then
+		E.log(1, "set_mapgen_setting_noiseparams: cannot set '" .. name .. "'; invalid noiseparams table")
+	elseif not E.loading then
+		E.log(1, "set_mapgen_setting_noiseparams: cannot set '" .. name .. "' after initialization")
+	else
+		E.set_noise_setting(override and WORLD or MODS, name, np)
+	end
 end
 function core.set_noiseparams(name, np, default)
 	name = text(name, 1)
-	if default ~= false and E.noise_setting(0, name) then return end
-	E.set_noise_setting(0, name, np)
+	if type(np) ~= "table" then
+		E.log(1, "set_noiseparams: cannot set '" .. name .. "'; invalid noiseparams table")
+		return
+	end
+	E.set_noise_setting(default == false and 0 or DEFAULTS, name, np)
 end
-core.get_noiseparams = core.get_mapgen_setting_noiseparams
+function core.get_noiseparams(name) return E.noise_setting(0, text(name, 1)) end
+function core.set_mapgen_params(params)
+	E.deprecated("set_mapgen_params is deprecated; use set_mapgen_setting instead")
+	if type(params) ~= "table" then return end
+	local function pass(field, name, number)
+		local value = params[field]
+		if type(value) == "number" or type(value) == "string" and (not number or tonumber(value)) then set_setting(name, tostring(value), true) end
+	end
+	pass("mgname", "mg_name")
+	pass("seed", "seed", true)
+	pass("water_level", "water_level", true)
+	pass("chunksize", "chunksize", true)
+	pass("flags", "mg_flags")
+end
+-- First and last node that the generator can reach.
+function core.get_mapgen_edges(limit, size)
+	limit = tonumber(limit) or tonumber(setting("mapgen_limit")) or 31007
+	local x, y, z
+	if tonumber(size) then x, y, z = tonumber(size), tonumber(size), tonumber(size) elseif type(size) == "table" then x, y, z = E.strict_pos(size) else
+		x, y, z = E.chunk_size()
+	end
+	local blocks = floor(math.max(0, math.min(31007, limit)) / 16)
+	local function along(n)
+		if n < 1 then error("chunksize must be positive", 3) end
+		local first = -floor(n / 2) * 16
+		local last = first + n * 16 - 1
+		local before = math.max(0, floor((first - 16 + blocks * 16) / (n * 16)))
+		local after = math.max(0, floor(((blocks + 1) * 16 - 1 - last - 16) / (n * 16)))
+		return first - before * n * 16, last + after * n * 16
+	end
+	local x1, x2 = along(x)
+	local y1, y2 = along(y)
+	local z1, z2 = along(z)
+	return E.push_vector(x1, y1, z1), E.push_vector(x2, y2, z2)
+end
 function core.get_mapgen_params()
 	E.deprecated("get_mapgen_params is deprecated; use get_mapgen_setting instead")
 	local get = core.get_mapgen_setting
@@ -173,6 +232,5 @@ function core.get_mapgen_params()
 		chunksize = tonumber(get("chunksize")), flags = get("mg_flags") }
 end
 function core.get_mapgen_chunksize()
-	local n = tonumber(core.get_mapgen_setting("chunksize")) or 5
-	return E.push_vector(n, n, n)
+	return E.push_vector(E.chunk_size())
 end

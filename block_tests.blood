@@ -24,7 +24,7 @@ priv fn full_block() -> Block {
         MetaVar { name: [98], value: [0, 255, 10], hidden: true },
     ], inventory })
     b.meta.push(NodeMeta { at: 4095, vars: [], inventory: std.bytes.of_str("EndInventory\n") })
-    b.timers.push(NodeTimer { at: 11, timeout: 5000, elapsed: -250 })
+    b.set_timer(11, 5.0, -0.25)
     b.sleepers.push(Sleeper { kind: 7, x: -1500, y: 20, z: 3_000_000, data: [1, 2, 3] })
     b
 }
@@ -39,7 +39,7 @@ test "a block with metadata, timers and objects survives storage" {
     assert c.generated && c.stamp == 77 && !c.dirty
     assert c.meta.len() == 2 && c.meta[0].vars.len() == 2 && c.meta[0].vars[1].hidden
     assert c.meta[0].inventory == b.meta[0].inventory && c.meta[0].vars[0].value == b.meta[0].vars[0].value
-    assert c.timers.len() == 1 && c.timers[0].elapsed == -250
+    assert c.timers.len() == 1 && c.timers[0].timeout == 5.0 && c.timers[0].due == 5.25
     assert c.sleepers.len() == 1 && c.sleepers[0].x == -1500 && c.sleepers[0].data == b.sleepers[0].data
     assert p.pack(c, .Some(nodes)) == data
 }

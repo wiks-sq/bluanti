@@ -1,0 +1,57 @@
+/// Noise for mods.
+namespace bluanti
+
+/// Takes the parameters apart. None when Luanti would refuse them too.
+priv fn noise_params(p: [f32], seed: i32, octaves: i32, flags: i32) -> Option<NoiseParams> {
+    if p.len() != 7 || octaves < 0 { return .None }
+    let np = NoiseParams {
+        offset: p[0], scale: p[1], sx: p[2], sy: p[3], sz: p[4], persist: p[5], lacunarity: p[6]
+        seed, octaves: octaves.to_u64(), flags: flags.cast_unsigned()
+    }
+    .Some(np)
+}
+
+/// The value of noise at one place in two or three dimensions.
+@c_fn("bl_noise_at")
+pub fn bl_noise_at(p: [f32], seed: i32, octaves: i32, flags: i32, dims: i32, x: f32, y: f32, z: f32) -> f64 {
+    let .Some(np) = noise_params(p, seed, octaves, flags) else { return 0.0 }
+    (if dims == 2 { np.at2(x, y, 0) } else { np.at3(x, y, z, 0) }).to_f64()
+}
+
+/// Whether a noise map can be made: 0 yes, 1 no, 2 no because of too many octaves. These are Luanti's own limits, and
+/// 16 octaves at most.
+@c_fn("bl_noise_check")
+pub fn bl_noise_check(p: [f32], octaves: i32, nx: i32, ny: i32, nz: i32) -> i32 {
+    let .Some(np) = noise_params(p, 0, octaves, 0) else { return 1 }
+    let factor = if np.lacunarity > 1.0 { std.f64.pow(np.lacunarity.to_f64(), (octaves - 1).to_f64()).to_f32() } else { np.lacunarity }
+    for (n, spread) in [(nx, np.sx), (ny, np.sy), (nz, np.sz)] {
+        let points = n.to_f32() * factor / spread
+        // Written this way round so that values that are no numbers fail as well.
+        if !(points <= 1_000_000_000.0) { return 1 }
+        if !(spread / factor >= 1.0) { return 2 }
+    }
+    if octaves > 16 { 2 } else { 0 }
+}
+
+/// Fills `out` with noise for a grid of places. Returns 0 when the parameters make no sense.
+@c_fn("bl_noise_map")
+pub fn bl_noise_map(p: [f32], seed: i32, octaves: i32, flags: i32, dims: i32, x: f32, y: f32, z: f32, nx: i32, ny: i32, nz: i32, mut out: [f32]) -> i32 {
+    let .Some(np) = noise_params(p, seed, octaves, flags) else { return 0 }
+    if nx < 1 || ny < 1 || nz < 1 || bl_noise_check(p, octaves, nx, ny, nz) != 0 { return 0 }
+    let sx = nx.to_u64()
+    let sy = ny.to_u64()
+    let sz = nz.to_u64()
+    if out.len() != sx * sy * sz { return 0 }
+    if dims == 2 {
+        let s = Scratch.new()
+        map2(np, 0, sx, sy, x, y, [], mut s, mut out)
+        return 1
+    }
+    let field = Field.new()
+    field.prepare(np, 0, sx, sy, sz, x, y, z)
+    for k in 0..sz { for j in 0..sy {
+        let at = (k * sy + j) * sx
+        field.row(j, k, mut out[at..at + sx])
+    } }
+    1
+}

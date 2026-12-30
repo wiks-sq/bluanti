@@ -26,12 +26,14 @@ pub struct Nodes {
     pub flags: Vec<u8>
     pub glow: Vec<u8>
     pub turn: Vec<Turn>
+    /// What lighting needs to know, in one byte: the light a node gives off, [[SUN]] and [[CLEAR]].
+    pub optics: Vec<u8>
     pub names: Vec<str>
     pub ids: Map<str, u16>
 }
 
 pub fn Nodes.new() -> Nodes {
-    let n = Nodes { flags: Vec.filled(65536, 0), glow: Vec.filled(65536, 0), turn: Vec.filled(65536, Turn.None), names: Vec.filled(65536, ""), ids: Map.new() }
+    let n = Nodes { flags: Vec.filled(65536, 0), glow: Vec.filled(65536, 0), turn: Vec.filled(65536, Turn.None), optics: Vec.filled(65536, 0), names: Vec.filled(65536, ""), ids: Map.new() }
     n.define("unknown", UNKNOWN, WALKABLE | GROUND, 0, .None)
     n.define("air", AIR, FLOODABLE | GROUND | SUN | CLEAR | HOLLOW, 0, .None)
     n.define("ignore", IGNORE, GROUND | HOLLOW, 0, .None)
@@ -42,6 +44,7 @@ pub fn Nodes.define(mut n: Nodes, name: str, id: u16, flags: u8, glow: u8, turn:
     let i = id.to_u64()
     n.flags[i] = flags
     n.glow[i] = glow
+    n.optics[i] = glow | flags & (SUN | CLEAR)
     n.turn[i] = turn
     n.names[i] = name.clone()
     n.ids.insert(name.clone(), id)

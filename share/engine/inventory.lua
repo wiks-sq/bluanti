@@ -99,6 +99,8 @@ local function copy_items(list)
 	return out
 end
 
+E.set_list, E.copy_items = set_list, copy_items
+
 -- As text, the way worlds and the network keep it.
 function E.write_inventory(inv)
 	local out = {}

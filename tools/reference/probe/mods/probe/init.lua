@@ -1,6 +1,7 @@
 -- Calls the Lua API in many ways, sensible and not, and writes each result to probe.txt in the world folder. The same
 -- file runs in the real Luanti and in bluanti; ./dev api compares the two.
-local out = {}
+-- What each call returned, and the words of the errors.
+local out, problems = {}, {}
 local world, here = core.get_worldpath(), core.get_modpath("probe")
 
 local function hide_paths(s)
@@ -12,7 +13,7 @@ local function hide_paths(s)
 			at = s:find(dir, 1, true)
 		end
 	end
-	return s
+	return (s:gsub("0x%x+", "<address>"))
 end
 
 -- Item strings list metadata in the order of the server's memory. Sorted, both servers can be compared.
@@ -52,6 +53,7 @@ local function try(what, f, ...)
 		for i = 2, 5 do parts[#parts + 1] = show(results[i]) end
 	else
 		parts[1] = "error"
+		problems[#problems + 1] = #out + 1 .. " " .. what .. ": " .. tostring(results[2])
 	end
 	out[#out + 1] = what .. " -> " .. table.concat(parts, " ", 1, n > 0 and #parts or 0)
 end
@@ -410,6 +412,12 @@ try("own files", function()
 end)
 try("modpaths", function() return core.get_modpath("nope"), core.get_modpath("probe"), core.get_current_modname(), core.get_mod_storage and "storage" end)
 try("version", function() local v = core.get_version() return v.project, v.string, v.proto_min, v.proto_max end)
+try("functions", function()
+	local names = {}
+	for name, f in pairs(core) do if type(f) == "function" then names[#names + 1] = name end end
+	table.sort(names)
+	return table.concat(names, " ")
+end)
 try("features", function() return core.has_feature("glasslike_framed"), core.has_feature({ "nope", "glasslike_framed" }), core.features end)
 try("content ids", function() return core.get_content_id("air"), core.get_content_id("ignore"), core.get_content_id("unknown"), core.get_name_from_content_id(126) end)
 try("content id of alias", function() return core.get_content_id("probe:old_lump") end)
@@ -445,8 +453,12 @@ core.register_on_mods_loaded(function()
 	crafting("mods loaded")
 	try("late craft", core.get_craft_result, { items = { "probe:stone" } })
 end)
+local in_world = assert(loadfile(here .. "/world.lua"))(try, random, pick)
 core.after(0, function()
 	crafting("running")
-	assert(core.safe_file_write(world .. "/probe.txt", table.concat(out, "\n") .. "\n"))
-	core.request_shutdown()
+	in_world(function()
+		core.safe_file_write(world .. "/problems.txt", table.concat(problems, "\n") .. "\n")
+		assert(core.safe_file_write(world .. "/probe.txt", table.concat(out, "\n") .. "\n"))
+		core.request_shutdown()
+	end)
 end)

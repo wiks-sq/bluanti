@@ -32,8 +32,13 @@ local function sandbox_type(...)
 	return kind
 end
 
+-- Engine objects that are structs: their type and their methods.
+E.struct_methods = {}
 local function sandbox_getmetatable(value)
-	if type(value) == "cdata" then return E.stack_methods end
+	if type(value) == "cdata" then
+		for ctype, methods in pairs(E.struct_methods) do if ffi.istype(ctype, value) then return methods end end
+		return nil
+	end
 	return getmetatable(value)
 end
 

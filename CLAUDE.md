@@ -15,9 +15,13 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `random.blood`, `noise.blood` | Luanti's random generators and noise, bit for bit |
 | `nodes.blood`, `value.blood`, `register.blood` | Node table, loose game data, and turning one into the other |
 | `volume.blood`, `map.blood` | The box of nodes being generated, and the blocks in memory |
+| `live.blood`, `world_calls.blood` | The running world: loading, generating, changing and saving blocks; the functions Lua calls on it |
+| `relight.blood` | Light after changes, ported from `voxelalgorithms.cpp` |
 | `block.blood`, `wire.blood`, `storage.blood` | One block and its disk and network formats, big-endian reading and writing, `map.sqlite` |
 | `mapgen.blood` | v7 stages in order: terrain, heights, biomes, dust |
 | `biome.blood`, `caves.blood`, `ores.blood`, `dungeon.blood`, `decorations.blood`, `light.blood` | The other stages |
+| `map_settings.blood`, `share/map_defaults.conf` | `map_meta.txt` and what the generator reads from it |
+| `noise_calls.blood` | Noise for mods |
 | `settings.blood`, `mods.blood` | Configuration files; finding a game's mods and their loading order |
 | `host.blood`, `native/` | Blood functions that Lua calls, and the C glue to LuaJIT. `native/bridge.def` lists every one |
 | `share/engine/` | The Lua side of the engine: sandbox, item stacks, inventories, crafting, definitions |
@@ -32,6 +36,9 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 - A new API function: read its C++ source, write it, add calls to `tools/reference/probe`, run `./dev api`. The probe
   runs in the real Luanti too, so it says what the right result is.
 - `missing.lua` turns functions that do not exist yet into errors that name them.
+
+- `world.lua` reads nodes straight from the engine's memory through `bridge.view`, so the hash in `find_slot` must stay the
+  one in `map.blood`. Every Blood function that can load blocks ends with `w.show()`.
 
 ## Blood notes
 

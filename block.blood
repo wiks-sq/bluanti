@@ -6,8 +6,9 @@ pub const BLOCK: u64 = 4096
 /// The version of the block format written, and the oldest one read.
 pub const FORMAT: u8 = 29
 
+/// A timer of a node: how many seconds it runs and when it ends by the block's clock.
 @derive(Copy)
-pub struct NodeTimer { pub at: u16, pub timeout: i32, pub elapsed: i32 }
+pub struct NodeTimer { pub at: u16, pub timeout: f64, pub due: f64 }
 
 pub struct MetaVar { pub name: Vec<u8>, pub value: Vec<u8>, pub hidden: bool }
 
@@ -23,6 +24,10 @@ pub struct Block {
     pub param2: Vec<u8>
     pub meta: Vec<NodeMeta> = []
     pub timers: Vec<NodeTimer> = []
+    /// Seconds this block was active since it was loaded. Timers go by it.
+    pub clock: f64 = 0.0
+    /// When the first timer ends, or later.
+    pub next_due: f64 = 0.0
     pub sleepers: Vec<Sleeper> = []
     /// Whether the chunk this block belongs to was generated, not just reached by a neighbour.
     pub generated: bool = false
@@ -32,11 +37,37 @@ pub struct Block {
     pub stamp: u32 = 0xffff_ffff
     /// Changed since it was last saved.
     pub dirty: bool = true
+    /// Listed among the blocks whose light changed.
+    pub touched: bool = false
     /// Goes up with every change clients must hear about.
     pub edition: u32 = 0
 }
 
 pub fn Block.blank() -> Block { Block { ids: Vec.filled(BLOCK, IGNORE), light: Vec.filled(BLOCK, 0), param2: Vec.filled(BLOCK, 0) } }
+
+/// Takes the place of a block that left memory.
+pub fn Block.empty() -> Block { Block { ids: [], light: [], param2: [] } }
+
+pub fn Block.set_timer(mut b: Block, at: u16, timeout: f64, elapsed: f64) {
+    b.drop_timer(at)
+    let due = b.clock + (timeout - elapsed)
+    b.next_due = if b.timers.is_empty() { due } else { std.num.min(b.next_due, due) }
+    b.timers.push(NodeTimer { at, timeout, due })
+    b.dirty = true
+}
+
+pub fn Block.drop_timer(mut b: Block, at: u16) {
+    let had = b.timers.len()
+    b.timers.retain { t => t.at != at }
+    if b.timers.len() != had { b.dirty = true }
+}
+
+pub fn Block.timer(b: Block, at: u16) -> Option<NodeTimer> {
+    for t in b.timers { if t.at == at { return .Some(t) } }
+    .None
+}
+
+priv fn thousandths(x: f64) -> u32 { std.f64.round(std.num.clamp(x, -2_000_000.0, 2_000_000.0) * 1000.0).to_i32().cast_unsigned() }
 
 /// Why stored bytes are not a block.
 @derive(Copy)
@@ -167,8 +198,8 @@ pub fn Packer.flatten(mut p: Packer, b: Block, names: Option<view Nodes>) {
         out.push_u16_be(b.timers.len().to_u16())
         for t in b.timers {
             out.push_u16_be(t.at)
-            out.push_u32_be(t.timeout.cast_unsigned())
-            out.push_u32_be(t.elapsed.cast_unsigned())
+            out.push_u32_be(thousandths(t.timeout))
+            out.push_u32_be(thousandths(t.timeout - (t.due - b.clock)))
         }
     }
     p.raw = move out
@@ -298,7 +329,7 @@ pub fn Packer.unpack(mut p: Packer, data: [u8], nodes: Nodes) -> Block fails { B
         let at = r.u16(raw)
         let timeout = r.i32(raw)
         let elapsed = r.i32(raw)
-        if at.to_u64() < BLOCK { b.timers.push(NodeTimer { at, timeout, elapsed }) }
+        if at.to_u64() < BLOCK && timeout > 0 { b.set_timer(at, timeout.to_f64() / 1000.0, elapsed.to_f64() / 1000.0) }
     }
     if r.failed { fail BadBlock.Truncated }
     b.dirty = false

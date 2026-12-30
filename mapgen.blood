@@ -2,6 +2,8 @@
 namespace bluanti
 
 pub struct V7 {
+    /// Fill everything with one kind of node instead.
+    pub single: bool = false
     pub water_level: i32 = 1
     pub mount_zero: i32 = 0
     pub cave_width: f32 = 0.09
@@ -38,6 +40,10 @@ pub struct V7 {
     pub cave1: NoiseParams = NoiseParams { offset: 0.0, scale: 12.0, sx: 61.0, sy: 61.0, sz: 61.0, seed: 52534, octaves: 3, persist: 0.5 }
     pub cave2: NoiseParams = NoiseParams { offset: 0.0, scale: 12.0, sx: 67.0, sy: 67.0, sz: 67.0, seed: 10325, octaves: 3, persist: 0.5 }
     pub dungeon: NoiseParams = NoiseParams { offset: 0.9, scale: 0.5, sx: 500.0, sy: 500.0, sz: 500.0, seed: 0, octaves: 2, persist: 0.8 }
+    pub heat: NoiseParams = NoiseParams { offset: 50.0, scale: 50.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 5349, octaves: 3, persist: 0.5 }
+    pub humidity: NoiseParams = NoiseParams { offset: 50.0, scale: 50.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 842, octaves: 3, persist: 0.5 }
+    pub heat_blend: NoiseParams = NoiseParams { offset: 0.0, scale: 1.5, sx: 8.0, sy: 8.0, sz: 8.0, seed: 13, octaves: 2, persist: 1.0 }
+    pub humidity_blend: NoiseParams = NoiseParams { offset: 0.0, scale: 1.5, sx: 8.0, sy: 8.0, sz: 8.0, seed: 90003, octaves: 2, persist: 1.0 }
 }
 
 /// Everything a game registers that shapes the map.
@@ -53,6 +59,8 @@ pub struct World {
     pub river_water: u16
     pub lava: u16
     pub cobble: u16
+    /// What the generator `singlenode` fills the world with.
+    pub single: u16
 }
 
 /// Generator buffers. Each thread keeps one and reuses it for every chunk.
@@ -61,7 +69,9 @@ pub struct Maker {
     /// First and last node of the chunk itself; the volume has 16 more on every side.
     pub lo: Pos
     pub hi: Pos
-    priv blockseed: u32
+    pub blockseed: u32
+    /// The world has one kind of node, so there are neither heights nor biomes.
+    priv flat: bool
     /// Height of the highest stone.
     priv top: i32
     priv glowing: bool
@@ -88,7 +98,7 @@ pub struct Maker {
 pub fn Maker.new(cx: i32, cy: i32, cz: i32) -> Maker {
     let n = cx.to_u64() * cz.to_u64()
     Maker {
-        vol: Volume.new(Pos {}, cx + 32, cy + 32, cz + 32), lo: Pos {}, hi: Pos.at(cx - 1, cy - 1, cz - 1), blockseed: 0, top: 0, glowing: false
+        vol: Volume.new(Pos {}, cx + 32, cy + 32, cz + 32), lo: Pos {}, hi: Pos.at(cx - 1, cy - 1, cz - 1), blockseed: 0, flat: false, top: 0, glowing: false
         scratch: Scratch.new(), climate: Climate.new(), height: Vec.filled(n, 0), biome_of: Vec.filled(n, 0)
         base: Vec.filled(n, 0.0), alt: Vec.filled(n, 0.0), persist: Vec.filled(n, 0.0), select: Vec.filled(n, 0.0)
         mount: Vec.filled(n, 0.0), uwater: Vec.filled(n, 0.0), filler: Vec.filled(n, 0.0), rows: Vec.filled(2 * cx.to_u64(), 0.0)
@@ -102,6 +112,20 @@ pub fn Maker.aim(mut m: Maker, lo: Pos) {
     m.lo = lo
     m.hi = lo.plus(size)
     m.vol.min = Pos.at(lo.x - 16, lo.y - 16, lo.z - 16)
+}
+
+/// Writes a number for each column of the chunk; see `bl_made_columns`.
+pub fn Maker.columns(m: Maker, what: i32, mut out: [f32]) -> bool {
+    if m.flat || out.len() != m.height.len() { return false }
+    for i in 0..out.len() {
+        out[i] = match what {
+            0 => m.height[i].to_f32()
+            1 => m.biome_of[i].to_f32()
+            2 => m.climate.heat[i]
+            _ => m.climate.humidity[i]
+        }
+    }
+    true
 }
 
 @overflow(wrap)
@@ -120,13 +144,19 @@ pub fn Maker.make(mut m: Maker, w: World) { for i in 0..STAGES.len() { m.stage(w
 /// Runs one of [[STAGES]].
 pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
     let v: view V7 = w.v7
+    m.flat = v.single
+    if v.single {
+        if i == 0 { m.fill(w) }
+        return
+    }
     let ground = m.lo.y <= m.top
     if i == 0 {
+        m.vol.notes.clear()
         m.blockseed = block_seed(m.vol.min, w.seed)
         m.flowing.clear()
         m.top = m.terrain(w)
     } else if i == 1 { m.heights(w.nodes) } else if i == 2 && v.biomes {
-        m.climate.prepare(w.seed, m.lo, m.hi.x - m.lo.x + 1, m.hi.y - m.lo.y + 1, m.hi.z - m.lo.z + 1, mut m.scratch)
+        m.climate.prepare(v, w.seed, m.lo, m.hi.x - m.lo.x + 1, m.hi.y - m.lo.y + 1, m.hi.z - m.lo.z + 1, mut m.scratch)
         m.dress(w)
     } else if i == 3 && v.caves && ground { m.tunnels(w) } else if i == 4 && v.caves && ground {
         let near_cavern = v.caverns && m.caverns(w)
@@ -142,6 +172,20 @@ pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
         sunlight(mut m.vol, m.lo, m.hi, v.water_level)
         if m.glowing { seed_glow(w.nodes, mut m.vol) }
     } else if i == 11 && v.lit { spread(mut m.vol, 0, mut m.flood) } else if i == 12 && v.lit && m.glowing { spread(mut m.vol, 4, mut m.flood) }
+}
+
+/// Fills what is empty with one kind of node.
+priv fn Maker.fill(mut m: Maker, w: World) {
+    m.vol.notes.clear()
+    m.blockseed = block_seed(m.lo, w.seed)
+    m.flowing.clear()
+    for z in m.lo.z..m.hi.z + 1 { for y in m.lo.y..m.hi.y + 1 {
+        let row = m.vol.index(m.lo.x, y, z)
+        for i in row..row + (m.hi.x - m.lo.x + 1).to_u64() {
+            if m.vol.ids[i] == IGNORE { m.vol.put(i, w.single, 0) }
+            if w.v7.lit && w.nodes.has(w.single, SUN) { m.vol.light[i] = 15 }
+        }
+    } }
 }
 
 /// Stone, water and air. Returns the height of the highest stone.

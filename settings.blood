@@ -199,7 +199,16 @@ pub fn Settings.write(s: Settings, path: str) needs { std.sys.Fs } fails { std.s
 }
 
 /// The settings in force: the server's own over the game's over the defaults.
-pub struct Config { pub own: Settings, pub game: Settings, pub defaults: Settings, pub path: str }
+pub struct Config {
+    pub own: Settings
+    pub game: Settings
+    pub defaults: Settings
+    pub path: str
+    /// Settings of the world's map, from its `map_meta.txt`.
+    pub map: Settings
+    /// Map settings that mods suggest while loading, for worlds that do not have them.
+    pub map_defaults: Settings
+}
 
 pub fn Config.find(c: Config, name: str) -> Option<view Setting> from { c } {
     if c.own.entries.get_view(name) is .Some(v) { return .Some(v) }

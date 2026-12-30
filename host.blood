@@ -10,6 +10,8 @@ pub extern service LuaVm {
     fn run(state: u64, source: [u8], name: [u8]) -> i32 = "lu_run"
     fn event(state: u64, kind: i32, a: f64, b: f64, text: [u8]) -> i32 = "lu_event"
     fn mail(text: [u8]) = "lu_mail"
+    fn show_block(slot: u32, ids: [u16], light: [u8], param2: [u8]) -> i32 = "lu_show_block"
+    fn show_table(keys: [u64], slots: [u32], version: u32) = "lu_show_table"
     fn mail_length() -> u64 = "lu_mail_length"
     fn mail_copy(mut out: [u8]) = "lu_mail_copy"
 }
@@ -27,6 +29,8 @@ pub struct Engine {
     pub log_level: i32
     /// Definitions received from the loaded game.
     pub registry: Option<Registry> = .None
+    /// Handle of the running world, a [[Live]], once `bl_world_open` made it.
+    pub live: u64 = 0
     priv open: Vec<OpenSettings> = []
     /// Keeps the last text given to Lua alive while Lua reads it.
     priv reply: Vec<u8> = []
@@ -61,6 +65,9 @@ priv fn Engine.answer(mut e: Engine, move text: Vec<u8>) -> i64 needs { LuaVm, s
     LuaVm.mail(e.reply)
     e.reply.len().to_i64()
 }
+
+/// Leaves a message in the mailbox.
+fn Engine.say(mut e: Engine, text: str) needs { LuaVm, std.Unsafe } { let _ = e.answer(std.bytes.of_str(text).clone()) }
 
 /// Logs why something failed that Lua is only told the outcome of.
 priv fn Engine.note(e: Engine, text: str) needs { std.sys.Clock, std.sys.Stdio } {
@@ -102,13 +109,14 @@ priv fn Engine.setting(e: Engine, which: i32, name: str) -> Option<view Setting>
         -1 => return e.config.own.entries.get_view(name)
         -2 => return e.config.game.entries.get_view(name)
         -3 => return e.config.defaults.entries.get_view(name)
+        -4 => return e.config.find_map(name)
         _ => {}
     }
     if e.opened(which) is .Some(at) { e.open[at].settings.entries.get_view(name) } else { .None }
 }
 
 /// Length of the value, -1 when there is none, -2 when it is a group. `which` is 0 for the server's settings (-1, -2 and
-/// -3 for the server's file, the game's and the defaults alone), else a file that Lua opened.
+/// -3 for the server's file, the game's and the defaults alone, -4 for the map's settings), else a file that Lua opened.
 @c_fn("bl_setting_get")
 pub fn bl_setting_get(engine: u64, which: i32, name: [u8]) -> i64 {
     provide { std.Unsafe, LuaVm } {
@@ -128,7 +136,7 @@ pub fn bl_setting_set(engine: u64, which: i32, name: [u8], value: [u8]) -> i32 {
     std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
         let n = std.text.from_utf8_lossy(name)
         let v = std.text.from_utf8_lossy(value)
-        let ok = if which == 0 { e.config.own.set(n, v) } else if e.opened(which) is .Some(at) { e.open[at].settings.set(n, v) } else { false }
+        let ok = if which == 0 { e.config.own.set(n, v) } else if which == -3 { e.config.defaults.set(n, v) } else if which == -4 { e.config.map.set(n, v) } else if which == -5 { e.config.map_defaults.set(n, v) } else if e.opened(which) is .Some(at) { e.open[at].settings.set(n, v) } else { false }
         if ok { 1 } else { 0 }
     }) ?? 0
 }
@@ -199,7 +207,7 @@ pub fn bl_setting_put(engine: u64, which: i32, name: [u8], from: i32) -> i32 {
         let .Some(source) = e.opened(from) else { return 0 }
         if !name_ok(n) { return 0 }
         let group = Setting.Group(e.open[source].settings.clone())
-        if which == 0 { e.config.own.entries.insert(n, group) } else if e.opened(which) is .Some(at) { e.open[at].settings.entries.insert(n, group) } else { return 0 }
+        if which == 0 { e.config.own.entries.insert(n, group) } else if which == -3 { e.config.defaults.entries.insert(n, group) } else if which == -4 { e.config.map.entries.insert(n, group) } else if which == -5 { e.config.map_defaults.entries.insert(n, group) } else if e.opened(which) is .Some(at) { e.open[at].settings.entries.insert(n, group) } else { return 0 }
         1
     }) ?? 0
 }
@@ -415,6 +423,18 @@ pub fn bl_define(engine: u64, defs: [u8]) -> i32 {
     }) ?? 0
 }
 
+/// Leaves random bytes from the operating system in the mailbox. -1 when it has none.
+@c_fn("bl_random_bytes")
+pub fn bl_random_bytes(engine: u64, count: i32) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.Random.Live } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            if count < 0 || count > 65536 { return -1 }
+            let .Ok(bytes) = try std.sys.Random.bytes(count.to_u64()) else { return -1 }
+            e.answer(bytes)
+        }) ?? -1
+    }
+}
+
 /// Why Lua stopped.
 pub struct LuaError { pub text: str }
 
@@ -450,8 +470,9 @@ pub fn Lua.event(lua: Lua, kind: i32, a: f64, b: f64, text: [u8]) -> i32 needs {
     got
 }
 
-pub fn Lua.close(move lua: Lua) needs { LuaVm, std.Unsafe } {
+pub fn Lua.close(move lua: Lua) needs { LuaVm, std.Unsafe, std.sys.Fs } {
     let Lua { state, engine } = move lua
     if state != 0 { LuaVm.close(state) }
-    std.hot.box_drop<Engine>(engine)
+    let e = std.hot.box_into_inner<Engine>(engine)
+    if e.live != 0 { Live.close(std.hot.box_into_inner<Live>(e.live)) }
 }

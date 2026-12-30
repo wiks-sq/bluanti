@@ -40,6 +40,8 @@ pub struct Decoration {
     pub schematic: Option<Schematic> = .None
     /// Quarter turns, or 4 for a random one.
     pub turn: i32 = 0
+    /// Mods want to know where these are.
+    pub noted: bool = false
 }
 
 @overflow(wrap)
@@ -48,14 +50,16 @@ pub fn place_decorations(w: World, mut vol: Volume, blockseed: u32, lo: Pos, hi:
     // Luanti rolls the odds inside schematics from a global generator. Seeding it per chunk makes worlds repeatable.
     let luck = Pcg.new(blockseed.to_u64())
     let seed = blockseed
+    let kind = NOTE_DECORATION
     for d in w.decorations {
-        if hi.y >= d.y_min && d.y_max >= lo.y && any_present(d.biomes, present) { d.scatter(w, mut vol, seed, lo, hi, biome_of, height, mut luck) }
+        if hi.y >= d.y_min && d.y_max >= lo.y && any_present(d.biomes, present) { d.scatter(w, mut vol, kind, seed, lo, hi, biome_of, height, mut luck) }
         seed += 1
+        kind += 1
     }
 }
 
 @overflow(wrap)
-priv fn Decoration.scatter(d: Decoration, w: World, mut vol: Volume, seed: u32, lo: Pos, hi: Pos, biome_of: [u16], height: [i32], mut luck: Pcg) {
+priv fn Decoration.scatter(d: Decoration, w: World, mut vol: Volume, kind: u32, seed: u32, lo: Pos, hi: Pos, biome_of: [u16], height: [i32], mut luck: Pcg) {
     let r = Pcg.new((seed + 53).to_u64())
     let size = hi.x - lo.x + 1
     let side = if size % d.sidelen != 0 { size } else { d.sidelen }
@@ -86,13 +90,13 @@ priv fn Decoration.scatter(d: Decoration, w: World, mut vol: Volume, seed: u32, 
                 if d.floors || d.ceilings {
                     if !here { continue }
                     find_surfaces(w.nodes, vol, x, z, lo.y, hi.y, mut floors, mut ceilings)
-                    if d.floors { for y in floors { if y >= d.y_min && y <= d.y_max { d.place(w, mut vol, mut r, Pos.at(x, y, z), false, mut luck) } } }
-                    if d.ceilings { for y in ceilings { if y >= d.y_min && y <= d.y_max { d.place(w, mut vol, mut r, Pos.at(x, y, z), true, mut luck) } } }
+                    if d.floors { for y in floors { if y >= d.y_min && y <= d.y_max { d.put(w, mut vol, kind, mut r, Pos.at(x, y, z), false, mut luck) } } }
+                    if d.ceilings { for y in ceilings { if y >= d.y_min && y <= d.y_max { d.put(w, mut vol, kind, mut r, Pos.at(x, y, z), true, mut luck) } } }
                     continue
                 }
                 let y = if d.liquid_surface { liquid_surface(w.nodes, vol, x, z, lo.y, hi.y) } else { height[at] }
                 if y < d.y_min || y > d.y_max || y < lo.y || y > hi.y || !here { continue }
-                d.place(w, mut vol, mut r, Pos.at(x, y, z), false, mut luck)
+                d.put(w, mut vol, kind, mut r, Pos.at(x, y, z), false, mut luck)
             }
             x0 += side
         }
@@ -139,43 +143,49 @@ priv fn Decoration.neighbors(d: Decoration, vol: Volume, p: Pos) -> i32 {
     n
 }
 
+@inline
+priv fn Decoration.put(d: Decoration, w: World, mut vol: Volume, kind: u32, mut r: Pcg, p: Pos, ceiling: bool, mut luck: Pcg) {
+    if d.place(w, mut vol, mut r, p, ceiling, mut luck) && d.noted { vol.notes.push(Note { kind, at: p }) }
+}
+
 /// Places one decoration on the node at `p`, if it may stand there.
 @overflow(wrap)
-priv fn Decoration.place(d: Decoration, w: World, mut vol: Volume, mut r: Pcg, p: Pos, ceiling: bool, mut luck: Pcg) {
-    if d.schematic is .None && d.nodes.len() == 0 { return }
-    if !d.place_on.contains(vol.ids[vol.index(p.x, p.y, p.z)]) { return }
+priv fn Decoration.place(d: Decoration, w: World, mut vol: Volume, mut r: Pcg, p: Pos, ceiling: bool, mut luck: Pcg) -> bool {
+    if d.schematic is .None && d.nodes.len() == 0 { return false }
+    if !d.place_on.contains(vol.ids[vol.index(p.x, p.y, p.z)]) { return false }
     if d.num_spawn_by != -1 {
         let n = d.neighbors(vol, Pos.at(p.x, p.y + 1, p.z))
         if d.check_offset != 0 { n += d.neighbors(vol, Pos.at(p.x, p.y + 1 + d.check_offset, p.z)) }
-        if n < d.num_spawn_by { return }
+        if n < d.num_spawn_by { return false }
     }
     let bottom = vol.min.y
     let top = vol.min.y + vol.ny - 1
     if d.schematic is .Some(s) {
         let y = p.y
         if d.center_y { y -= (s.ny - 1) / 2 } else if ceiling { y -= d.offset_y + s.ny - 1 } else { y += d.offset_y }
-        if y + s.ny - 1 > top || y < bottom { return }
+        if y + s.ny - 1 > top || y < bottom { return false }
         let turn = if d.turn == 4 { r.range(0, 3) } else { d.turn }
         let x = p.x
         let z = p.z
         if d.center_x { if turn % 2 == 0 { x -= (s.nx - 1) / 2 } else { z -= (s.nx - 1) / 2 } }
         if d.center_z { if turn % 2 == 0 { z -= (s.nz - 1) / 2 } else { x -= (s.nz - 1) / 2 } }
         s.stamp(w.nodes, mut vol, Pos.at(x, y, z), turn, d.force, mut luck)
-        return
+        return true
     }
     let tallest = std.num.max(d.height, d.height_max)
     if ceiling {
-        if p.y - d.offset_y - tallest < bottom || p.y - 1 - d.offset_y > top { return }
-    } else if p.y + d.offset_y + tallest > top || p.y + 1 + d.offset_y < bottom { return }
+        if p.y - d.offset_y - tallest < bottom || p.y - 1 - d.offset_y > top { return false }
+    } else if p.y + d.offset_y + tallest > top || p.y + 1 + d.offset_y < bottom { return false }
     let id = d.nodes[r.range(0, d.nodes.len().to_i32() - 1).to_u64()]
     let height = if d.height_max > 0 { r.range(d.height, d.height_max) } else { d.height }
     let param2 = (if d.param2_max > 0 { r.range(d.param2, d.param2_max) } else { d.param2 }).to_u8()
     for k in 1..=height {
         let i = vol.index(p.x, if ceiling { p.y - d.offset_y - k } else { p.y + d.offset_y + k }, p.z)
         let old = vol.ids[i]
-        if old != AIR && old != IGNORE && !d.force { return }
+        if old != AIR && old != IGNORE && !d.force { break }
         vol.put(i, id, param2)
     }
+    true
 }
 
 /// Copies the schematic into the volume with its lowest corner at `p`, after `turn` quarter turns.

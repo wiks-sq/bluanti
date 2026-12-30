@@ -62,7 +62,9 @@ pub fn compare(w: World, order: [Pos], expected: [u8]) -> Parity needs { std.sys
     while at + 16400 <= expected.len() {
         let p = Pos.at(i32_at(expected, at), i32_at(expected, at + 4), i32_at(expected, at + 8))
         r.blocks += 1
-        if map.blocks.get_view(p) is .Some(b) {
+        let slot = map.find(p)
+        if slot != NOWHERE {
+            let b: view Block = map.blocks[slot.to_u64()]
             for i in 0..BLOCK {
                 let id = std.bytes.load_u16_le(expected, at + 16 + 2 * i)
                 let light = expected[at + 8208 + i]

@@ -96,6 +96,11 @@ pub fn MapFile.save(mut m: MapFile, blocks: [(Pos, Vec<u8>)]) needs { std.sys.Fs
     } }
 }
 
+/// Forgets a block.
+pub fn MapFile.delete(mut m: MapFile, p: Pos) needs { std.sys.Fs } fails { BadWorld } {
+    try { let _ = m.db.exec("DELETE FROM `blocks` WHERE `x` = ${p.x} AND `y` = ${p.y} AND `z` = ${p.z}")? } catch { e => fail trouble(m.path, "cannot delete a block", e) }
+}
+
 /// Where all saved blocks are.
 pub fn MapFile.list(mut m: MapFile) -> Vec<Pos> needs { std.sys.Fs } fails { BadWorld } {
     let rows = try { m.db.query("SELECT `x`, `y`, `z` FROM `blocks` ORDER BY `z`, `y`, `x`")? } catch { e => fail trouble(m.path, "cannot list blocks", e) }

@@ -265,3 +265,32 @@ priv fn can_spread(vol: Volume, i: u64, plane: u64) -> bool {
     }
     false
 }
+
+/// What `VoxelManip:calc_lighting` does: sunlight from the top of an area downwards, then light spreads through the whole
+/// box. `shadow` says whether what is above the area keeps the sun out.
+@overflow(wrap)
+pub fn light_box(nodes: Nodes, mut vol: Volume, lo: Pos, hi: Pos, water_level: i32, shadow: bool) {
+    let _ = classify(nodes, mut vol)
+    let nx = vol.nx.to_u64()
+    for z in lo.z..=hi.z { for x in lo.x..=hi.x {
+        let i = vol.index(x, hi.y, z)
+        // Above the box is nothing that could be known.
+        let above = if hi.y + 1 < vol.min.y + vol.ny { vol.ids[i + nx] } else { IGNORE }
+        if above == IGNORE { if water_level >= hi.y { continue } } else if vol.light[i + nx] & 15 != 15 && shadow { continue }
+        for _ in lo.y..=hi.y {
+            if vol.mark[i] & SUN == 0 { break }
+            vol.light[i] = 15
+            i -= nx
+        }
+    } }
+    seed_glow(nodes, mut vol)
+    let f = Flood.new()
+    spread(mut vol, 0, mut f)
+    spread(mut vol, 4, mut f)
+}
+
+/// The places in a box where a liquid can start to flow.
+pub fn flowing_in(nodes: Nodes, mut vol: Volume, mut out: Vec<Pos>) {
+    let _ = classify(nodes, mut vol)
+    find_flowing(vol, mut out)
+}

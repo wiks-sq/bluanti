@@ -518,6 +518,7 @@ ffi.metatype(Stack, {
 	end,
 })
 E.Stack = Stack
+E.struct_methods[Stack] = methods
 function E.globals_item_stack(...)
 	if select("#", ...) == 0 then return Stack() end
 	return read((...))

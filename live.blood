@@ -1,0 +1,415 @@
+/// The running world: blocks in memory, blocks on disk, and the generator for places nobody has been to.
+namespace bluanti
+
+/// A block that something waits for. Lua knows the request by its ticket.
+@derive(Copy)
+pub struct Wanted { pub at: Pos, pub ticket: i32 }
+
+pub struct Live {
+    pub map: WorldMap
+    /// The open [[MapFile]], which has to be closed and so cannot be a part of this struct.
+    priv file: u64
+    priv packer: Packer
+    pub world: World
+    pub makers: Vec<Maker>
+    priv day: Relight
+    priv night: Relight
+    /// Nodes where a liquid may have to flow, oldest first.
+    pub flowing: Vec<Pos>
+    /// Blocks to load or generate, first come first served.
+    pub wanted: Vec<Wanted> = []
+    pub next_wanted: u64 = 0
+    pub game_time: u32 = 0
+    /// Size of a chunk in blocks.
+    pub chunk: Pos
+    /// How far from the middle the generator goes, in nodes.
+    pub limit: i32
+    /// What went wrong with the world's files. The server stops when this is set.
+    pub trouble: Option<str> = .None
+    /// Version of the map that Lua was last shown.
+    priv shown: u32 = 0xffff_ffff
+    /// Keeps the last text given to Lua alive while Lua reads it.
+    priv reply: Vec<u8> = []
+}
+
+/// Luanti's world ends here, in nodes from the middle.
+pub const WORLD_END: i32 = 31007
+
+pub fn Live.open(dir: str, move world: World, chunk: Pos, limit: i32) -> Live needs { std.sys.Fs } fails { BadWorld } {
+    let file = match std.hot.try_box_new<MapFile>(MapFile.open(dir)?) {
+        .Ok(handle) => handle
+        .Err(file) => {
+            MapFile.close(move file)
+            fail BadWorld { why: "too many open worlds" }
+        }
+    }
+    let maker = Maker.new(chunk.x * 16, chunk.y * 16, chunk.z * 16)
+    Live { map: WorldMap.new(), file, packer: Packer.new(), world, makers: [move maker], day: Relight.new(), night: Relight.new(), flowing: [], chunk, limit }
+}
+
+pub fn Live.close(move w: Live) needs { std.sys.Fs } { MapFile.close(std.hot.box_into_inner<MapFile>(w.file)) }
+
+/// The slot of the block at `p`, read from disk when needed. [[NOWHERE]] when it never existed.
+pub fn Live.fetch(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
+    let slot = w.map.find(p)
+    if slot != NOWHERE { slot } else { w.load(p) }
+}
+
+@cold
+priv fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
+    let file = std.hot.box_take<MapFile>(w.file)
+    let found = try file.load(p)
+    std.hot.box_put<MapFile>(w.file, move file)
+    let data = match found {
+        .Ok(.Some(data)) => data
+        .Ok(.None) => return NOWHERE
+        .Err(BadWorld { why }) => {
+            w.trouble = .Some(why)
+            return NOWHERE
+        }
+    }
+    let .Ok(b) = try w.packer.unpack_all(data, mut w.world.nodes) else {
+        w.trouble = .Some("the block at (${p.x},${p.y},${p.z}) is damaged")
+        return NOWHERE
+    }
+    let slot = w.map.insert(p, move b)
+    w.day.joined(mut w.map, w.world.nodes, slot)
+    w.note_changes()
+    // It is as new as its copy on disk.
+    w.map.blocks[slot.to_u64()].dirty = false
+    slot
+}
+
+/// Like [[Live.fetch]], but makes an empty block where there is none.
+pub fn Live.fetch_or_make(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
+    let slot = w.fetch(p)
+    if slot != NOWHERE { slot } else { w.map.insert(p, Block.blank()) }
+}
+
+/// Counts the blocks whose light changed as changed.
+priv fn Live.note_changes(mut w: Live) {
+    for list in [std.mem.take(mut w.day.touched), std.mem.take(mut w.night.touched)] {
+        for slot in list {
+            w.map.blocks[slot.to_u64()].touched = false
+            w.map.blocks[slot.to_u64()].edition += 1
+        }
+    }
+}
+
+/// Replaces a node and corrects the light around it. False when its block is not in memory.
+pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8) -> bool {
+    let slot = w.map.find(block_of(p))
+    if slot == NOWHERE { return false }
+    // Luanti says that this worked, but leaves the node as it is.
+    if id == IGNORE { return true }
+    let i = within(p)
+    let s = slot.to_u64()
+    let old = w.world.nodes.optics[w.map.blocks[s].ids[i].to_u64()]
+    let new = w.world.nodes.optics[id.to_u64()]
+    let light = w.map.blocks[s].light[i]
+    w.map.blocks[s].ids[i] = id
+    w.map.blocks[s].param2[i] = param2
+    if old == new {
+        w.map.blocks[s].light[i] = if new & CLEAR != 0 { light } else { param1 }
+        w.map.blocks[s].dirty = true
+        w.map.blocks[s].edition += 1
+    } else {
+        w.map.blocks[s].light[i] = if new & CLEAR != 0 { 0 } else { param1 }
+        w.day.replaced(mut w.map, w.world.nodes, slot, i, light, old)
+        w.note_changes()
+    }
+    for d in [Pos.at(0, 1, 0), Pos.at(0, 0, 1), Pos.at(1, 0, 0), Pos.at(0, 0, -1), Pos.at(-1, 0, 0), Pos.at(0, -1, 0), Pos {}] {
+        let q = p.plus(d)
+        let near = w.map.find(block_of(q))
+        if near == NOWHERE { continue }
+        let there = w.map.blocks[near.to_u64()].ids[within(q)]
+        if there == AIR || w.world.nodes.has(there, LIQUID) { w.flowing.push(q) }
+    }
+    true
+}
+
+priv fn beyond(p: Pos, limit: i32) -> bool { p.x < -limit || p.x > limit || p.y < -limit || p.y > limit || p.z < -limit || p.z > limit }
+
+/// The first block of the chunk that `block` belongs to.
+pub fn Live.chunk_of(w: Live, block: Pos) -> Pos {
+    Pos.at(chunk_start(block.x, w.chunk.x), chunk_start(block.y, w.chunk.y), chunk_start(block.z, w.chunk.z))
+}
+priv fn chunk_start(at: i32, size: i32) -> i32 {
+    let shift = -size / 2
+    let n = at - shift
+    (if n >= 0 { n / size } else { (n + 1) / size - 1 }) * size + shift
+}
+
+/// Generates the chunk whose first block is `lo` with the given maker. False at the end of the world.
+pub fn Live.generate(mut w: Live, lo: Pos, maker: u64) -> bool needs { std.sys.Fs } {
+    let first = Pos.at(lo.x - 1, lo.y - 1, lo.z - 1)
+    let last = lo.plus(w.chunk)
+    if beyond(first, w.limit / 16) || beyond(last, w.limit / 16) { return false }
+    for x in first.x..last.x + 1 { for z in first.z..last.z + 1 { for y in first.y..last.y + 1 {
+        let p = Pos.at(x, y, z)
+        if w.fetch(p) != NOWHERE { continue }
+        let b = Block.blank()
+        // Luanti's rule of thumb for which blocks get no sunlight from above.
+        b.underground = y * 17 <= w.world.v7.water_level
+        let _ = w.map.insert(p, move b)
+    } } }
+    if w.trouble is .Some(_) { return false }
+    w.makers[maker].aim(Pos.at(lo.x * 16, lo.y * 16, lo.z * 16))
+    w.map.read(mut w.makers[maker].vol)
+    w.makers[maker].make(w.world)
+    w.map.write(w.makers[maker].vol)
+    for x in lo.x..last.x { for y in lo.y..last.y { for z in lo.z..last.z { w.map.blocks[w.map.find(Pos.at(x, y, z)).to_u64()].stamp = w.game_time } } }
+    for p in w.makers[maker].flowing { w.flowing.push(p) }
+    true
+}
+
+/// Brings a block into memory, generating its chunk when nobody has been there. Returns how, as Lua numbers it.
+pub fn Live.provide_block(mut w: Live, p: Pos) -> i32 needs { std.sys.Fs } {
+    if beyond(p, WORLD_END / 16) { return EMERGE_CANCELLED }
+    let there = w.map.find(p)
+    if there != NOWHERE && w.map.blocks[there.to_u64()].generated { return EMERGE_FROM_MEMORY }
+    let slot = w.fetch(p)
+    if slot != NOWHERE && w.map.blocks[slot.to_u64()].generated { return EMERGE_FROM_DISK }
+    if w.generate(w.chunk_of(p), 0) { EMERGE_GENERATED } else { EMERGE_CANCELLED }
+}
+
+/// Works out the light of the blocks from `lo` to `hi` anew. False when some of them do not exist yet.
+pub fn Live.repair(mut w: Live, lo: Pos, hi: Pos) -> bool needs { std.sys.Fs } {
+    let all = true
+    for x in lo.x..hi.x + 1 { for y in lo.y..hi.y + 1 { for z in lo.z..hi.z + 1 {
+        let p = Pos.at(x, y, z)
+        let slot = w.fetch(p)
+        if slot == NOWHERE || !w.map.blocks[slot.to_u64()].generated {
+            all = false
+            continue
+        }
+        let _ = w.fetch(p.plus(AROUND[1]))
+        repair_light(mut w.day, mut w.night, mut w.map, w.world.nodes, slot)
+        w.note_changes()
+    } } }
+    all
+}
+
+/// Copies the blocks of `area` out of the map. Blocks that are not in memory leave `gone` set to 1.
+@overflow(wrap)
+pub fn Live.copy_out(mut w: Live, area: Box3, from: Pos, to: Pos, mut ids: [u16], mut light: [u8], mut param2: [u8], mut gone: [u8]) needs { std.sys.Fs } {
+    for z in from.z..to.z + 1 { for y in from.y..to.y + 1 { for x in from.x..to.x + 1 {
+        let p = Pos.at(x, y, z)
+        if knows(area, gone, p) || beyond(p, WORLD_END / 16) { continue }
+        let slot = w.fetch_or_make(p)
+        let b: view Block = w.map.blocks[slot.to_u64()]
+        for row in 0..256u64 {
+            let at = area.index(node_in(p, row * 16))
+            let first = row * 16
+            std.slice.copy_from(mut ids[at..at + 16], b.ids[first..first + 16])
+            std.slice.copy_from(mut light[at..at + 16], b.light[first..first + 16])
+            std.slice.copy_from(mut param2[at..at + 16], b.param2[first..first + 16])
+            std.simd.u8x16.store_slice(std.simd.u8x16.splat(0), mut gone, at)
+        }
+    } } }
+}
+
+/// Whether something is known about any node of a block.
+priv fn knows(area: Box3, gone: [u8], p: Pos) -> bool {
+    for row in 0..256u64 {
+        if (std.simd.u8x16.load_slice(gone, area.index(node_in(p, row * 16))) == std.simd.u8x16.splat(0)).any() { return true }
+    }
+    false
+}
+
+/// Replaces the nodes of the map by those in the arrays. With `relight`, sunlight and lamps are worked out too.
+@overflow(wrap)
+pub fn Live.copy_in(mut w: Live, area: Box3, ids: [u16], mut light: [u8], param2: [u8], gone: [u8], relight: bool) needs { std.sys.Fs } {
+    let lo = area.lo()
+    let hi = area.hi()
+    if relight {
+        for x in lo.x..hi.x + 1 { for z in lo.z..hi.z + 1 { let _ = w.fetch(Pos.at(x, hi.y + 1, z)) } }
+        prepare_light(mut w.day, mut w.night, mut w.map, w.world.nodes, area, ids, mut light, gone)
+    }
+    for z in lo.z..hi.z + 1 { for y in lo.y..hi.y + 1 { for x in lo.x..hi.x + 1 {
+        let p = Pos.at(x, y, z)
+        if !knows(area, gone, p) || beyond(p, WORLD_END / 16) { continue }
+        let s = w.fetch_or_make(p).to_u64()
+        for row in 0..256u64 {
+            let at = area.index(node_in(p, row * 16))
+            let to = row * 16
+            let skip = equal16(ids, at, IGNORE)
+            if skip == 0 {
+                std.slice.copy_from(mut w.map.blocks[s].ids[to..to + 16], ids[at..at + 16])
+                std.slice.copy_from(mut w.map.blocks[s].light[to..to + 16], light[at..at + 16])
+                std.slice.copy_from(mut w.map.blocks[s].param2[to..to + 16], param2[at..at + 16])
+            } else if skip != 0xffff {
+                for k in 0..16u64 {
+                    if ids[at + k] == IGNORE { continue }
+                    w.map.blocks[s].ids[to + k] = ids[at + k]
+                    w.map.blocks[s].light[to + k] = light[at + k]
+                    w.map.blocks[s].param2[to + k] = param2[at + k]
+                }
+            }
+        }
+        w.map.blocks[s].dirty = true
+        w.map.blocks[s].edition += 1
+    } } }
+    if relight {
+        w.day.finish(mut w.map, w.world.nodes, 0, lo, hi)
+        w.night.finish(mut w.map, w.world.nodes, 4, lo, hi)
+        w.note_changes()
+    }
+}
+
+/// Saves every changed block.
+pub fn Live.save(mut w: Live) needs { std.sys.Fs } fails { BadWorld } {
+    let out: Vec<(Pos, Vec<u8>)> = []
+    let slots = w.map.all()
+    for slot in slots {
+        let s = slot.to_u64()
+        if w.map.blocks[s].dirty { out.push((w.map.places[s], w.packer.pack(w.map.blocks[s], .Some(w.world.nodes)))) }
+    }
+    if out.is_empty() { return }
+    let file = std.hot.box_take<MapFile>(w.file)
+    let saved = try file.save(out)
+    std.hot.box_put<MapFile>(w.file, move file)
+    match saved {
+        .Ok(_) => for slot in slots { w.map.blocks[slot.to_u64()].dirty = false }
+        .Err(problem) => fail problem
+    }
+}
+
+/// Where the blocks on disk are.
+pub fn Live.saved(mut w: Live) -> Vec<Pos> needs { std.sys.Fs } {
+    let file = std.hot.box_take<MapFile>(w.file)
+    let list = try file.list()
+    std.hot.box_put<MapFile>(w.file, move file)
+    match list {
+        .Ok(places) => places
+        .Err(BadWorld { why }) => {
+            w.trouble = .Some(why)
+            []
+        }
+    }
+}
+
+/// Removes a block from memory and from disk.
+pub fn Live.delete(mut w: Live, p: Pos) -> bool needs { std.sys.Fs } {
+    let file = std.hot.box_take<MapFile>(w.file)
+    let done = try file.delete(p)
+    std.hot.box_put<MapFile>(w.file, move file)
+    if done is .Err(BadWorld { why }) {
+        w.trouble = .Some(why.clone())
+        return false
+    }
+    let slot = w.map.find(p)
+    if slot != NOWHERE { let _ = w.map.take(slot) }
+    true
+}
+
+/// See `bl_timer`.
+pub fn Live.timer(mut w: Live, p: Pos, what: i32, timeout: f32, elapsed: f32) -> f64 needs { std.sys.Fs } {
+    let slot = w.fetch(block_of(p))
+    if slot == NOWHERE { return 0.0 }
+    let at = within(p).to_u16()
+    let s = slot.to_u64()
+    match what {
+        2 => w.map.blocks[s].set_timer(at, timeout.to_f64(), elapsed.to_f64())
+        3 => w.map.blocks[s].drop_timer(at)
+        _ => if w.map.blocks[s].timer(at) is .Some(t) {
+            // Luanti keeps both in single precision.
+            return (if what == 0 { t.timeout } else { t.timeout - (t.due - w.map.blocks[s].clock) }).to_f32().to_f64()
+        }
+    }
+    0.0
+}
+
+/// How much of the daylight at a node comes from the sun and not from a lamp: follows brighter nodes to where the two
+/// differ, like Luanti's `findSunlight`.
+pub fn Live.sunlight(mut w: Live, start: Pos) -> u8 needs { std.sys.Fs } {
+    let found: i32 = 0
+    let seen: Map<Pos, i32> = Map.new()
+    seen.insert(start, 0)
+    let stack: Vec<(Pos, i32)> = [(start, 0)]
+    while stack.try_pop() is .Some((from, steps)) {
+        for d in [5u64, 0, 3, 2, 4, 1] {
+            let p = from.plus(AROUND[d])
+            if seen.get_view(p) is .Some(before) { if steps + 1 >= before { continue } }
+            let slot = w.fetch(block_of(p))
+            if slot == NOWHERE { continue }
+            let b: view Block = w.map.blocks[slot.to_u64()]
+            let i = within(p)
+            if !w.world.nodes.has(b.ids[i], SUN) {
+                seen.insert(p, -1)
+                continue
+            }
+            seen.insert(p, steps + 1)
+            let day = (b.light[i] & 15).to_i32()
+            if day - (steps + 1) <= found { continue }
+            if day > (b.light[i] >> 4).to_i32() { found = day - (steps + 1) } else { stack.push((p, steps + 1)) }
+        }
+    }
+    found.to_u8()
+}
+
+priv fn has_kind(kinds: [u16], id: u16) -> bool {
+    for k in kinds { if k == id { return true } }
+    false
+}
+
+/// Bits of the nodes `from` to `to` (within a row of 16) that are of one of the kinds.
+@inline(always)
+priv fn row_hits(ids: [u16], at: u64, kinds: [u16]) -> u32 {
+    let row = std.simd.u16x16.load_slice(ids, at)
+    let hits: u32 = 0
+    for k in kinds { hits = hits | (row == std.simd.u16x16.splat(k)).bitmask() }
+    hits
+}
+
+/// The bits of a row of 16 nodes that lie between `lo` and `hi`.
+@inline
+priv fn span(lo: i32, hi: i32, base: i32) -> u32 {
+    let from = std.num.max(lo - base, 0).to_u32()
+    let to = std.num.min(hi - base, 15).to_u32()
+    (0xffffu32 >> (15 - to)) & (0xffffu32 << from)
+}
+
+/// See `bl_find_nodes`. Places without a block in memory count as [[IGNORE]].
+pub fn Live.find_nodes(w: Live, lo: Pos, hi: Pos, kinds: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let blind = has_kind(kinds, IGNORE)
+    let first = block_of(lo)
+    let last = block_of(hi)
+    for bz in first.z..last.z + 1 { for bx in first.x..last.x + 1 { for by in first.y..last.y + 1 {
+        let slot = w.map.find(Pos.at(bx, by, bz))
+        if slot == NOWHERE && !blind { continue }
+        let mask = span(lo.x, hi.x, bx * 16)
+        for z in std.num.max(lo.z, bz * 16)..std.num.min(hi.z, bz * 16 + 15) + 1 { for y in std.num.max(lo.y, by * 16)..std.num.min(hi.y, by * 16 + 15) + 1 {
+            let row = within(Pos.at(0, y, z))
+            let hits = if slot == NOWHERE { mask } else { row_hits(w.map.blocks[slot.to_u64()].ids, row, kinds) & mask }
+            while hits != 0 {
+                let k = hits.trailing_zeros()
+                hits = hits & (hits - 1)
+                let id = if slot == NOWHERE { IGNORE } else { w.map.blocks[slot.to_u64()].ids[row + k.to_u64()] }
+                push_place(mut out, Pos.at(bx * 16 + k.to_i32(), y, z))
+                let which: u64 = 0
+                while kinds[which] != id { which += 1 }
+                push_half(mut out, which.to_u32())
+            }
+        } }
+    } } }
+    out
+}
+
+pub fn Live.any_node(w: Live, lo: Pos, hi: Pos, kinds: [u16]) -> bool {
+    let first = block_of(lo)
+    let last = block_of(hi)
+    for bz in first.z..last.z + 1 { for bx in first.x..last.x + 1 { for by in first.y..last.y + 1 {
+        let slot = w.map.find(Pos.at(bx, by, bz))
+        if slot == NOWHERE {
+            if has_kind(kinds, IGNORE) { return true }
+            continue
+        }
+        let mask = span(lo.x, hi.x, bx * 16)
+        for z in std.num.max(lo.z, bz * 16)..std.num.min(hi.z, bz * 16 + 15) + 1 { for y in std.num.max(lo.y, by * 16)..std.num.min(hi.y, by * 16 + 15) + 1 {
+            if row_hits(w.map.blocks[slot.to_u64()].ids, within(Pos.at(0, y, z)), kinds) & mask != 0 { return true }
+        } }
+    } } }
+    false
+}

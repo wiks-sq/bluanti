@@ -3,7 +3,7 @@ namespace bluanti
 
 priv const USAGE: str = "usage: bluanti parity WORLD_DIR SEED\n       bluanti speed WORLD_DIR SEED ROUNDS\n       bluanti resave WORLD_DIR\n       bluanti serve GAME_DIR WORLD_DIR SHARE_DIR [CONFIG_FILE]"
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
     try {
         if args.len() == 3 && args[0] == "parity" { return run_parity(args[1], args[2])? }
@@ -60,11 +60,16 @@ priv fn run_resave(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
 }
 
 /// Loads a game and its mods and runs the world until something asks to stop.
-priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaVm, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
+priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaVm, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { BadWorld } {
     try {
         let game = Game.open(game_dir)?
         let own = if config == "" { Settings.new() } else { Settings.read(config)? }
-        let settings = Config { own, game: Settings.read("${game_dir}/minetest.conf")?, defaults: Settings.read("${paths.share}/defaults.conf")?, path: config.clone() }
+        let settings = Config {
+            own, game: Settings.read("${game_dir}/minetest.conf")?, defaults: Settings.read("${paths.share}/defaults.conf")?, path: config.clone()
+            map: Settings.new(), map_defaults: Settings.new()
+        }
+        std.sys.Fs.make_dir_all(paths.world)?
+        settings.map = read_map_settings(settings, Settings.read("${paths.share}/map_defaults.conf")?, paths.world)?
         let missing: Vec<str> = []
         let folders: Vec<str> = ["${paths.share}/mods"]
         for folder in (std.sys.Env.var("LUANTI_MOD_PATH") ?? "").split(":") { if folder != "" { folders.push(folder.clone()) } }
@@ -76,8 +81,21 @@ priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaVm
         let lua = Lua.start(engine)?
         say_log(3, "loaded in ${(std.sys.Clock.now() - started) / 1_000_000} ms")
         let stopped: Option<LuaError> = try {
-            while lua.event(1, 0.09, 0.0, [])? == 0 { std.sys.Clock.sleep(std.time.millis(90)) }
+            let world = std.hot.try_with_box_mut<Engine, u64>(lua.engine, |mut e: Engine| -> u64 { e.live }) ?? 0
+            let saved = std.sys.Clock.now()
+            while lua.event(1, 0.09, 0.0, [])? == 0 {
+                let woke = std.sys.Clock.now()
+                provide_blocks(lua, world, woke + 80_000_000)?
+                if std.sys.Clock.now() - saved > SAVE_EVERY {
+                    let _ = lua.event(5, 0.0, 0.0, [])?
+                    saved = std.sys.Clock.now()
+                }
+                if take_trouble(world) is .Some(why) { fail LuaError { text: why } }
+                let spent = (std.sys.Clock.now() - woke) / 1_000_000
+                if spent < 90 { std.sys.Clock.sleep(std.time.millis((90 - spent).to_i64())) }
+            }
             let _ = lua.event(2, 0.0, 0.0, [])?
+            if take_trouble(world) is .Some(why) { fail LuaError { text: why } }
             Option.None
         } catch { e => Option.Some(e) }
         Lua.close(move lua)
@@ -85,7 +103,26 @@ priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaVm
         0
     } catch {
         BadMods { why } => fail BadWorld { why }
+        std.os.Errno { .. } => fail BadWorld { why: "the system has no random numbers for a seed" }
         LuaError { text } => fail BadWorld { why: text }
         std.sys.IoError { kind, path } => fail BadWorld { why: "${path}: ${kind.message()}" }
     }
 }
+
+/// Nanoseconds between two saves, as in Luanti.
+priv const SAVE_EVERY: u64 = 5_300_000_000
+
+/// Loads and generates wanted blocks until none are left or the time is up, and tells Lua.
+priv fn provide_blocks(lua: Lua, world: u64, until: u64) needs { LuaVm, std.Unsafe, std.sys.Clock, std.sys.Fs } fails { LuaError } {
+    let news: Vec<u8> = []
+    while std.sys.Clock.now() < until && work_on_wanted(world) is .Some((wanted, how)) {
+        if how == EMERGE_GENERATED {
+            let _ = lua.event(3, 0.0, 0.0, [])?
+        }
+        for n in [wanted.ticket, how, wanted.at.x, wanted.at.y, wanted.at.z] { push_number(mut news, n.cast_unsigned().to_u64()) }
+        let _ = lua.event(4, 0.0, 0.0, news)?
+        news.clear()
+    }
+}
+
+priv fn take_trouble(world: u64) -> Option<str> { std.hot.try_with_box_mut<Live, Option<str>>(world, |mut w: Live| -> Option<str> { w.trouble.clone() }) ?? .None }
