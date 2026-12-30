@@ -3,7 +3,7 @@
 The order is by what a playable, compatible server needs next. "Done" means checked against Luanti 5.18.1.
 
 - [x] Noise, random generators: bit-identical, unit tests with values from the original code
-- [x] v7 map generator: identical in four test regions, 9–14 times faster per thread
+- [x] v7 map generator: identical in four test regions, 9–13.5 times faster per thread
 - [ ] Generate chunks on all cores (neighbouring chunks never at the same time)
 - [x] LuaJIT inside Blood, calling the engine through `ffi`, with Luanti's mod security
 - [x] Luanti's `builtin` and two games load: 43,589 values of their definitions are the same as in Luanti
@@ -11,6 +11,7 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] The world as mods see it: nodes, light after every change, metadata, timers, searches, VoxelManip, noise and random
   numbers. With the line above, 20,540 calls give Luanti's results
 - [ ] Entities and dropped items; placing schematics and trees; pass devtest's unit tests
+  (next: `share/engine/object.lua` only has references to nobody; port `luaentity_sao.cpp`, `unit_sao.cpp`, `collision.cpp`)
 - [x] The map's own settings (`map_meta.txt`), also when mods change them
 - [ ] Mod storage on disk, scripts for map generator threads
 - [x] Block format 29, zstd, `map.sqlite`: every block of the four reference worlds is unchanged after bluanti rewrites it

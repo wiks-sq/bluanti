@@ -28,10 +28,10 @@ Both sides show the best of several runs. Luanti is 5.18.1 built with `-O3` and 
 
 | Region | Luanti | bluanti | Faster |
 |---|---|---|---|
-| minetest_game, surface | 68.9 ms | 7.4 ms | 9.3× |
-| minetest_game, far from the centre | 55.0 ms | 5.0 ms | 11.0× |
-| minetest_game, 1000 nodes down | 54.1 ms | 5.9 ms | 9.2× |
-| devtest | 46.8 ms | 3.3 ms | 14.0× |
+| minetest_game, surface | 68.7 ms | 7.6 ms | 9.0× |
+| minetest_game, far from the centre | 55.0 ms | 4.6 ms | 11.9× |
+| minetest_game, 1000 nodes down | 54.2 ms | 6.0 ms | 9.0× |
+| devtest | 47.0 ms | 3.5 ms | 13.5× |
 
 These numbers cover the C++ part of map generation only: no Lua, no saving, no network. Repeat them with `./dev speed`.
 
