@@ -5,5 +5,15 @@ Package {
     entry: "bluanti.main"
     toolchain: "0.0.28"
     caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["bl_*", "lu_*"]
+        linux: Link {
+            c_sources: ["native/lua.c", "native/lstrpack.c"]
+            include_dirs: ["native", "vendor/luajit/include"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["luajit-5.1", "m", "dl"]
+            ld_flags: ["-Lvendor/luajit/lib"]
+        }
+    }
     deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
 }

@@ -1,0 +1,216 @@
+/// Settings in Luanti's text format: `name = value`, groups in braces, long values between lines of three quotes.
+namespace bluanti
+
+pub enum Setting { Text(str), Group(Settings) }
+
+pub struct Settings { pub entries: Map<str, Setting> }
+
+priv const LONG: str = "\"\"\""
+
+pub fn Settings.new() -> Settings { Settings { entries: Map.new() } }
+
+priv enum Line { Skip, End, Pair(str, str), Group(str), Long(str) }
+
+priv fn read_line(line: str, inner: bool) -> Line {
+    let t = line.trim()
+    if t == "" || t.starts_with("#") { return .Skip }
+    if inner && t == "}" { return .End }
+    let .Ok(at) = try t.find("=") else { return .Skip }
+    let name = t[0..at].trim()
+    let value = t[at + 1..t.len()].trim()
+    if value == "{" { return .Group(name) }
+    if value == LONG { return .Long(name) }
+    .Pair(name, value)
+}
+
+/// Collects lines up to the closing quotes.
+priv fn read_long(lines: [str], mut at: u64) -> str {
+    let from = at
+    while at < lines.len() && lines[at] != LONG { at += 1 }
+    let text = std.text.join(lines[from..at].to_vec(), "\n")
+    at += 1
+    text
+}
+
+/// Groups nested deeper than this are skipped, so that a file cannot exhaust the stack.
+priv const MAX_DEPTH: u64 = 64
+
+priv fn read_block(lines: [str], mut at: u64, depth: u64) -> Settings {
+    let s = Settings.new()
+    while at < lines.len() {
+        let line = read_line(lines[at], depth > 0)
+        at += 1
+        match line {
+            .Skip => {}
+            .End => return s
+            .Pair(name, value) => { s.entries.insert(name, .Text(value)) }
+            .Group(name) => if depth < MAX_DEPTH { s.entries.insert(name, .Group(read_block(lines, mut at, depth + 1))) }
+            .Long(name) => { s.entries.insert(name, .Text(read_long(lines, mut at))) }
+        }
+    }
+    s
+}
+
+pub fn Settings.parse(text: str) -> Settings {
+    let at: u64 = 0
+    read_block(text.split("\n"), mut at, 0)
+}
+
+/// A file's text, or nothing when there is no such file. A file that is there but cannot be read is a failure, so that
+/// it is never taken for an empty one.
+pub fn read_if_there(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.read(path) {
+        .Ok(data) => std.text.from_utf8_lossy(data)
+        .Err(e) => if e.kind is .NotFound { "" } else { fail e }
+    }
+}
+
+/// Reads a settings file. A missing one counts as empty.
+pub fn Settings.read(path: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError } { Settings.parse(read_if_there(path)?) }
+
+pub fn Settings.get(s: Settings, name: str) -> Option<str> {
+    if s.entries.get_view(name) is .Some(.Text(t)) { .Some(t.clone()) } else { .None }
+}
+
+/// Whether Luanti takes the text for "yes".
+pub fn is_yes(text: str) -> bool {
+    let t = std.text.ascii_lower_str(text.trim())
+    t == "y" || t == "yes" || t == "true" || leading_int(t) != 0
+}
+
+/// The whole number a text starts with, like C's `atoi`.
+pub fn leading_int(text: str) -> i64 {
+    let b = std.bytes.of_str(text.trim())
+    let at: u64 = 0
+    let minus = b.len() > 0 && b[0] == 45
+    if b.len() > 0 && (b[0] == 45 || b[0] == 43) { at = 1 }
+    let n: i64 = 0
+    while at < b.len() && b[at] >= 48 && b[at] <= 57 && n < 1_000_000_000_000 {
+        n = n * 10 + (b[at] - 48).to_i64()
+        at += 1
+    }
+    if minus { -n } else { n }
+}
+
+/// Whether a name may be used for a setting.
+pub fn name_ok(name: str) -> bool {
+    for c in std.bytes.of_str(name) { if c <= 32 || c == 61 || c == 34 || c == 123 || c == 125 || c == 35 { return false } }
+    true
+}
+
+pub fn value_ok(value: str) -> bool { !value.starts_with(LONG) && !value.contains("\n${LONG}") }
+
+/// Changes a setting, unless the file format could not hold it.
+pub fn Settings.set(mut s: Settings, name: str, value: str) -> bool {
+    if !name_ok(name) || !value_ok(value) { return false }
+    s.entries.insert(name.clone(), .Text(value.clone()))
+    true
+}
+
+priv fn write_entry(mut out: Vec<u8>, name: str, value: Setting, depth: u64) {
+    for _ in 0..depth { out.push_byte(9) }
+    match value {
+        .Text(t) => if t.contains("\n") { out.push_str("${name} = ${LONG}\n${t}\n${LONG}\n") } else { out.push_str("${name} = ${t}\n") }
+        .Group(g) => {
+            out.push_str("${name} = {\n")
+            for k in g.sorted_names() { if g.entries.get_view(k) is .Some(v) { write_entry(mut out, k, v, depth + 1) } }
+            for _ in 0..depth + 1 { out.push_byte(9) }
+            out.push_str("}\n")
+        }
+    }
+}
+
+priv fn entry_text(name: str, value: Setting) -> Vec<u8> {
+    let out: Vec<u8> = []
+    write_entry(mut out, name, value, 0)
+    out
+}
+
+pub fn Settings.sorted_names(s: Settings) -> Vec<str> {
+    let names = s.entries.keys()
+    names.sort()
+    names
+}
+
+/// The text of a settings file after changes: comments, the order of lines and unchanged settings stay as they are,
+/// removed settings go, new ones are added at the end.
+pub fn Settings.rewrite(s: Settings, old: str) -> str {
+    let out: Vec<u8> = []
+    let lines = old.split("\n")
+    if lines.len() > 0 && lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) }
+    let at: u64 = 0
+    if s.rewrite_block(mut out, lines, mut at, 0) { std.Vec.into_str_lossy(move out) } else { old.clone() }
+}
+
+/// Copies one level of the file from line `at` on, with the values of `s`. Says whether anything changed. Closing braces
+/// of groups that were there lose their indentation, as in Luanti.
+priv fn Settings.rewrite_block(s: Settings, mut out: Vec<u8>, lines: Vec<str>, mut at: u64, depth: u64) -> bool {
+    let changed = false
+    let seen: Set<str> = Set.new()
+    while at < lines.len() {
+        let first = at
+        let line = read_line(lines[at], depth > 0)
+        at += 1
+        let (name, was) = match line {
+            .Pair(n, v) => (n, Setting.Text(v))
+            .Long(n) => (n, Setting.Text(read_long(lines, mut at)))
+            .Group(n) => {
+                if s.entries.get_view(n) is .Some(.Group(inner)) {
+                    out.push_str("${lines[first]}\n")
+                    if inner.rewrite_block(mut out, lines, mut at, depth + 1) { changed = true }
+                    seen.insert(n)
+                    continue
+                }
+                (n, Setting.Group(read_block(lines, mut at, depth + 1)))
+            }
+            .End => break
+            _ => {
+                out.push_str("${lines[first]}\n")
+                continue
+            }
+        }
+        if s.entries.get_view(name) is .Some(v) {
+            if entry_text(name, v) == entry_text(name, was) {
+                for l in lines[first..at] { out.push_str("${l}\n") }
+            } else {
+                changed = true
+                if !seen.contains(name) { write_entry(mut out, name, v, depth) }
+            }
+            seen.insert(name)
+        } else {
+            changed = true
+        }
+    }
+    for name in s.sorted_names() {
+        if !seen.contains(name) && s.entries.get_view(name) is .Some(v) {
+            write_entry(mut out, name, v, depth)
+            changed = true
+        }
+    }
+    if depth > 0 { out.push_str("}\n") }
+    changed
+}
+
+/// Writes the settings to a file in one step, so a crash leaves the old file or the new one.
+pub fn Settings.write(s: Settings, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = read_if_there(path)?
+    let new = s.rewrite(old)
+    if new != old { std.sys.Fs.write_atomic(path, std.bytes.of_str(new))? }
+}
+
+/// The settings in force: the server's own over the game's over the defaults.
+pub struct Config { pub own: Settings, pub game: Settings, pub defaults: Settings, pub path: str }
+
+pub fn Config.find(c: Config, name: str) -> Option<view Setting> from { c } {
+    if c.own.entries.get_view(name) is .Some(v) { return .Some(v) }
+    if c.game.entries.get_view(name) is .Some(v) { return .Some(v) }
+    c.defaults.entries.get_view(name)
+}
+
+pub fn Config.get(c: Config, name: str) -> str { if c.find(name) is .Some(.Text(t)) { t.clone() } else { "" } }
+
+pub fn Config.flag(c: Config, name: str) -> bool { is_yes(c.get(name)) }
+
+pub fn Config.int(c: Config, name: str) -> i64 { leading_int(c.get(name)) }
+
+pub fn Config.float(c: Config, name: str) -> f64 { std.num.parse_f64(c.get(name).trim()) ?? 0.0 }

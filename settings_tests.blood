@@ -1,0 +1,58 @@
+namespace bluanti
+
+priv const SAMPLE: str = "# a comment\nport = 30001\n  name=  My world \nbroken line\ncave = {\n\tspread = (1,2,3)\n\tinner = {\n\t\tx = 1\n}\n}\nmotd = \"\"\"\nfirst\n\nthird = 3\n\"\"\"\n"
+
+test "settings hold plain, long and grouped values" {
+    let s = Settings.parse(SAMPLE)
+    assert s.entries.len() == 4
+    assert s.get("port") == .Some("30001") && s.get("name") == .Some("My world")
+    assert s.get("motd") == .Some("first\n\nthird = 3")
+    let .Some(.Group(cave)) = s.entries.get_view("cave") else { assert false; return }
+    let .Some(.Group(inner)) = cave.entries.get_view("inner") else { assert false; return }
+    assert cave.get("spread") == .Some("(1,2,3)") && inner.get("x") == .Some("1")
+    assert s.get("cave") == .None
+}
+
+test "rewriting keeps comments and order" {
+    let s = Settings.parse(SAMPLE)
+    assert s.set("port", "5") && s.set("added", "yes")
+    s.entries.remove("name")
+    let text = s.rewrite(SAMPLE)
+    assert text == "# a comment\nport = 5\nbroken line\ncave = {\n\tspread = (1,2,3)\n\tinner = {\n\t\tx = 1\n}\n}\nmotd = \"\"\"\nfirst\n\nthird = 3\n\"\"\"\nadded = yes\n"
+    assert s.rewrite(text) == text
+    assert Settings.parse(SAMPLE).rewrite(SAMPLE) == SAMPLE
+}
+
+test "a changed group is written with Luanti's indentation" {
+    let s = Settings.parse("g = {\n# gone\na = 1\n}\n")
+    s.entries.insert("g", .Group(Settings.parse("b = 2\na = 1")))
+    assert s.rewrite("g = {\n# kept\na = 1\n}\n") == "g = {\n# kept\na = 1\n\tb = 2\n}\n"
+    assert s.rewrite("") == "g = {\n\ta = 1\n\tb = 2\n\t}\n"
+}
+
+test "groups nested without end do not exhaust the stack" {
+    let text: Vec<u8> = []
+    for _ in 0..200000 { text.push_str("a = {\n") }
+    assert Settings.parse(std.Vec.into_str_lossy(move text)).entries.len() == 1
+}
+
+test "names and values the format cannot hold are refused" {
+    let s = Settings.new()
+    assert !s.set("a b", "1") && !s.set("a=b", "1") && !s.set("a", "x\n\"\"\"\nsecure = 1")
+    assert s.entries.len() == 0
+}
+
+test "yes and numbers read like Luanti" {
+    assert is_yes(" True ") && is_yes("1") && is_yes("-2x") && !is_yes("on") && !is_yes("0") && !is_yes("")
+    assert leading_int("12abc") == 12 && leading_int("-7") == -7 && leading_int("x") == 0
+}
+
+priv fn mk(name: str, needs: Vec<str>, wants: Vec<str>) -> Mod { Mod { name: name.clone(), path: "/${name}", place: name.clone(), depth: 0, depends: needs.clone(), wants: wants.clone() } }
+
+test "mods load after what they depend on, in Luanti's order" {
+    let mods: Vec<Mod> = [mk("a", ["c"], []), mk("b", [], ["missing"]), mk("c", [], []), mk("d", ["a"], ["b"])]
+    let order = sort_mods(mods, "", "")?
+    assert std.text.join(order.map(|m: Mod| -> str { m.name.clone() }), " ") == "c a b d"
+    let bad = try { let _ = sort_mods([mk("a", ["b"], []), mk("b", ["a"], [])], "", "")?; "" } catch { e => e.why }
+    assert bad.contains("a") && bad.contains("b")
+}

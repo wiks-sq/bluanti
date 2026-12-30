@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Project tasks. usage: ./dev TASK
+#   setup       fetch and build LuaJIT into vendor/ (once)
 #   check       type-check, lint
 #   test        unit tests
 #   build       optimized build to bin/bluanti
 #   reference   build the real Luanti in Docker and generate the comparison worlds (slow, once)
 #   parity      compare generated worlds with the real Luanti's, node for node
+#   api         run the same Lua calls in the real Luanti and here, and compare every result
+#   defs        load two games and compare every definition with the real Luanti's
 #   resave      let bluanti rewrite the real server's worlds and check that nothing changes
 #   speed       time the generator on the same chunks, both implementations
 #   gate        everything above but speed: run before every commit
@@ -42,6 +45,7 @@ reference() {
   local empty; empty=$(mktemp -d)
   docker build -t luanti-ref:parity -f tools/reference/Dockerfile.parity "$empty"
   rmdir "$empty"
+  LUANTI_REF=$cache ./tools/defs.sh reference
   local w; for w in "${worlds[@]}"; do generate "$w" "$cache/out/$w" & done; wait
 }
 generate() { # world, folder
@@ -76,10 +80,27 @@ PY
 
 resave() { LUANTI_REF=$cache ./tools/resave.sh; }
 
-gate() { check; tests; build; parity; resave; echo "gate: ok"; }
+setup() { ./tools/setup.sh; }
+api() { ./tools/api.sh; }
+defs() { LUANTI_REF=$cache ./tools/defs.sh; }
+
+# Runs tasks at the same time and shows the output of each in one piece.
+together() {
+  local tmp task failed=0; tmp=$(mktemp -d)
+  local -A jobs
+  for task in "$@"; do "$task" > "$tmp/$task" 2>&1 & jobs[$task]=$!; done
+  for task in "$@"; do
+    wait "${jobs[$task]}" || { failed=1; echo "$task: FAILED"; }
+    cat "$tmp/$task"
+  done
+  rm -r "$tmp"
+  return $failed
+}
+
+gate() { [[ -d vendor/luajit ]] || setup; together check tests build; together parity resave api defs; echo "gate: ok"; }
 
 case ${1:-} in
-  check | build | reference | parity | resave | speed | gate) "$1" ;;
+  setup | check | build | reference | parity | api | defs | resave | speed | gate) "$1" ;;
   test) tests ;;
-  *) sed -n '2,11p' "$0"; exit 2 ;;
+  *) sed -n '2,13p' "$0"; exit 2 ;;
 esac

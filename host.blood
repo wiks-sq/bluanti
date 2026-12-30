@@ -1,0 +1,457 @@
+/// The engine as Lua sees it: the state behind the functions listed in `native/bridge.def`.
+///
+/// Lua calls these functions through LuaJIT's ffi. They never call back into Lua, which compiled Lua code could not
+/// survive; whatever needs a callback is arranged by the Lua files in `share/engine`.
+namespace bluanti
+
+pub extern service LuaVm {
+    fn open(engine: u64) -> u64 = "lu_open"
+    fn close(state: u64) = "lu_close"
+    fn run(state: u64, source: [u8], name: [u8]) -> i32 = "lu_run"
+    fn event(state: u64, kind: i32, a: f64, b: f64, text: [u8]) -> i32 = "lu_event"
+    fn mail(text: [u8]) = "lu_mail"
+    fn mail_length() -> u64 = "lu_mail_length"
+    fn mail_copy(mut out: [u8]) = "lu_mail_copy"
+}
+
+pub struct Paths { pub share: str, pub user: str, pub world: str }
+
+/// A settings file that a mod opened, or a group inside one. `path` is empty when it must not be written.
+pub struct OpenSettings { pub path: str, pub settings: Settings, pub used: bool = true }
+
+pub struct Engine {
+    pub config: Config
+    pub paths: Paths
+    pub game: Game
+    pub mods: Vec<Mod>
+    pub log_level: i32
+    /// Definitions received from the loaded game.
+    pub registry: Option<Registry> = .None
+    priv open: Vec<OpenSettings> = []
+    /// Keeps the last text given to Lua alive while Lua reads it.
+    priv reply: Vec<u8> = []
+}
+
+/// Severity of log lines, as Luanti numbers them.
+pub const LEVELS: [str; 7] = ["", "ERROR", "WARNING", "ACTION", "INFO", "VERBOSE", "TRACE"]
+
+pub fn log_level(name: str) -> i32 {
+    match name {
+        "none" => 0
+        "error" => 1
+        "warning" => 2
+        "info" => 4
+        "verbose" => 5
+        "trace" => 6
+        _ => 3
+    }
+}
+
+/// Writes a line to the log on standard error, with the local time.
+pub fn say_log(level: i32, text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.wall()
+    // Without a usable time zone the time is shown in UTC.
+    let stamp = if (try std.time.local(now)) is .Ok(local) { std.time.format_civil(local, "%Y-%m-%d %H:%M:%S") } else { std.time.format_rfc3339(now) }
+    let name = LEVELS[std.num.clamp(level, 0, 6).to_u64()]
+    std.sys.Stdio.eprintln(if name == "" { "${stamp}: ${text}" } else { "${stamp}: ${name}[Server]: ${text}" })
+}
+
+priv fn Engine.answer(mut e: Engine, move text: Vec<u8>) -> i64 needs { LuaVm, std.Unsafe } {
+    e.reply = text
+    LuaVm.mail(e.reply)
+    e.reply.len().to_i64()
+}
+
+/// Logs why something failed that Lua is only told the outcome of.
+priv fn Engine.note(e: Engine, text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if e.log_level >= 4 { say_log(4, text) }
+}
+
+@c_fn("bl_log")
+pub fn bl_log(engine: u64, level: i32, text: [u8]) {
+    let wanted = std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 { e.log_level }) ?? 6
+    if level <= wanted { provide { std.sys.Clock.Live, std.sys.SystemStdio } { say_log(level, std.text.from_utf8_lossy(text)) } }
+}
+
+/// Seconds since some fixed moment.
+@c_fn("bl_clock")
+pub fn bl_clock(engine: u64) -> f64 { provide { std.sys.Clock.Live } { std.sys.Clock.now().to_f64() / 1.0e9 } }
+
+/// The settings Lua knows by this number: 0 is the server's own, others were opened by mods.
+priv fn Engine.opened(e: Engine, which: i32) -> Option<u64> {
+    if which < 1 { return .None }
+    let at = (which - 1).to_u64()
+    if at < e.open.len() && e.open[at].used { .Some(at) } else { .None }
+}
+
+/// Keeps settings under a free number.
+priv fn Engine.keep(mut e: Engine, move o: OpenSettings) -> i32 {
+    for i in 0..e.open.len() {
+        if !e.open[i].used {
+            e.open[i] = o
+            return i.to_i32() + 1
+        }
+    }
+    e.open.push(o)
+    e.open.len().to_i32()
+}
+
+priv fn Engine.setting(e: Engine, which: i32, name: str) -> Option<view Setting> from { e } {
+    match which {
+        0 => return e.config.find(name)
+        -1 => return e.config.own.entries.get_view(name)
+        -2 => return e.config.game.entries.get_view(name)
+        -3 => return e.config.defaults.entries.get_view(name)
+        _ => {}
+    }
+    if e.opened(which) is .Some(at) { e.open[at].settings.entries.get_view(name) } else { .None }
+}
+
+/// Length of the value, -1 when there is none, -2 when it is a group. `which` is 0 for the server's settings (-1, -2 and
+/// -3 for the server's file, the game's and the defaults alone), else a file that Lua opened.
+@c_fn("bl_setting_get")
+pub fn bl_setting_get(engine: u64, which: i32, name: [u8]) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            let found: Vec<u8> = match e.setting(which, std.text.from_utf8_lossy(name)) {
+                .Some(.Text(t)) => std.bytes.of_str(t).clone()
+                .Some(.Group(_)) => return -2
+                .None => return -1
+            }
+            e.answer(found)
+        }) ?? -1
+    }
+}
+
+@c_fn("bl_setting_set")
+pub fn bl_setting_set(engine: u64, which: i32, name: [u8], value: [u8]) -> i32 {
+    std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+        let n = std.text.from_utf8_lossy(name)
+        let v = std.text.from_utf8_lossy(value)
+        let ok = if which == 0 { e.config.own.set(n, v) } else if e.opened(which) is .Some(at) { e.open[at].settings.set(n, v) } else { false }
+        if ok { 1 } else { 0 }
+    }) ?? 0
+}
+
+@c_fn("bl_setting_remove")
+pub fn bl_setting_remove(engine: u64, which: i32, name: [u8]) -> i32 {
+    std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+        let n = std.text.from_utf8_lossy(name)
+        let had = e.setting(which, n) is .Some(_)
+        if which == 0 { e.config.own.entries.remove(n) } else if e.opened(which) is .Some(at) { e.open[at].settings.entries.remove(n) }
+        if had { 1 } else { 0 }
+    }) ?? 0
+}
+
+/// Names of the settings, each followed by a zero byte.
+@c_fn("bl_setting_names")
+pub fn bl_setting_names(engine: u64, which: i32) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            let names = if which == 0 { e.config.own.sorted_names() } else if e.opened(which) is .Some(at) { e.open[at].settings.sorted_names() } else { [] }
+            let out: Vec<u8> = []
+            for n in names {
+                out.push_str(n)
+                out.push_byte(0)
+            }
+            e.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Opens a settings file for a mod and returns its number, or 0 when it cannot be read. An empty path gives settings
+/// that belong to no file.
+@c_fn("bl_setting_open")
+pub fn bl_setting_open(engine: u64, path: [u8]) -> i32 {
+    std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+        let p = std.text.from_utf8_lossy(path)
+        let settings = if p == "" { Settings.new() } else {
+            provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio } {
+                try { Settings.read(p)? } catch {
+                    problem => {
+                        e.note("cannot read ${p}: ${problem}")
+                        return 0
+                    }
+                }
+            }
+        }
+        e.keep(OpenSettings { path: p, settings })
+    }) ?? 0
+}
+
+/// Opens a copy of a group and returns its number, or 0 when there is no such group.
+@c_fn("bl_setting_group")
+pub fn bl_setting_group(engine: u64, which: i32, name: [u8]) -> i32 {
+    std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+        let copy = match e.setting(which, std.text.from_utf8_lossy(name)) {
+            .Some(.Group(g)) => g.clone()
+            _ => return 0
+        }
+        e.keep(OpenSettings { path: "", settings: copy })
+    }) ?? 0
+}
+
+/// Puts a copy of settings `from` into `which` as a group.
+@c_fn("bl_setting_put")
+pub fn bl_setting_put(engine: u64, which: i32, name: [u8], from: i32) -> i32 {
+    std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+        let n = std.text.from_utf8_lossy(name)
+        let .Some(source) = e.opened(from) else { return 0 }
+        if !name_ok(n) { return 0 }
+        let group = Setting.Group(e.open[source].settings.clone())
+        if which == 0 { e.config.own.entries.insert(n, group) } else if e.opened(which) is .Some(at) { e.open[at].settings.entries.insert(n, group) } else { return 0 }
+        1
+    }) ?? 0
+}
+
+@c_fn("bl_setting_write")
+pub fn bl_setting_write(engine: u64, which: i32) -> i32 {
+    std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+        provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio } {
+            let path = if which == 0 { e.config.path.clone() } else if e.opened(which) is .Some(at) { e.open[at].path.clone() } else { "" }
+            if path == "" { return 0 }
+            try {
+                if which == 0 { e.config.own.write(path)? } else if e.opened(which) is .Some(at) { e.open[at].settings.write(path)? }
+                1
+            } catch { problem => {
+                say_log(1, "cannot write settings: ${problem}")
+                0
+            } }
+        }
+    }) ?? 0
+}
+
+@c_fn("bl_setting_close")
+pub fn bl_setting_close(engine: u64, which: i32) {
+    let _ = std.hot.try_with_box_mut<Engine, bool>(engine, |mut e: Engine| -> bool {
+        if e.opened(which) is .Some(at) { e.open[at] = OpenSettings { path: "", settings: Settings.new(), used: false } }
+        true
+    })
+}
+
+/// The real path behind `path`: links followed as far as it exists, `..` and `.` removed from the rest.
+pub fn real_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path == "" || path.contains("\0") { return .None }
+    let head = path.clone()
+    let rest = ""
+    for _ in 0..256 {
+        if (try std.sys.Fs.resolve(head)) is .Ok(real) { return .Some(if rest == "" { real } else { std.path.normalize("${real}/${rest}") }) }
+        let cut = std.text.rfind(head, "/") ?? 0
+        let last = if head.contains("/") { head[cut + 1..head.len()].clone() } else { head.clone() }
+        rest = if rest == "" { last } else { "${last}/${rest}" }
+        head = if !head.contains("/") { "." } else if cut == 0 { "/" } else { head[0..cut].clone() }
+    }
+    .None
+}
+
+priv fn inside(path: str, dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(real) = real_path(dir) else { return false }
+    path == real || path.starts_with("${real}/")
+}
+
+/// What a sandboxed mod may do with a file: 0 nothing, 1 read, 2 read and write. The same rules as in Luanti: its own
+/// scripts, the game and all mods can be read; the world and the mods' data folder can be written, except for scripts
+/// in the world and anything below a `.git` folder.
+pub fn access(e: Engine, real: str) -> i32 needs { std.sys.Fs } {
+    if e.config.path != "" && real_path(e.config.path) == .Some(real.clone()) { return 0 }
+    if inside(real, "${e.paths.share}/builtin") || inside(real, e.game.path) { return 1 }
+    for m in e.mods { if inside(real, m.path) { return 1 } }
+    let git = std.text.ascii_lower_str("${real}/").contains("/.git/")
+    let writable = if git { 1 } else { 2 }
+    if inside(real, "${e.paths.user}/mod_data") { return writable }
+    if inside(real, "${e.paths.world}/worldmods") || inside(real, "${e.paths.world}/game") { return 1 }
+    if inside(real, e.paths.world) { return writable }
+    0
+}
+
+/// Tells what a mod may do with a file, and leaves its real path in the mailbox.
+@c_fn("bl_allowed")
+pub fn bl_allowed(engine: u64, path: [u8]) -> i32 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+            provide { std.sys.SystemFs } {
+                let .Some(real) = real_path(std.text.from_utf8_lossy(path)) else { return 0 }
+                let rights = access(e, real)
+                let _ = e.answer(std.bytes.of_str(real).clone())
+                rights
+            }
+        }) ?? 0
+    }
+}
+
+/// Entries of a folder: `d` or `f`, the name and a zero byte for each.
+@c_fn("bl_list")
+pub fn bl_list(engine: u64, path: [u8]) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio } {
+                let dir = std.text.from_utf8_lossy(path)
+                let entries = try { std.sys.Fs.list(dir)? } catch {
+                    problem => {
+                        e.note("cannot list ${dir}: ${problem}")
+                        return -1
+                    }
+                }
+                let out: Vec<u8> = []
+                for entry in entries {
+                    out.push_byte(if is_dir("${dir}/${entry.name}") { 100 } else { 102 })
+                    out.push_str(entry.name)
+                    out.push_byte(0)
+                }
+                e.answer(out)
+            }
+        }) ?? -1
+    }
+}
+
+priv fn copy_tree(from: str, to: str, depth: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    if depth == 0 { return }
+    for entry in std.sys.Fs.list(from)? {
+        let (a, b) = ("${from}/${entry.name}", "${to}/${entry.name}")
+        if is_dir(a) { copy_tree(a, b, depth - 1)? } else { let _ = std.sys.Fs.copy_file(a, b)? }
+    }
+}
+
+/// Works on files: 0 make a folder with its parents, 1 remove an empty folder, 2 remove a folder with everything in it,
+/// 3 copy a folder, 4 move, 5 write a file in one step, 6 whether something exists. Returns 1 for success. Lua checks
+/// the paths first.
+@c_fn("bl_file")
+pub fn bl_file(engine: u64, what: i32, path: [u8], more: [u8]) -> i32 {
+    std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+        let p = std.text.from_utf8_lossy(path)
+        provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio } {
+            try {
+                match what {
+                    0 => std.sys.Fs.make_dir_all(p)?
+                    1 => if std.sys.Fs.list(p)?.len() == 0 { std.sys.Fs.remove_tree(p)? } else { return 0 }
+                    2 => std.sys.Fs.remove_tree(p)?
+                    3 => copy_tree(p, std.text.from_utf8_lossy(more), 64)?
+                    4 => std.sys.Fs.rename(p, std.text.from_utf8_lossy(more))?
+                    5 => std.sys.Fs.write_atomic(p, more)?
+                    6 => if !std.sys.Fs.exists(p)? { return 0 }
+                    _ => return 0
+                }
+                1
+            } catch {
+                problem => {
+                    e.note("file operation ${what} on ${p}: ${problem}")
+                    0
+                }
+            }
+        }
+    }) ?? 0
+}
+
+/// Largest result of unpacking data for a mod.
+priv const MAX_UNPACKED: u64 = 1u64 << 30
+
+/// Data that cannot be unpacked.
+@derive(Copy)
+priv struct Damaged {}
+
+priv fn convert(what: i32, level: i32, text: [u8]) -> Vec<u8> fails { Damaged } {
+    try {
+        match what {
+            0 => std.crypto.sha1(text).to_vec()
+            1 => std.crypto.sha256(text).to_vec()
+            2 => std.bytes.of_str(std.enc.base64_str(text, .Standard)).clone()
+            3 => std.enc.base64_decode_vec(text, .Standard)?
+            4 => std.compress.deflate.deflate_zlib_level(text, std.num.clamp(level, 0, 9).to_u8())
+            5 => std.compress.deflate.inflate_zlib(text, std.compress.deflate.Options { max_out: MAX_UNPACKED })?
+            6 => std.compress.zstd.compress(text)
+            7 => std.compress.zstd.decompress(text, MAX_UNPACKED)?
+            _ => fail Damaged {}
+        }
+    } catch { _ => fail Damaged {} }
+}
+
+/// Text in, text out: 0 SHA-1, 1 SHA-256, 2 and 3 to and from base64, 4 and 5 pack and unpack with deflate, 6 and 7 the
+/// same with zstd. `level` is the compression level. Returns -1 for damaged data.
+@c_fn("bl_text")
+pub fn bl_text(engine: u64, what: i32, level: i32, text: [u8]) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            let .Ok(out) = try convert(what, level, text) else { return -1 }
+            e.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Facts about the server: 0 folder of the shared files, 1 user folder, 2 world, 3 game folder, 4 game id, 5 the mods in
+/// loading order, each as name and folder with a zero byte after both.
+@c_fn("bl_info")
+pub fn bl_info(engine: u64, what: i32) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            let out: Vec<u8> = []
+            match what {
+                0 => out.push_str(e.paths.share)
+                1 => out.push_str(e.paths.user)
+                2 => out.push_str(e.paths.world)
+                3 => out.push_str(e.game.path)
+                4 => out.push_str(e.game.id)
+                5 => for m in e.mods {
+                    out.push_str(m.name)
+                    out.push_byte(0)
+                    out.push_str(m.path)
+                    out.push_byte(0)
+                }
+                _ => return -1
+            }
+            e.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Receives the definitions of nodes, biomes, ores and decorations once the game has loaded, as JSON. Returns 1 when
+/// they make sense.
+@c_fn("bl_define")
+pub fn bl_define(engine: u64, defs: [u8]) -> i32 {
+    std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+        let .Ok(value) = try std.json.Value.parse(std.text.from_utf8_lossy(defs)) else { return 0 }
+        e.registry = .Some(Registry.from_oracle(Value.from_json(value)))
+        1
+    }) ?? 0
+}
+
+/// Why Lua stopped.
+pub struct LuaError { pub text: str }
+
+/// A Lua state with the engine it works on. Close it with [[Lua.close]].
+pub linear struct Lua { priv state: u64, pub engine: u64 }
+
+priv fn last_error() -> LuaError needs { LuaVm, std.Unsafe } {
+    let text = std.Vec.zeroed_u8(LuaVm.mail_length())
+    LuaVm.mail_copy(mut text)
+    LuaError { text: std.text.from_utf8_lossy(text) }
+}
+
+/// Starts Lua, sets up the sandbox and runs Luanti's `builtin` and all mods.
+pub fn Lua.start(move e: Engine) -> Lua needs { LuaVm, std.Unsafe, std.sys.Fs } fails { LuaError } {
+    let file = "${e.paths.share}/engine/init.lua"
+    let source = try { std.sys.Fs.read(file)? } catch { problem => fail LuaError { text: "cannot read ${file}: ${problem}" } }
+    let engine = std.hot.box_new(e)
+    let state = LuaVm.open(engine)
+    let lua = Lua { state, engine }
+    let status = if state == 0 { -1 } else { LuaVm.run(state, source, std.bytes.of_str("@${file}")) }
+    if status != 0 {
+        let problem = if state == 0 { LuaError { text: "not enough memory for Lua" } } else { last_error() }
+        Lua.close(move lua)
+        fail problem
+    }
+    lua
+}
+
+/// Tells Lua that something happened and returns its answer.
+pub fn Lua.event(lua: Lua, kind: i32, a: f64, b: f64, text: [u8]) -> i32 needs { LuaVm, std.Unsafe } fails { LuaError } {
+    let got = LuaVm.event(lua.state, kind, a, b, text)
+    if got == -1 { fail last_error() }
+    got
+}
+
+pub fn Lua.close(move lua: Lua) needs { LuaVm, std.Unsafe } {
+    let Lua { state, engine } = move lua
+    if state != 0 { LuaVm.close(state) }
+    std.hot.box_drop<Engine>(engine)
+}

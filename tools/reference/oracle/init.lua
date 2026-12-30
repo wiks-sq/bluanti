@@ -70,6 +70,10 @@ core.register_on_generated(function(minp) order[#order + 1] = core.pos_to_string
 
 core.after(0, function()
 	dump_defs()
+	if core.settings:get_bool("oracle_defs_only") then
+		core.request_shutdown()
+		return
+	end
 	local start = core.get_us_time()
 	core.emerge_area(from, to, function(_, _, remaining)
 		if remaining > 0 then return end

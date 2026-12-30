@@ -11,4 +11,4 @@ docker run --rm --pull never --user "$(id -u):$(id -g)" --network none -e HOME=/
   -v "$game:/luanti/games/subject:ro" -v "$here/oracle:/luanti/mods/oracle:ro" -v "$out:/out" \
   "luanti-ref:${LUANTI_TAG:-5.18.1}" timeout 300 ./bin/luantiserver --config /out/minetest.conf --world /out/world --gameid subject --logfile /out/server.log > "$out/stdout.log" 2>&1 \
   || { tail -20 "$out/stdout.log"; exit 1; }
-cat "$out/world/timing.txt"
+[[ ! -f $out/world/timing.txt ]] || cat "$out/world/timing.txt"

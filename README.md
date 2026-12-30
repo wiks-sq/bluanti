@@ -3,7 +3,7 @@
 [Luanti](https://www.luanti.org) (formerly Minetest) rebuilt in [Blood](https://github.com/anomalyco/blood), for speed.
 The goal is a server that official Luanti 5.18 clients can join and that runs existing games, at ten times the speed.
 
-**Status: early.** The world generator is done. There is no playable server yet. See [PROGRESS.md](PROGRESS.md).
+**Status: early.** The world generator is done, and games load. There is no playable server yet. See [PROGRESS.md](PROGRESS.md).
 
 ## What works
 
@@ -14,6 +14,12 @@ The goal is a server that official Luanti 5.18 clients can join and that runs ex
 - **World files**: reads and writes `map.sqlite` with block format 29. All 7,207 blocks of the four reference worlds
   hold the same bytes after bluanti rewrites them, read back with the standard SQLite and zstd libraries. Older block
   formats are refused, and the program does not use this for playing yet.
+- **Lua mods load.** Blood hosts LuaJIT, runs Luanti's own `builtin` and every mod of minetest_game and devtest. Their
+  nodes, biomes, ores, decorations and aliases (43,589 values) come out the same as in Luanti. So do the results of
+  19,635 calls to item stacks, inventories, crafting, settings, schematics, JSON and other helpers, most of them random.
+- **Mod security** is always on: mods reach files in their world and nothing else, no bytecode, no `ffi`. Mods that ask
+  for an insecure environment or HTTP do not get it.
+- Functions that touch the running world (nodes, players, entities) are not there yet. Calling one is an error that says so.
 
 ## Speed
 
@@ -31,7 +37,7 @@ These numbers cover the C++ part of map generation only: no Lua, no saving, no n
 
 ## Not supported yet
 
-- Everything besides v7 generation: network, players, Lua mods.
+- Network, players, and everything that happens in a running world.
 - Floatlands and the other map generators (v5, v6, carpathian, valleys, flat, fractal, singlenode).
 - Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
   its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
@@ -42,10 +48,13 @@ You need the [Blood toolchain](https://github.com/anomalyco/blood) 0.0.28. The c
 Python 3.14.
 
 ```sh
+./dev setup        # once: fetches LuaJIT at a fixed commit and builds it (needs git, make and a C compiler)
 ./dev build        # bin/bluanti
 ./dev test         # unit tests
 ./dev reference    # once: builds the real Luanti in Docker and generates the comparison worlds
 ./dev parity       # compares every node
+./dev api          # compares the results of Lua calls
+./dev defs         # compares the definitions of two loaded games
 ./dev resave       # rewrites the real server's worlds and checks that nothing changes
 ./dev speed        # times both
 ./dev gate         # everything that must pass before a commit
@@ -54,4 +63,5 @@ Python 3.14.
 ## Licence
 
 LGPL-2.1-or-later, like Luanti: much of this code is a port of Luanti's. See [LICENSE](LICENSE). Luanti is
-copyright its [contributors](https://github.com/luanti-org/luanti/graphs/contributors).
+copyright its [contributors](https://github.com/luanti-org/luanti/graphs/contributors). `share/builtin` is Luanti's own
+Lua code, unchanged. `native/lstrpack.c` is by Roberto Ierusalimschy (MIT, see `native/lstrpack.LICENSE`).

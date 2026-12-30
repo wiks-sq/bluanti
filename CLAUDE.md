@@ -18,8 +18,20 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `block.blood`, `wire.blood`, `storage.blood` | One block and its disk and network formats, big-endian reading and writing, `map.sqlite` |
 | `mapgen.blood` | v7 stages in order: terrain, heights, biomes, dust |
 | `biome.blood`, `caves.blood`, `ores.blood`, `dungeon.blood`, `decorations.blood`, `light.blood` | The other stages |
+| `settings.blood`, `mods.blood` | Configuration files; finding a game's mods and their loading order |
+| `host.blood`, `native/` | Blood functions that Lua calls, and the C glue to LuaJIT. `native/bridge.def` lists every one |
+| `share/engine/` | The Lua side of the engine: sandbox, item stacks, inventories, crafting, definitions |
+| `share/builtin/` | Luanti's own Lua code, unchanged. Never edit it |
 | `parity.blood`, `speed.blood`, `main.blood` | Comparison, timing, command line |
 | `tools/reference/` | The real Luanti in Docker, and the mod that dumps its definitions |
+
+## Lua notes
+
+- Files in `share/engine` are trusted and see `ffi`. Nothing they hand to mods may lead back to it: objects are tables
+  with a class from `E.class`, or plain structs without pointers. Check arguments, because mods pass anything.
+- A new API function: read its C++ source, write it, add calls to `tools/reference/probe`, run `./dev api`. The probe
+  runs in the real Luanti too, so it says what the right result is.
+- `missing.lua` turns functions that do not exist yet into errors that name them.
 
 ## Blood notes
 

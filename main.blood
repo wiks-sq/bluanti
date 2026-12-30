@@ -1,13 +1,17 @@
 /// Command line entry point.
 namespace bluanti
 
-priv const USAGE: str = "usage: bluanti parity WORLD_DIR SEED\n       bluanti speed WORLD_DIR SEED ROUNDS\n       bluanti resave WORLD_DIR"
+priv const USAGE: str = "usage: bluanti parity WORLD_DIR SEED\n       bluanti speed WORLD_DIR SEED ROUNDS\n       bluanti resave WORLD_DIR\n       bluanti serve GAME_DIR WORLD_DIR SHARE_DIR [CONFIG_FILE]"
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     try {
         if args.len() == 3 && args[0] == "parity" { return run_parity(args[1], args[2])? }
         if args.len() == 4 && args[0] == "speed" { return run_speed(args[1], args[2], std.num.parse_u64(args[3]) ?? 5)? }
+        if args.len() >= 4 && args[0] == "serve" {
+            let paths = Paths { share: args[3].clone(), user: "${args[2]}/user", world: args[2].clone() }
+            return provide { std.Unsafe, LuaVm } { serve(args[1], paths, if args.len() > 4 { args[4].clone() } else { "" })? }
+        }
         if args.len() == 2 && args[0] == "resave" { return run_resave(args[1])? }
     } catch {
         BadWorld { why } => {
@@ -53,4 +57,35 @@ priv fn run_resave(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
     let n = 1000 * std.num.max(r.blocks, 1)
     say("${r.blocks} blocks, us each: load ${r.load / n}, unpack ${r.unpack / n}, pack ${r.pack / n}, save ${r.save / n}")
     0
+}
+
+/// Loads a game and its mods and runs the world until something asks to stop.
+priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaVm, std.Unsafe, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
+    try {
+        let game = Game.open(game_dir)?
+        let own = if config == "" { Settings.new() } else { Settings.read(config)? }
+        let settings = Config { own, game: Settings.read("${game_dir}/minetest.conf")?, defaults: Settings.read("${paths.share}/defaults.conf")?, path: config.clone() }
+        let missing: Vec<str> = []
+        let folders: Vec<str> = ["${paths.share}/mods"]
+        for folder in (std.sys.Env.var("LUANTI_MOD_PATH") ?? "").split(":") { if folder != "" { folders.push(folder.clone()) } }
+        let mods = world_mods(game, paths.world, folders, mut missing)?
+        for name in missing { say_log(1, "The mod ${name} is turned on in world.mt but not installed") }
+        let level = log_level(settings.get("debug_log_level"))
+        let engine = Engine { config: settings, paths, game, mods, log_level: level }
+        let started = std.sys.Clock.now()
+        let lua = Lua.start(engine)?
+        say_log(3, "loaded in ${(std.sys.Clock.now() - started) / 1_000_000} ms")
+        let stopped: Option<LuaError> = try {
+            while lua.event(1, 0.09, 0.0, [])? == 0 { std.sys.Clock.sleep(std.time.millis(90)) }
+            let _ = lua.event(2, 0.0, 0.0, [])?
+            Option.None
+        } catch { e => Option.Some(e) }
+        Lua.close(move lua)
+        if stopped is .Some(e) { fail e }
+        0
+    } catch {
+        BadMods { why } => fail BadWorld { why }
+        LuaError { text } => fail BadWorld { why: text }
+        std.sys.IoError { kind, path } => fail BadWorld { why: "${path}: ${kind.message()}" }
+    }
 }

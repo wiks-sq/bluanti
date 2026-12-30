@@ -5,13 +5,16 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] Noise, random generators: bit-identical, unit tests with values from the original code
 - [x] v7 map generator: identical in four test regions, 9–14 times faster per thread
 - [ ] Generate chunks on all cores (neighbouring chunks never at the same time)
-- [ ] LuaJIT inside Blood, calling the engine through `ffi`
-- [ ] Run Luanti's `builtin` and load a game; compare registered definitions with Luanti's
+- [x] LuaJIT inside Blood, calling the engine through `ffi`, with Luanti's mod security
+- [x] Luanti's `builtin` and two games load: 43,589 values of their definitions are the same as in Luanti
+- [x] Item stacks, inventories, crafting, tools, settings, schematics, JSON, colours: 19,635 calls give Luanti's results
+- [ ] The world as mods see it: nodes, metadata, node timers, searches, VoxelManip, entities; pass devtest's unit tests
+- [ ] Mod storage on disk, scripts for map generator threads, `core.set_mapgen_setting` in the generator
 - [x] Block format 29, zstd, `map.sqlite`: every block of the four reference worlds is unchanged after bluanti rewrites it
 - [ ] Let the real Luanti run on a world bluanti saved; time loading and saving on both sides
 - [ ] Network: reliable UDP, login (SRP), definitions, media, block sending
 - [ ] A real client joins, walks, digs and places
-- [ ] Inventories, crafting, entities, active block modifiers, node timers, liquids
+- [ ] Active block modifiers, liquids, falling nodes, chests and furnaces in use
 - [ ] Load test against Luanti: players, blocks per second, step time, memory
 - [ ] Deployment: service file, backups, configuration
 - [ ] Further speedups until measurements show none are left
