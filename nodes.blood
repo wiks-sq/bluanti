@@ -56,3 +56,14 @@ pub fn Nodes.id(n: Nodes, name: str) -> u16 { if n.ids.get_view(name) is .Some(i
 
 @inline
 pub fn Nodes.has(n: Nodes, id: u16, flag: u8) -> bool { n.flags[id.to_u64()] & flag != 0 }
+
+/// Gives a node that no loaded game defines an id of its own, so that it survives loading and saving.
+pub fn Nodes.define_unknown(mut n: Nodes, name: str) -> bool {
+    for id in 128..65535u16 {
+        if n.names[id.to_u64()] == "" {
+            n.define(name, id, WALKABLE | GROUND, 0, .None)
+            return true
+        }
+    }
+    false
+}

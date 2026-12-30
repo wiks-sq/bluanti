@@ -1,18 +1,6 @@
 /// The part of a world that is in memory, as blocks of 16 by 16 by 16 nodes.
 namespace bluanti
 
-pub const BLOCK: u64 = 4096
-
-pub struct Block {
-    pub ids: Vec<u16>
-    pub light: Vec<u8>
-    pub param2: Vec<u8>
-    /// Whether the chunk this block belongs to has been generated, not just reached by a neighbour.
-    pub generated: bool = false
-}
-
-pub fn Block.blank() -> Block { Block { ids: Vec.filled(BLOCK, IGNORE), light: Vec.filled(BLOCK, 0), param2: Vec.filled(BLOCK, 0) } }
-
 pub struct WorldMap { pub blocks: Map<Pos, Block> }
 
 pub fn WorldMap.new() -> WorldMap { WorldMap { blocks: Map.new() } }
@@ -57,6 +45,8 @@ pub fn WorldMap.write(mut m: WorldMap, vol: Volume) {
             std.slice.copy_from(mut b.param2[from..from + 16], vol.param2[at..at + 16])
             from += 16
         } }
+        b.dirty = true
+        b.edition += 1
         if bx > 0 && by > 0 && bz > 0 && bx < ex - 1 && by < ey - 1 && bz < ez - 1 { b.generated = true }
         m.blocks.insert(p, move b)
     } } }

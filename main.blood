@@ -1,13 +1,14 @@
 /// Command line entry point.
 namespace bluanti
 
-priv const USAGE: str = "usage: bluanti parity WORLD_DIR SEED\n       bluanti speed WORLD_DIR SEED ROUNDS"
+priv const USAGE: str = "usage: bluanti parity WORLD_DIR SEED\n       bluanti speed WORLD_DIR SEED ROUNDS\n       bluanti resave WORLD_DIR"
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     try {
         if args.len() == 3 && args[0] == "parity" { return run_parity(args[1], args[2])? }
         if args.len() == 4 && args[0] == "speed" { return run_speed(args[1], args[2], std.num.parse_u64(args[3]) ?? 5)? }
+        if args.len() == 2 && args[0] == "resave" { return run_resave(args[1])? }
     } catch {
         BadWorld { why } => {
             std.sys.Stdio.eprintln(why)
@@ -43,5 +44,13 @@ priv fn run_speed(dir: str, seed: str, rounds: u64) -> u8 needs { std.sys.Clock,
         each = "${each} ${STAGES[i]} ${sum / 1000 / chunks}"
     }
     say("${total / 1000 / chunks} us per chunk, best of ${rounds}:${each}")
+    0
+}
+
+priv fn run_resave(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
+    let w = load_world(dir, 0, V7 {})?
+    let r = resave(dir, mut w.nodes)?
+    let n = 1000 * std.num.max(r.blocks, 1)
+    say("${r.blocks} blocks, us each: load ${r.load / n}, unpack ${r.unpack / n}, pack ${r.pack / n}, save ${r.save / n}")
     0
 }

@@ -5,8 +5,9 @@
 #   build       optimized build to bin/bluanti
 #   reference   build the real Luanti in Docker and generate the comparison worlds (slow, once)
 #   parity      compare generated worlds with the real Luanti's, node for node
+#   resave      let bluanti rewrite the real server's worlds and check that nothing changes
 #   speed       time the generator on the same chunks, both implementations
-#   gate        check, test, build and parity: run before every commit
+#   gate        everything above but speed: run before every commit
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 export PATH="$HOME/.blood/bin:$PATH"
@@ -26,7 +27,8 @@ region() { # name -> game, first corner, last corner
 check() {
   local out; out=$(blood check 2>&1) || true
   [[ $out == "ok: check" ]] || { echo "$out"; return 1; }
-  if blood lint 2>&1 | grep "lint\["; then return 1; fi
+  out=$(blood lint 2>&1) || true
+  if grep "lint\[" <<<"$out"; then return 1; fi
   echo "check: ok"
 }
 tests() { blood test 2>&1 | tail -n 3; return "${PIPESTATUS[0]}"; }
@@ -72,10 +74,12 @@ PY
   rm -r "$tmp"
 }
 
-gate() { check; tests; build; parity; echo "gate: ok"; }
+resave() { LUANTI_REF=$cache ./tools/resave.sh; }
+
+gate() { check; tests; build; parity; resave; echo "gate: ok"; }
 
 case ${1:-} in
-  check | build | reference | parity | speed | gate) "$1" ;;
+  check | build | reference | parity | resave | speed | gate) "$1" ;;
   test) tests ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac

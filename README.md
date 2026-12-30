@@ -11,6 +11,9 @@ The goal is a server that official Luanti 5.18 clients can join and that runs ex
   rivers, biomes, tunnels, caverns, caves, all six ore types, dungeons, decorations, schematics, dust, lighting.
 - It is checked on 33 map chunks (about 29 million nodes) in four regions, with the registered content of
   minetest_game and devtest. The only differences are chests that minetest_game's Lua code adds afterwards.
+- **World files**: reads and writes `map.sqlite` with block format 29. All 7,207 blocks of the four reference worlds
+  hold the same bytes after bluanti rewrites them, read back with the standard SQLite and zstd libraries. Older block
+  formats are refused, and the program does not use this for playing yet.
 
 ## Speed
 
@@ -28,7 +31,7 @@ These numbers cover the C++ part of map generation only: no Lua, no saving, no n
 
 ## Not supported yet
 
-- Everything besides v7 generation: network, players, Lua mods, saving worlds.
+- Everything besides v7 generation: network, players, Lua mods.
 - Floatlands and the other map generators (v5, v6, carpathian, valleys, flat, fractal, singlenode).
 - Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
   its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
@@ -43,6 +46,7 @@ Python 3.14.
 ./dev test         # unit tests
 ./dev reference    # once: builds the real Luanti in Docker and generates the comparison worlds
 ./dev parity       # compares every node
+./dev resave       # rewrites the real server's worlds and checks that nothing changes
 ./dev speed        # times both
 ./dev gate         # everything that must pass before a commit
 ```

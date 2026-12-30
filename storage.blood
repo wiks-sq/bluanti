@@ -1,0 +1,108 @@
+/// World files: `map.sqlite` in the layout Luanti 5.12 and later use.
+namespace bluanti
+
+/// A problem with a file of the world.
+pub struct BadWorld { pub why: str }
+
+/// An open map. Close it with [[MapFile.close]].
+pub linear struct MapFile {
+    priv db: bsqlite.Database
+    priv read: bsqlite.Statement
+    priv write: bsqlite.Statement
+    priv path: str
+}
+
+priv const SCHEMA: str = "CREATE TABLE IF NOT EXISTS `blocks` (`x` INTEGER,`y` INTEGER,`z` INTEGER,`data` BLOB NOT NULL,PRIMARY KEY (`x`, `z`, `y`));"
+priv const READ: str = "SELECT `data` FROM `blocks` WHERE `x` = ? AND `y` = ? AND `z` = ? LIMIT 1"
+priv const WRITE: str = "REPLACE INTO `blocks` (`x`, `y`, `z`, `data`) VALUES (?, ?, ?, ?)"
+
+priv fn trouble(path: str, doing: str, e: bsqlite.Error) -> BadWorld { BadWorld { why: "${path}: ${doing}: ${e}" } }
+
+/// Opens the map of the world in `dir`, creating it when there is none.
+pub fn MapFile.open(dir: str) -> MapFile needs { std.sys.Fs } fails { BadWorld } {
+    let path = "${dir}/map.sqlite"
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail trouble(path, "cannot open", e) }
+    try { let _ = db.exec(SCHEMA)? } catch { e => {
+        bsqlite.Database.close(move db)
+        fail trouble(path, "cannot create the table", e)
+    } }
+    let read = try { db.prepare(READ)? } catch { e => {
+        bsqlite.Database.close(move db)
+        fail trouble(path, "cannot read the table", e)
+    } }
+    let write = try { db.prepare(WRITE)? } catch { e => {
+        retire(move read, mut db)
+        bsqlite.Database.close(move db)
+        fail trouble(path, "cannot write to the table", e)
+    } }
+    MapFile { db, read, write, path }
+}
+
+pub fn MapFile.close(move m: MapFile) needs { std.sys.Fs } {
+    let MapFile { db, read, write, path: _ } = move m
+    retire(move read, mut db)
+    retire(move write, mut db)
+    bsqlite.Database.close(move db)
+}
+
+priv fn same_database(same: bool) requires same {}
+
+/// Ends a statement. Its last result was checked when it ran, so a failure here has nothing new to say.
+priv fn retire(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed | .Failed(_) => {}
+        .WrongOwner(other) => {
+            // Cannot happen: every statement is kept next to the database it was made for.
+            same_database(false)
+            retire(move other, mut db)
+        }
+    }
+}
+
+priv fn bind_pos(mut st: bsqlite.Statement, p: Pos) fails { bsqlite.Error } {
+    st.bind(1, .Int(p.x.to_i64()))?
+    st.bind(2, .Int(p.y.to_i64()))?
+    st.bind(3, .Int(p.z.to_i64()))?
+}
+
+/// The stored bytes of a block, if it was ever saved.
+pub fn MapFile.load(mut m: MapFile, p: Pos) -> Option<Vec<u8>> needs { std.sys.Fs } fails { BadWorld } {
+    try {
+        bind_pos(mut m.read, p)?
+        let found: Option<Vec<u8>> = if m.read.step(mut m.db)? is .Row {
+            if m.read.column(0)? is .Blob(data) { .Some(data.clone()) } else { .None }
+        } else { .None }
+        m.read.reset(mut m.db)?
+        found
+    } catch { e => fail trouble(m.path, "cannot read a block", e) }
+}
+
+/// Saves blocks in one transaction: after a crash either all of them are there or none.
+pub fn MapFile.save(mut m: MapFile, blocks: [(Pos, Vec<u8>)]) needs { std.sys.Fs } fails { BadWorld } {
+    try {
+        let _ = m.db.exec("BEGIN IMMEDIATE")?
+        for (p, data) in blocks {
+            bind_pos(mut m.write, p)?
+            m.write.bind(4, bsqlite.OwnedVal.blob(data))?
+            let _ = m.write.step(mut m.db)?
+            m.write.reset(mut m.db)?
+        }
+        let _ = m.db.exec("COMMIT")?
+    } catch { e => {
+        if m.db.is_in_transaction() {
+            try { let _ = m.db.exec("ROLLBACK")? } catch { undo => fail trouble(m.path, "cannot undo a save that failed (${e})", undo) }
+        }
+        fail trouble(m.path, "cannot save", e)
+    } }
+}
+
+/// Where all saved blocks are.
+pub fn MapFile.list(mut m: MapFile) -> Vec<Pos> needs { std.sys.Fs } fails { BadWorld } {
+    let rows = try { m.db.query("SELECT `x`, `y`, `z` FROM `blocks` ORDER BY `z`, `y`, `x`")? } catch { e => fail trouble(m.path, "cannot list blocks", e) }
+    let out: Vec<Pos> = []
+    for row in rows.rows {
+        let r = row.vals.view_of()
+        if r[0] is .Int(x) && r[1] is .Int(y) && r[2] is .Int(z) { out.push(Pos.at(x.to_i32(), y.to_i32(), z.to_i32())) }
+    }
+    out
+}

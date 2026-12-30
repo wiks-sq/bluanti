@@ -7,7 +7,8 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [ ] Generate chunks on all cores (neighbouring chunks never at the same time)
 - [ ] LuaJIT inside Blood, calling the engine through `ffi`
 - [ ] Run Luanti's `builtin` and load a game; compare registered definitions with Luanti's
-- [ ] Block format 29, zstd, `map.sqlite`: open and save worlds Luanti can read
+- [x] Block format 29, zstd, `map.sqlite`: every block of the four reference worlds is unchanged after bluanti rewrites it
+- [ ] Let the real Luanti run on a world bluanti saved; time loading and saving on both sides
 - [ ] Network: reliable UDP, login (SRP), definitions, media, block sending
 - [ ] A real client joins, walks, digs and places
 - [ ] Inventories, crafting, entities, active block modifiers, node timers, liquids

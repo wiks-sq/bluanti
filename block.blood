@@ -1,0 +1,333 @@
+/// Map blocks, 16 nodes on each side, and the formats Luanti stores and sends them in.
+namespace bluanti
+
+pub const BLOCK: u64 = 4096
+
+/// The version of the block format written, and the oldest one read.
+pub const FORMAT: u8 = 29
+
+@derive(Copy)
+pub struct NodeTimer { pub at: u16, pub timeout: i32, pub elapsed: i32 }
+
+pub struct MetaVar { pub name: Vec<u8>, pub value: Vec<u8>, pub hidden: bool }
+
+/// The text and inventory attached to one node. `inventory` is kept in Luanti's text form.
+pub struct NodeMeta { pub at: u16, pub vars: Vec<MetaVar>, pub inventory: Vec<u8> }
+
+/// An object that waits in the block until someone comes near. Positions are in thousandths of a unit.
+pub struct Sleeper { pub kind: u8, pub x: i32, pub y: i32, pub z: i32, pub data: Vec<u8> }
+
+pub struct Block {
+    pub ids: Vec<u16>
+    pub light: Vec<u8>
+    pub param2: Vec<u8>
+    pub meta: Vec<NodeMeta> = []
+    pub timers: Vec<NodeTimer> = []
+    pub sleepers: Vec<Sleeper> = []
+    /// Whether the chunk this block belongs to was generated, not just reached by a neighbour.
+    pub generated: bool = false
+    pub underground: bool = false
+    pub light_done: u16 = 0xffff
+    /// Game time in seconds when the block was last active.
+    pub stamp: u32 = 0xffff_ffff
+    /// Changed since it was last saved.
+    pub dirty: bool = true
+    /// Goes up with every change clients must hear about.
+    pub edition: u32 = 0
+}
+
+pub fn Block.blank() -> Block { Block { ids: Vec.filled(BLOCK, IGNORE), light: Vec.filled(BLOCK, 0), param2: Vec.filled(BLOCK, 0) } }
+
+/// Why stored bytes are not a block.
+@derive(Copy)
+pub enum BadBlock { Version(u8), Compression, Truncated, Widths, UnknownNode }
+
+/// Buffers for packing blocks. Each thread keeps its own.
+pub struct Packer {
+    pub raw: Vec<u8>
+    priv zip: std.compress.zstd.CompressScratch
+    priv unzip: std.compress.zstd.DecompressScratch
+    /// Number within the block of each global id, or 0xffff.
+    priv local: Vec<u16>
+    priv used: Vec<u16>
+    /// Names of nodes that no loaded game defines.
+    pub unknown: Vec<str>
+}
+
+pub fn Packer.new() -> Packer {
+    Packer { raw: [], zip: std.compress.zstd.CompressScratch.new(), unzip: std.compress.zstd.DecompressScratch.new(), local: Vec.filled(65536, 0xffff), used: [], unknown: [] }
+}
+
+@inline(always)
+priv fn swapped(v: simd<u16, 16>) -> simd<u16, 16> {
+    let eight = std.simd.u16x16.splat(8)
+    (v << eight) | (v >> eight)
+}
+
+/// Whether every node is air.
+pub fn Block.is_air(b: Block) -> bool { all_equal(b.ids, AIR) }
+
+/// Numbers the kinds of node in order of appearance.
+@overflow(wrap)
+priv fn Packer.number(mut p: Packer, ids: [u16]) {
+    for id in p.used { p.local[id.to_u64()] = 0xffff }
+    p.used.clear()
+    let at: u64 = 0
+    while at < BLOCK {
+        let row = std.simd.u16x16.load_slice(ids, at)
+        let left: u32 = 0xffff
+        while left != 0 {
+            let id = ids[at + left.trailing_zeros().to_u64()]
+            left = left & ~(row == std.simd.u16x16.splat(id)).bitmask()
+            if p.local[id.to_u64()] == 0xffff {
+                p.local[id.to_u64()] = p.used.len().to_u16()
+                p.used.push(id)
+            }
+        }
+        at += 16
+    }
+}
+
+/// Entries a libstdc++ hash map holds before each time it grows.
+priv const GROWTH: [u64; 9] = [13, 29, 59, 127, 257, 541, 1109, 2357, 5087]
+
+/// The order Luanti writes `n` names in: that of a C++ hash map keyed by small numbers. A new entry goes to the
+/// front, and growing turns the whole list around.
+priv fn hash_map_order(n: u64) -> Vec<u16> {
+    let back: Vec<u16> = []
+    let grown: u64 = 0
+    for i in 0..n {
+        if grown < GROWTH.len() && i == GROWTH[grown] {
+            std.Vec.reverse(mut back)
+            grown += 1
+        }
+        back.push(i.to_u16())
+    }
+    std.Vec.reverse(mut back)
+    back
+}
+
+/// Writes the uncompressed block to `p.raw`. `names` turns ids into names for the disk; without it the block is
+/// written for the network, with global ids and without hidden text.
+@overflow(wrap)
+pub fn Packer.flatten(mut p: Packer, b: Block, names: Option<view Nodes>) {
+    let out = std.mem.take(mut p.raw)
+    out.clear()
+    let flags: u8 = 0
+    if b.underground { flags = flags | 1 }
+    if !b.is_air() { flags = flags | 2 }
+    if !b.generated { flags = flags | 8 }
+    out.push_byte(flags)
+    out.push_u16_be(b.light_done)
+    let disk = names is .Some(_)
+    if names is .Some(nodes) {
+        out.push_u32_be(b.stamp)
+        p.number(b.ids)
+        out.push_byte(0)
+        out.push_u16_be(p.used.len().to_u16())
+        for i in hash_map_order(p.used.len()) {
+            out.push_u16_be(i)
+            put_short(mut out, std.bytes.of_str(nodes.names[p.used[i.to_u64()].to_u64()]))
+        }
+    }
+    out.push_byte(2)
+    out.push_byte(2)
+    let base = out.len()
+    out.resize_u8(base + 4 * BLOCK, 0)
+    let at: u64 = 0
+    while at < BLOCK {
+        let row = std.simd.u16x16.load_slice(b.ids, at)
+        if disk {
+            let from = row
+            let left: u32 = 0xffff
+            while left != 0 {
+                let id = b.ids[at + left.trailing_zeros().to_u64()]
+                let same = from == std.simd.u16x16.splat(id)
+                left = left & ~same.bitmask()
+                row = std.simd.u16x16.select(same, std.simd.u16x16.splat(p.local[id.to_u64()]), row)
+            }
+        }
+        std.simd.u16x16.store(swapped(row), mut out, base + 2 * at)
+        at += 16
+    }
+    out.copy_from_slice(base + 2 * BLOCK, b.light, 0, BLOCK)
+    out.copy_from_slice(base + 3 * BLOCK, b.param2, 0, BLOCK)
+    put_meta(mut out, b.meta, disk)
+    if disk {
+        out.push_byte(0)
+        out.push_u16_be(b.sleepers.len().to_u16())
+        for s in b.sleepers {
+            out.push_byte(s.kind)
+            out.push_u32_be(s.x.cast_unsigned())
+            out.push_u32_be(s.y.cast_unsigned())
+            out.push_u32_be(s.z.cast_unsigned())
+            put_short(mut out, s.data)
+        }
+        out.push_byte(10)
+        out.push_u16_be(b.timers.len().to_u16())
+        for t in b.timers {
+            out.push_u16_be(t.at)
+            out.push_u32_be(t.timeout.cast_unsigned())
+            out.push_u32_be(t.elapsed.cast_unsigned())
+        }
+    }
+    p.raw = move out
+}
+
+/// Text and inventory of the nodes in a block.
+pub fn put_meta(mut out: Vec<u8>, meta: [NodeMeta], disk: bool) {
+    if meta.len() == 0 {
+        out.push_byte(0)
+        return
+    }
+    out.push_byte(2)
+    out.push_u16_be(meta.len().to_u16())
+    for m in meta {
+        out.push_u16_be(m.at)
+        put_meta_body(mut out, m, disk)
+    }
+}
+
+pub fn put_meta_body(mut out: Vec<u8>, m: NodeMeta, disk: bool) {
+    let count: u32 = 0
+    for v in m.vars { if disk || !v.hidden { count += 1 } }
+    out.push_u32_be(count)
+    for v in m.vars {
+        if !disk && v.hidden { continue }
+        put_short(mut out, v.name)
+        put_long(mut out, v.value)
+        out.push_byte(if v.hidden { 1 } else { 0 })
+    }
+    out.push_bytes(m.inventory)
+}
+
+/// The block as stored in `map.sqlite`, or as sent to clients when `names` is absent.
+pub fn Packer.pack(mut p: Packer, b: Block, names: Option<view Nodes>) -> Vec<u8> {
+    p.flatten(b, names)
+    let out: Vec<u8> = [FORMAT]
+    let options = std.compress.zstd.EncodeOptions { window_log: 17, checksum: false, content_size: .Some(p.raw.len()) }
+    std.compress.zstd.compress_options_with_scratch_into(p.raw, options, mut p.zip, mut out)
+    out
+}
+
+/// Like [[Packer.unpack]], but nodes that no loaded game defines get an id of their own and are kept.
+pub fn Packer.unpack_all(mut p: Packer, data: [u8], mut nodes: Nodes) -> Block fails { BadBlock } {
+    try { p.unpack(data, nodes)? } catch {
+        BadBlock.UnknownNode => {
+            for name in p.unknown { if !nodes.define_unknown(name) { fail BadBlock.UnknownNode } }
+            p.unknown.clear()
+            p.unpack(data, nodes)?
+        }
+        _ => ?
+    }
+}
+
+/// Text inventories end with a line that says `EndInventory`.
+priv fn inventory_length(b: [u8], from: u64) -> Option<u64> {
+    let end = "EndInventory\n"
+    let start = from
+    let at = from
+    while at < b.len() {
+        if b[at] == 10 {
+            if at + 1 - start == end.len() && b[start..at + 1] == std.bytes.of_str(end) { return .Some(at + 1 - from) }
+            start = at + 1
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Upper limit for an unpacked block. A larger one is refused, so a damaged world cannot use up the memory.
+priv const MAX_RAW: u64 = 1u64 << 28
+
+/// Reads what [[Packer.pack]] wrote for the disk. When a node is not known, its name is added to `p.unknown`: define
+/// it and try again.
+@overflow(wrap)
+pub fn Packer.unpack(mut p: Packer, data: [u8], nodes: Nodes) -> Block fails { BadBlock } {
+    if data.len() < 2 { fail BadBlock.Truncated }
+    if data[0] != FORMAT { fail BadBlock.Version(data[0]) }
+    let raw = std.mem.take(mut p.raw)
+    raw.clear()
+    try { let _ = std.compress.zstd.decompress_with_scratch_into(data[1..data.len()], MAX_RAW, mut p.unzip, mut raw)? } catch { _ => fail BadBlock.Compression }
+    let r = Reader {}
+    let b = Block.blank()
+    let flags = r.u8(raw)
+    b.underground = flags & 1 != 0
+    b.generated = flags & 8 == 0
+    b.light_done = r.u16(raw)
+    b.stamp = r.u32(raw)
+    if r.u8(raw) != 0 { fail BadBlock.Truncated }
+    let missing = false
+    let count = r.u16(raw).to_u64()
+    if count > BLOCK { fail BadBlock.Truncated }
+    let ids: Vec<u16> = Vec.filled(BLOCK, 0xffff)
+    for _ in 0..count {
+        let n = r.u16(raw).to_u64()
+        let name = std.bytes.to_str(r.short(raw)) ?? ""
+        if n >= BLOCK || r.failed { fail BadBlock.Truncated }
+        ids[n] = if name == "ignore" { IGNORE } else if nodes.ids.get_view(name) is .Some(id) { id } else {
+            if !p.unknown.contains(name) { p.unknown.push(name) }
+            missing = true
+            IGNORE
+        }
+    }
+    if missing { fail BadBlock.UnknownNode }
+    if r.u8(raw) != 2 || r.u8(raw) != 2 { fail BadBlock.Widths }
+    let base = r.at
+    if raw.len() < base + 4 * BLOCK { fail BadBlock.Truncated }
+    for i in 0..BLOCK {
+        let n = std.bytes.load_u16_be(raw, base + 2 * i).to_u64()
+        if n >= BLOCK || ids[n] == 0xffff { fail BadBlock.UnknownNode }
+        b.ids[i] = ids[n]
+    }
+    std.slice.copy_from(mut b.light[0..BLOCK], raw[base + 2 * BLOCK..base + 3 * BLOCK])
+    std.slice.copy_from(mut b.param2[0..BLOCK], raw[base + 3 * BLOCK..base + 4 * BLOCK])
+    r.at = base + 4 * BLOCK
+    b.meta = read_meta(raw, mut r)
+    if r.u8(raw) != 0 { fail BadBlock.Truncated }
+    for _ in 0..r.u16(raw) {
+        let kind = r.u8(raw)
+        let x = r.i32(raw)
+        let y = r.i32(raw)
+        let z = r.i32(raw)
+        b.sleepers.push(Sleeper { kind, x, y, z, data: r.short(raw) })
+        if r.failed { fail BadBlock.Truncated }
+    }
+    if r.u8(raw) != 10 { fail BadBlock.Truncated }
+    for _ in 0..r.u16(raw) {
+        let at = r.u16(raw)
+        let timeout = r.i32(raw)
+        let elapsed = r.i32(raw)
+        if at.to_u64() < BLOCK { b.timers.push(NodeTimer { at, timeout, elapsed }) }
+    }
+    if r.failed { fail BadBlock.Truncated }
+    b.dirty = false
+    p.raw = move raw
+    b
+}
+
+priv fn read_meta(raw: [u8], mut r: Reader) -> Vec<NodeMeta> {
+    let out: Vec<NodeMeta> = []
+    let version = r.u8(raw)
+    if version == 0 { return out }
+    if version > 2 {
+        r.failed = true
+        return out
+    }
+    for _ in 0..r.u16(raw) {
+        let m = NodeMeta { at: r.u16(raw), vars: [], inventory: [] }
+        for _ in 0..r.u32(raw) {
+            let name = r.short(raw)
+            let value = r.long(raw)
+            m.vars.push(MetaVar { name, value, hidden: version >= 2 && r.u8(raw) != 0 })
+            if r.failed { return out }
+        }
+        let .Some(n) = inventory_length(raw, r.at) else {
+            r.failed = true
+            return out
+        }
+        m.inventory = r.take(raw, n)
+        if m.at.to_u64() < BLOCK { out.push(move m) }
+    }
+    out
+}

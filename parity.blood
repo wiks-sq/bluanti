@@ -14,8 +14,6 @@ pub struct Parity {
     pub samples: Vec<str> = []
 }
 
-/// A problem with the files of a world.
-pub struct BadWorld { pub why: str }
 
 priv fn i32_at(b: [u8], at: u64) -> i32 { std.bytes.load_u32_le(b, at).cast_signed() }
 
@@ -80,5 +78,34 @@ pub fn compare(w: World, order: [Pos], expected: [u8]) -> Parity needs { std.sys
         } else { r.missing += 1 }
         at += 16400
     }
+    r
+}
+
+/// Time taken by `resave`, in nanoseconds for all blocks together.
+@derive(Copy)
+pub struct Resaved { pub blocks: u64 = 0, pub load: u64 = 0, pub unpack: u64 = 0, pub pack: u64 = 0, pub save: u64 = 0 }
+
+/// Reads every block of a world and writes it back. `tools/same_world.py` then tells whether anything changed.
+pub fn resave(dir: str, mut nodes: Nodes) -> Resaved needs { std.sys.Clock, std.sys.Fs } fails { BadWorld } {
+    let r = Resaved {}
+    let file = MapFile.open(dir)?
+    defer MapFile.close(move file)
+    let p = Packer.new()
+    let done: Vec<(Pos, Vec<u8>)> = []
+    for at in file.list()? {
+        let t0 = std.sys.Clock.now()
+        let .Some(data) = file.load(at)? else { fail BadWorld { why: "${dir}: a listed block is missing" } }
+        let t1 = std.sys.Clock.now()
+        let b = try { p.unpack_all(data, mut nodes)? } catch { _ => fail BadWorld { why: "${dir}: block (${at.x},${at.y},${at.z}) cannot be read" } }
+        let t2 = std.sys.Clock.now()
+        done.push((at, p.pack(b, .Some(nodes))))
+        r.pack += std.sys.Clock.now() - t2
+        r.load += t1 - t0
+        r.unpack += t2 - t1
+        r.blocks += 1
+    }
+    let t = std.sys.Clock.now()
+    file.save(done)?
+    r.save = std.sys.Clock.now() - t
     r
 }
