@@ -1,0 +1,430 @@
+/// Luanti's fractal value noise. Results are bit-identical to `Noise` in Luanti's `noise.cpp`.
+namespace bluanti
+
+pub const EASED: u32 = 2
+pub const DEFAULTS: u32 = 1
+pub const ABSVALUE: u32 = 4
+
+@derive(Copy)
+pub struct NoiseParams {
+    offset: f32 = 0.0
+    scale: f32 = 1.0
+    sx: f32 = 250.0
+    sy: f32 = 250.0
+    sz: f32 = 250.0
+    seed: i32 = 12345
+    octaves: u64 = 3
+    persist: f32 = 0.6
+    lacunarity: f32 = 2.0
+    flags: u32 = 1
+}
+
+priv const MAX_OCTAVES: u64 = 16
+
+/// Reusable buffers.
+pub struct Scratch {
+    priv lattice: Vec<f32>
+    priv lines: Vec<f32>
+    /// Per octave: every lattice plane interpolated in x and y, `sy` rows of `sx` values each.
+    priv planes: Vec<f32>
+    priv frac: Vec<f32>
+    priv cell: Vec<u32>
+}
+
+pub fn Scratch.new() -> Scratch { Scratch { lattice: [], lines: [], planes: [], frac: [], cell: [] } }
+
+@inline
+priv fn grow(mut v: Vec<f32>, n: u64) { if v.len() < n { v = Vec.filled(n, 0.0) } }
+
+@inline
+priv fn grow_cells(mut v: Vec<u32>, n: u64) { if v.len() < n { v = Vec.filled(n, 0) } }
+
+/// Grows without losing what is already there.
+priv fn grow_keep(mut v: Vec<f32>, n: u64) {
+    let have = v.len()
+    if n <= have { return }
+    v.reserve(n - have)
+    for _ in have..n { v.push(0.0) }
+}
+
+@inline
+@overflow(wrap)
+priv fn floor_i32(x: f32) -> i32 {
+    let t = x.to_i32()
+    if t.to_f32() > x { t - 1 } else { t }
+}
+
+@inline
+priv fn ease(t: f32) -> f32 { t * t * t * (t * (6.0 * t - 15.0) + 10.0) }
+
+/// Splits `n` steps along an axis into lattice cells and positions inside them, adding the step
+/// one sample at a time as the original does. Returns the number of lattice points crossed.
+@overflow(wrap)
+priv fn walk(start: f32, step: f32, n: u64, eased: bool, mut frac: [f32], mut cell: [u32]) -> u64 requires frac.len() >= n && cell.len() >= n {
+    let u = start
+    let c: u32 = 0
+    for i in 0..n {
+        frac[i] = if eased { ease(u) } else { u }
+        cell[i] = c
+        u += step
+        if u >= 1.0 {
+            u -= 1.0
+            c += 1
+        }
+    }
+    cell[n - 1].to_u64() + 2
+}
+
+/// One row of lattice values: `noise3d(x0 + i, .., ..)` where `base` holds the hash of the other terms.
+@overflow(wrap)
+priv fn hash_row(base: u32, mut out: [f32]) {
+    let n = out.len()
+    let step = std.simd.u32x8.from_array([0, 1619, 3238, 4857, 6476, 8095, 9714, 11333])
+    let mask = std.simd.u32x8.splat(0x7fff_ffff)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = (std.simd.u32x8.splat(base + 1619 * i.to_u32()) + step) & mask
+        v = (v >> std.simd.u32x8.splat(13)) ^ v
+        v = (v * (v * v * std.simd.u32x8.splat(60493) + std.simd.u32x8.splat(19990303)) + std.simd.u32x8.splat(1376312589)) & mask
+        std.simd.f32x8.store_slice(std.simd.f32x8.splat(1.0) - v.to_f32() / std.simd.f32x8.splat(1_073_741_824.0), mut out, i)
+        i += 8
+    }
+    while i < n {
+        let v = (base + 1619 * i.to_u32()) & 0x7fff_ffff
+        v = (v >> 13) ^ v
+        v = (v * (v * v * 60493 + 19990303) + 1376312589) & 0x7fff_ffff
+        out[i] = 1.0 - v.to_f32() / 1_073_741_824.0
+        i += 1
+    }
+}
+
+/// `out = a + (b - a) * t`, and `diff = out - prev` is left to the caller.
+@inline
+@overflow(wrap)
+priv fn lerp_rows(a: [f32], b: [f32], t: f32, mut out: [f32]) requires a.len() == out.len() && b.len() == out.len() {
+    let n = out.len()
+    let tv = std.simd.f32x8.splat(t)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let p = std.simd.f32x8.load_slice(a, i)
+        std.simd.f32x8.store_slice(p + (std.simd.f32x8.load_slice(b, i) - p) * tv, mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = a[i] + (b[i] - a[i]) * t
+        i += 1
+    }
+}
+
+@derive(Copy)
+priv struct Octave { base: u64 = 0, zfrac: u64 = 0, gain: f32 = 0.0 }
+
+/// A box of 3-D noise. [[Field.prepare]] does the shared work once; rows are computed only when asked for.
+pub struct Field {
+    priv s: Scratch
+    priv octs: [Octave; 16]
+    priv np: NoiseParams
+    priv sx: u64
+    priv sy: u64
+    priv sz: u64
+}
+
+pub fn Field.new() -> Field { Field { s: Scratch.new(), octs: [Octave {}; 16], np: NoiseParams {}, sx: 0, sy: 0, sz: 0 } }
+
+/// Sets up `sx` by `sy` by `sz` samples starting at `(x, y, z)`.
+@overflow(wrap)
+pub fn Field.prepare(mut fd: Field, np: NoiseParams, seed: i32, sx: u64, sy: u64, sz: u64, x: f32, y: f32, z: f32) {
+    assert np.octaves <= MAX_OCTAVES && sx >= 1 && sy >= 1 && sz >= 1
+    fd.np = np
+    fd.sx = sx
+    fd.sy = sy
+    fd.sz = sz
+    let eased = np.flags & EASED != 0
+    let axis = sx + sy + sz
+    grow(mut fd.s.frac, axis * np.octaves)
+    grow_cells(mut fd.s.cell, axis * np.octaves)
+    let px = x / np.sx
+    let py = y / np.sy
+    let pz = z / np.sz
+    let f: f32 = 1.0
+    let g: f32 = 1.0
+    let plane = sx * sy
+    let used: u64 = 0
+    for o in 0..np.octaves {
+        let ax = px * f
+        let ay = py * f
+        let az = pz * f
+        let x0 = floor_i32(ax)
+        let y0 = floor_i32(ay)
+        let z0 = floor_i32(az)
+        let at = o * axis
+        let nx = walk(ax - x0.to_f32(), f / np.sx, sx, eased, mut fd.s.frac[at..at + sx], mut fd.s.cell[at..at + sx])
+        let ny = walk(ay - y0.to_f32(), f / np.sy, sy, eased, mut fd.s.frac[at + sx..at + sx + sy], mut fd.s.cell[at + sx..at + sx + sy])
+        let nz = walk(az - z0.to_f32(), f / np.sz, sz, eased, mut fd.s.frac[at + sx + sy..at + axis], mut fd.s.cell[at + sx + sy..at + axis])
+        grow(mut fd.s.lattice, nx)
+        grow(mut fd.s.lines, ny * sx)
+        grow_keep(mut fd.s.planes, used + nz * plane)
+        let k = seed + np.seed + o.to_i32()
+        let kb = 1013 * k.cast_unsigned()
+        for c in 0..nz {
+            let zb = kb + 52591 * (z0 + c.to_i32()).cast_unsigned() + 1619 * x0.cast_unsigned()
+            for b in 0..ny {
+                hash_row(zb + 31337 * (y0 + b.to_i32()).cast_unsigned(), mut fd.s.lattice[0..nx])
+                let lat: [f32] = fd.s.lattice[0..nx]
+                let fr: [f32] = fd.s.frac[at..at + sx]
+                let ce: [u32] = fd.s.cell[at..at + sx]
+                let to = b * sx
+                for i in 0..sx {
+                    let v0 = lat[ce[i].to_u64()]
+                    fd.s.lines[to + i] = v0 + (lat[ce[i].to_u64() + 1] - v0) * fr[i]
+                }
+            }
+            for j in 0..sy {
+                let b = fd.s.cell[at + sx + j].to_u64()
+                lerp_rows(fd.s.lines[b * sx..b * sx + sx], fd.s.lines[b * sx + sx..b * sx + 2 * sx], fd.s.frac[at + sx + j], mut fd.s.planes[used + c * plane + j * sx..used + c * plane + j * sx + sx])
+            }
+        }
+        fd.octs[o] = Octave { base: used, zfrac: at + sx + sy, gain: g }
+        used += nz * plane
+        f *= np.lacunarity
+        g *= np.persist
+    }
+}
+
+/// Noise for the samples with this `y` and `z`, counted from the start of the box.
+@inline
+@overflow(wrap)
+pub fn Field.row(fd: Field, y: u64, z: u64, mut out: [f32]) {
+    assert out.len() == fd.sx && y < fd.sy && z < fd.sz
+    sum_row(fd.s.planes, fd.s.frac, fd.s.cell, fd.octs, fd.np.octaves, z, fd.sx * fd.sy, y * fd.sx, fd.np.flags & ABSVALUE != 0, mut out)
+    if needs_scale(fd.np) { scale_row(fd.np, mut out) }
+}
+
+/// Like [[Field.row]], for only the samples from `from` on that `out` has room for.
+@inline
+@overflow(wrap)
+pub fn Field.part(fd: Field, y: u64, z: u64, from: u64, mut out: [f32]) {
+    assert from + out.len() <= fd.sx && y < fd.sy && z < fd.sz
+    sum_row(fd.s.planes, fd.s.frac, fd.s.cell, fd.octs, fd.np.octaves, z, fd.sx * fd.sy, y * fd.sx + from, fd.np.flags & ABSVALUE != 0, mut out)
+    if needs_scale(fd.np) { scale_row(fd.np, mut out) }
+}
+
+/// No sample of `np` is farther from zero than this.
+pub fn NoiseParams.limit(np: NoiseParams) -> f32 {
+    let g: f32 = 1.0
+    let sum: f32 = 0.0
+    for _ in 0..np.octaves {
+        sum += g.abs()
+        g *= np.persist
+    }
+    (np.offset.abs() + np.scale.abs() * sum) * 1.001
+}
+
+@inline
+priv fn needs_scale(np: NoiseParams) -> bool { np.offset.abs().to_f64() > 0.00001 || (np.scale - 1.0).abs().to_f64() > 0.00001 }
+
+@inline
+@overflow(wrap)
+priv fn scale_row(np: NoiseParams, mut out: [f32]) {
+    for i in 0..out.len() { out[i] = out[i] * np.scale + np.offset }
+}
+
+/// Interpolates one row between lattice planes for every octave and adds the octaves up.
+@overflow(wrap)
+priv fn sum_row(planes: [f32], frac: [f32], cell: [u32], octs: [Octave; 16], octaves: u64, k: u64, plane: u64, at: u64, absolute: bool, mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i + 16 <= n {
+        let a0 = std.simd.f32x8.splat(0.0)
+        let a1 = a0
+        for o in 0..octaves {
+            let q = octs[o]
+            let from = q.base + cell[q.zfrac + k].to_u64() * plane + at + i
+            let t = std.simd.f32x8.splat(frac[q.zfrac + k])
+            let g = std.simd.f32x8.splat(q.gain)
+            let p0 = std.simd.f32x8.load_slice(planes, from)
+            let p1 = std.simd.f32x8.load_slice(planes, from + 8)
+            let v0 = p0 + (std.simd.f32x8.load_slice(planes, from + plane) - p0) * t
+            let v1 = p1 + (std.simd.f32x8.load_slice(planes, from + plane + 8) - p1) * t
+            if absolute {
+                v0 = v0.abs()
+                v1 = v1.abs()
+            }
+            a0 = a0 + g * v0
+            a1 = a1 + g * v1
+        }
+        std.simd.f32x8.store_slice(a0, mut out, i)
+        std.simd.f32x8.store_slice(a1, mut out, i + 8)
+        i += 16
+    }
+    while i < n {
+        let a: f32 = 0.0
+        for o in 0..octaves {
+            let q = octs[o]
+            let from = q.base + cell[q.zfrac + k].to_u64() * plane + at + i
+            let v = planes[from] + (planes[from + plane] - planes[from]) * frac[q.zfrac + k]
+            a += q.gain * (if absolute { v.abs() } else { v })
+        }
+        out[i] = a
+        i += 1
+    }
+}
+
+/// 2-D noise (x fastest, then y). `persistence`, when not empty, replaces `persist` per sample.
+@overflow(wrap)
+pub fn map2(np: NoiseParams, seed: i32, sx: u64, sy: u64, x: f32, y: f32, persistence: [f32], mut s: Scratch, mut out: [f32])
+    requires out.len() == sx * sy && np.octaves <= 16 && sx >= 1 && sy >= 1 && (persistence.len() == 0 || persistence.len() == out.len()) {
+    let eased = np.flags & (EASED | DEFAULTS) != 0
+    let absolute = np.flags & ABSVALUE != 0
+    let axis = sx + sy
+    grow(mut s.frac, axis)
+    grow_cells(mut s.cell, axis)
+    grow(mut s.planes, sx * sy)
+    let varied = persistence.len() > 0
+    if varied { for i in 0..sx * sy { s.planes[i] = 1.0 } }
+    for i in 0..out.len() { out[i] = 0.0 }
+    let px = x / np.sx
+    let py = y / np.sy
+    let f: f32 = 1.0
+    let g: f32 = 1.0
+    for o in 0..np.octaves {
+        let ax = px * f
+        let ay = py * f
+        let x0 = floor_i32(ax)
+        let y0 = floor_i32(ay)
+        let nx = walk(ax - x0.to_f32(), f / np.sx, sx, eased, mut s.frac[0..sx], mut s.cell[0..sx])
+        let ny = walk(ay - y0.to_f32(), f / np.sy, sy, eased, mut s.frac[sx..axis], mut s.cell[sx..axis])
+        grow(mut s.lattice, nx)
+        grow(mut s.lines, ny * sx)
+        let base = 1013 * (seed + np.seed + o.to_i32()).cast_unsigned() + 1619 * x0.cast_unsigned()
+        for b in 0..ny {
+            hash_row(base + 31337 * (y0 + b.to_i32()).cast_unsigned(), mut s.lattice[0..nx])
+            for i in 0..sx {
+                let c = s.cell[i].to_u64()
+                let v0 = s.lattice[c]
+                s.lines[b * sx + i] = v0 + (s.lattice[c + 1] - v0) * s.frac[i]
+            }
+        }
+        let gv = std.simd.f32x8.splat(g)
+        for j in 0..sy {
+            let b = s.cell[sx + j].to_u64() * sx
+            let t = s.frac[sx + j]
+            let tv = std.simd.f32x8.splat(t)
+            let at = j * sx
+            let i: u64 = 0
+            while i + 8 <= sx {
+                let p = std.simd.f32x8.load_slice(s.lines, b + i)
+                let v = p + (std.simd.f32x8.load_slice(s.lines, b + sx + i) - p) * tv
+                if absolute { v = v.abs() }
+                let gain = gv
+                if varied {
+                    gain = std.simd.f32x8.load_slice(s.planes, at + i)
+                    std.simd.f32x8.store_slice(gain * std.simd.f32x8.load_slice(persistence, at + i), mut s.planes, at + i)
+                }
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, at + i) + gain * v, mut out, at + i)
+                i += 8
+            }
+            while i < sx {
+                let p = s.lines[b + i]
+                let v = p + (s.lines[b + sx + i] - p) * t
+                if absolute { v = v.abs() }
+                let gain = g
+                if varied {
+                    gain = s.planes[at + i]
+                    s.planes[at + i] = gain * persistence[at + i]
+                }
+                out[at + i] += gain * v
+                i += 1
+            }
+        }
+        f *= np.lacunarity
+        g *= np.persist
+    }
+    if needs_scale(np) { scale_row(np, mut out) }
+}
+
+// Single samples. These floor negative whole numbers one too low, as the original does.
+@inline
+@overflow(wrap)
+priv fn floor_low(x: f32) -> i32 { if x < 0.0 { x.to_i32() - 1 } else { x.to_i32() } }
+
+@inline
+@overflow(wrap)
+priv fn hash_value(n: u32) -> f32 {
+    let v = n & 0x7fff_ffff
+    v = (v >> 13) ^ v
+    v = (v * (v * v * 60493 + 19990303) + 1376312589) & 0x7fff_ffff
+    1.0 - v.to_f32() / 1_073_741_824.0
+}
+
+@inline
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+@overflow(wrap)
+priv fn value2(x: f32, y: f32, seed: i32, eased: bool) -> f32 {
+    let x0 = floor_low(x)
+    let y0 = floor_low(y)
+    let u = x - x0.to_f32()
+    let v = y - y0.to_f32()
+    if eased {
+        u = ease(u)
+        v = ease(v)
+    }
+    let h = 1619 * x0.cast_unsigned() + 31337 * y0.cast_unsigned() + 1013 * seed.cast_unsigned()
+    mix(mix(hash_value(h), hash_value(h + 1619), u), mix(hash_value(h + 31337), hash_value(h + 32956), u), v)
+}
+
+@overflow(wrap)
+priv fn value3(x: f32, y: f32, z: f32, seed: i32, eased: bool) -> f32 {
+    let x0 = floor_low(x)
+    let y0 = floor_low(y)
+    let z0 = floor_low(z)
+    let u = x - x0.to_f32()
+    let v = y - y0.to_f32()
+    let w = z - z0.to_f32()
+    if eased {
+        u = ease(u)
+        v = ease(v)
+        w = ease(w)
+    }
+    let h = 1619 * x0.cast_unsigned() + 31337 * y0.cast_unsigned() + 52591 * z0.cast_unsigned() + 1013 * seed.cast_unsigned()
+    let k = h + 52591
+    let near = mix(mix(hash_value(h), hash_value(h + 1619), u), mix(hash_value(h + 31337), hash_value(h + 32956), u), v)
+    let far = mix(mix(hash_value(k), hash_value(k + 1619), u), mix(hash_value(k + 31337), hash_value(k + 32956), u), v)
+    mix(near, far, w)
+}
+
+@overflow(wrap)
+pub fn NoiseParams.at2(np: NoiseParams, x: f32, y: f32, seed: i32) -> f32 {
+    let a: f32 = 0.0
+    let f: f32 = 1.0
+    let g: f32 = 1.0
+    let px = x / np.sx
+    let py = y / np.sy
+    for o in 0..np.octaves {
+        let v = value2(px * f, py * f, seed + np.seed + o.to_i32(), np.flags & (DEFAULTS | EASED) != 0)
+        if np.flags & ABSVALUE != 0 { v = v.abs() }
+        a += g * v
+        f *= np.lacunarity
+        g *= np.persist
+    }
+    np.offset + a * np.scale
+}
+
+@overflow(wrap)
+pub fn NoiseParams.at3(np: NoiseParams, x: f32, y: f32, z: f32, seed: i32) -> f32 {
+    let a: f32 = 0.0
+    let f: f32 = 1.0
+    let g: f32 = 1.0
+    let px = x / np.sx
+    let py = y / np.sy
+    let pz = z / np.sz
+    for o in 0..np.octaves {
+        let v = value3(px * f, py * f, pz * f, seed + np.seed + o.to_i32(), np.flags & EASED != 0)
+        if np.flags & ABSVALUE != 0 { v = v.abs() }
+        a += g * v
+        f *= np.lacunarity
+        g *= np.persist
+    }
+    np.offset + a * np.scale
+}

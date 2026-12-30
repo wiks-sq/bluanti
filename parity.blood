@@ -1,0 +1,84 @@
+/// Compares generated chunks with a world made by the real Luanti.
+namespace bluanti
+
+/// What `parity` found.
+pub struct Parity {
+    pub chunks: u64 = 0
+    pub blocks: u64 = 0
+    pub missing: u64 = 0
+    pub bad_ids: u64 = 0
+    pub bad_light: u64 = 0
+    pub bad_param2: u64 = 0
+    pub ns: u64 = 0
+    /// The first few differences, as text.
+    pub samples: Vec<str> = []
+}
+
+/// A problem with the files of a world.
+pub struct BadWorld { pub why: str }
+
+priv fn i32_at(b: [u8], at: u64) -> i32 { std.bytes.load_u32_le(b, at).cast_signed() }
+
+pub fn read_order(text: str) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    for line in text.lines() {
+        let n: Vec<i32> = []
+        for part in line.replace("(", "").replace(")", "").split(",") {
+            let x = std.num.parse_i64(part.trim()) ?? 0
+            n.push(x.to_i32())
+        }
+        if n.len() == 3 { out.push(Pos.at(n[0], n[1], n[2])) }
+    }
+    out
+}
+
+pub fn load_world(dir: str, seed: i32, move v7: V7) -> World needs { std.sys.Fs } fails { BadWorld } {
+    let text = read_text(dir, "defs.json")?
+    let json = try { std.json.Value.parse(text)? } catch { e => fail BadWorld { why: "${dir}/defs.json: ${e}" } }
+    Registry.from_oracle(Value.from_json(json)).finish(seed, move v7)
+}
+
+pub fn read_text(dir: str, name: str) -> str needs { std.sys.Fs } fails { BadWorld } {
+    let bytes = read_bytes(dir, name)?
+    try { std.bytes.to_str(bytes)? } catch { std.Malformed { .. } => fail BadWorld { why: "${dir}/${name} is not text" } }
+}
+
+pub fn read_bytes(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { BadWorld } {
+    try { std.sys.Fs.read("${dir}/${name}")? } catch { e => fail BadWorld { why: "${dir}/${name}: ${e}" } }
+}
+
+/// Generates the chunks in `order`, one after another, and compares every block in `blocks.bin`.
+pub fn compare(w: World, order: [Pos], expected: [u8]) -> Parity needs { std.sys.Clock } {
+    let r = Parity { chunks: order.len() }
+    let map = WorldMap.new()
+    let m = Maker.new(80, 80, 80)
+    for lo in order {
+        m.aim(lo)
+        map.read(mut m.vol)
+        let start = std.sys.Clock.now()
+        m.make(w)
+        r.ns += std.sys.Clock.now() - start
+        map.write(m.vol)
+    }
+    let at: u64 = 0
+    while at + 16400 <= expected.len() {
+        let p = Pos.at(i32_at(expected, at), i32_at(expected, at + 4), i32_at(expected, at + 8))
+        r.blocks += 1
+        if map.blocks.get_view(p) is .Some(b) {
+            for i in 0..BLOCK {
+                let id = std.bytes.load_u16_le(expected, at + 16 + 2 * i)
+                let light = expected[at + 8208 + i]
+                let param2 = expected[at + 12304 + i]
+                if id != b.ids[i] { r.bad_ids += 1 }
+                if light != b.light[i] { r.bad_light += 1 }
+                if param2 != b.param2[i] { r.bad_param2 += 1 }
+                if (id != b.ids[i] || light != b.light[i] || param2 != b.param2[i]) && r.samples.len() < 12 {
+                    let q = Pos.at(p.x * 16 + (i % 16).to_i32(), p.y * 16 + (i / 16 % 16).to_i32(), p.z * 16 + (i / 256).to_i32())
+                    r.samples.push("(${q.x},${q.y},${q.z}) want ${w.nodes.names[id.to_u64()]} ${light} ${param2}, got ${w.nodes.names[b.ids[i].to_u64()]} ${b.light[i]} ${b.param2[i]}")
+                }
+            }
+        } else { r.missing += 1 }
+        at += 16400
+    }
+    r
+}

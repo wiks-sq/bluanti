@@ -1,0 +1,232 @@
+/// Turns a game's descriptions of nodes, biomes, ores and decorations into what the generator uses.
+namespace bluanti
+
+/// Collects descriptions. Names are looked up once every node is known, in `finish`.
+pub struct Registry {
+    pub nodes: Nodes
+    /// Group memberships as `group/name`, for lookups such as `group:soil`.
+    priv members: Map<str, Vec<u16>>
+    priv biomes: Vec<Value>
+    priv ores: Vec<Value>
+    priv decorations: Vec<Value>
+}
+
+pub fn Registry.new() -> Registry { Registry { nodes: Nodes.new(), members: Map.new(), biomes: [], ores: [], decorations: [] } }
+
+pub fn Registry.node(mut r: Registry, id: u16, name: str, def: Value) {
+    if id != UNKNOWN && id != AIR && id != IGNORE { r.nodes.define(name, id, node_flags(def), node_glow(def), node_turn(def)) }
+    let groups = def.get("groups")
+    for group in groups.keys() {
+        if groups.get(group).number(0.0) == 0.0 { continue }
+        let ids = r.members.remove(group) ?? []
+        ids.push(id)
+        r.members.insert(group.clone(), ids)
+    }
+}
+
+priv fn node_flags(def: Value) -> u8 {
+    let liquid = def.get("liquidtype").text("none") != "none"
+    let ground = def.get("is_ground_content").flag(true)
+    let drawn = def.get("drawtype").text("normal")
+    let sun = def.get("sunlight_propagates").flag(false)
+    let flags: u8 = 0
+    if def.get("walkable").flag(true) { flags = flags | WALKABLE }
+    if liquid { flags = flags | LIQUID }
+    if def.get("floodable").flag(false) { flags = flags | FLOODABLE }
+    if ground { flags = flags | GROUND }
+    if sun { flags = flags | SUN }
+    if def.get("paramtype").text("none") == "light" { flags = flags | CLEAR }
+    if drawn == "airlike" || drawn == "liquid" || !ground { flags = flags | HOLLOW }
+    if drawn == "normal" || drawn == "allfaces" || drawn == "allfaces_optional" || drawn.starts_with("glasslike") { flags = flags | DUSTY }
+    flags
+}
+
+priv fn node_glow(def: Value) -> u8 { std.num.max(std.num.min(def.get("light_source").int(0), 14), 0).to_u8() }
+
+priv fn node_turn(def: Value) -> Turn {
+    let kind = def.get("paramtype2").text("none")
+    if kind == "facedir" || kind == "colorfacedir" { return .Facedir }
+    if kind == "4dir" || kind == "color4dir" { return .FourDir }
+    if kind == "wallmounted" || kind == "colorwallmounted" { return .Wallmounted }
+    .None
+}
+
+pub fn Registry.biome(mut r: Registry, move def: Value) { r.biomes.push(def) }
+pub fn Registry.ore(mut r: Registry, move def: Value) { r.ores.push(def) }
+pub fn Registry.decoration(mut r: Registry, move def: Value) { r.decorations.push(def) }
+
+/// The id of a node, or `otherwise` when it has no name or does not exist.
+priv fn Registry.lookup(r: Registry, v: view Value, fallback: str, otherwise: u16) -> u16 {
+    let name = v.text("")
+    let id = r.nodes.id(if name == "" { fallback } else { name })
+    if id != IGNORE { return id }
+    let id = r.nodes.id(fallback)
+    if id != IGNORE { id } else { otherwise }
+}
+
+/// Every node a list of names and groups stands for.
+priv fn Registry.lookup_all(r: Registry, v: view Value) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for name in v.names() {
+        if name.starts_with("group:") {
+            let found: Vec<Vec<u16>> = []
+            for part in name[6..].clone().split(",") { if r.members.get_view(part) is .Some(ids) { found.push(ids.to_owned()) } else { return [] } }
+            for id in found[0] {
+                if found.view_of().all({ ids => ids.contains(id) }) { out.push(id) }
+            }
+        } else if r.nodes.id(name) != IGNORE || name == "ignore" { out.push(r.nodes.id(name)) }
+    }
+    out
+}
+
+pub fn NoiseParams.read(v: view Value) -> Option<NoiseParams> {
+    if v is .Table(_) {
+        let np = NoiseParams {}
+        let spread = v.get("spread")
+        let flags = v.get("flags")
+        let bits: u32 = 0
+        if flags.lists("defaults") { bits = bits | DEFAULTS }
+        if flags.lists("eased") { bits = bits | EASED }
+        if flags.lists("absvalue") { bits = bits | ABSVALUE }
+        return .Some(NoiseParams {
+            offset: v.get("offset").float(np.offset), scale: v.get("scale").float(np.scale)
+            sx: spread.get("x").float(np.sx), sy: spread.get("y").float(np.sy), sz: spread.get("z").float(np.sz)
+            seed: v.get("seed").int(np.seed), octaves: std.num.max(std.num.min(v.get("octaves").int(3), 16), 1).to_u64()
+            persist: v.get("persistence").float(v.get("persist").float(np.persist)), lacunarity: v.get("lacunarity").float(np.lacunarity)
+            flags: if flags.present() { bits } else { DEFAULTS }
+        })
+    }
+    .None
+}
+
+priv fn Registry.make_biome(r: Registry, d: Value) -> Biome {
+    let b = Biome {}
+    let liquids = r.lookup_all(d.get("node_cave_liquid"))
+    if liquids.len() == 0 { liquids.push(IGNORE) }
+    let low = d.get("min_pos")
+    let high = d.get("max_pos")
+    Biome {
+        name: d.get("name").text("")
+        top: r.lookup(d.get("node_top"), "mapgen_stone", AIR), filler: r.lookup(d.get("node_filler"), "mapgen_stone", AIR)
+        stone: r.lookup(d.get("node_stone"), "mapgen_stone", AIR), water_top: r.lookup(d.get("node_water_top"), "mapgen_water_source", AIR)
+        water: r.lookup(d.get("node_water"), "mapgen_water_source", AIR), river: r.lookup(d.get("node_river_water"), "mapgen_river_water_source", AIR)
+        riverbed: r.lookup(d.get("node_riverbed"), "mapgen_stone", AIR), dust: r.lookup(d.get("node_dust"), "ignore", IGNORE)
+        cave_liquids: liquids, dungeon: r.lookup(d.get("node_dungeon"), "ignore", IGNORE)
+        dungeon_alt: r.lookup(d.get("node_dungeon_alt"), "ignore", IGNORE), dungeon_stair: r.lookup(d.get("node_dungeon_stair"), "ignore", IGNORE)
+        depth_top: d.get("depth_top").int(b.depth_top), depth_filler: d.get("depth_filler").int(b.depth_filler)
+        depth_water_top: d.get("depth_water_top").int(b.depth_water_top), depth_riverbed: d.get("depth_riverbed").int(b.depth_riverbed)
+        min: Pos.at(low.get("x").int(b.min.x), d.get("y_min").int(low.get("y").int(b.min.y)), low.get("z").int(b.min.z))
+        max: Pos.at(high.get("x").int(b.max.x), d.get("y_max").int(high.get("y").int(b.max.y)), high.get("z").int(b.max.z))
+        heat: d.get("heat_point").float(0.0), humidity: d.get("humidity_point").float(0.0)
+        blend: d.get("vertical_blend").int(0), weight: d.get("weight").float(1.0)
+    }
+}
+
+priv fn biome_ids(v: view Value, biomes: [Biome]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for name in v.names() {
+        for i in 0..biomes.len() { if biomes[i].name.eq_ignore_ascii_case(name) { out.push(i.to_u16()) } }
+    }
+    for x in v.items() {
+        if x is .Num(n) { if n >= 0.0 && n < biomes.len().to_f64() { out.push(n.to_i32().to_u16()) } }
+    }
+    out
+}
+
+priv fn Registry.make_ore(r: Registry, d: Value, biomes: [Biome]) -> Ore {
+    let kinds: [(str, OreKind); 6] = [("scatter", .Scatter), ("sheet", .Sheet), ("puff", .Puff), ("blob", .Blob), ("vein", .Vein), ("stratum", .Stratum)]
+    let kind: OreKind = .Scatter
+    let name = d.get("ore_type").text("scatter")
+    for (n, k) in kinds { if n == name { kind = k } }
+    let size = d.get("clust_size").int(0)
+    let noise = NoiseParams.read(d.get("noise_params"))
+    let thick = NoiseParams.read(d.get("np_stratum_thickness"))
+    Ore {
+        kind, id: r.lookup(d.get("ore"), "", AIR), param2: (d.get("ore_param2").int(0) & 255).to_u8(), wherein: r.lookup_all(d.get("wherein"))
+        scarcity: std.num.max(d.get("clust_scarcity").int(1), 1).to_u32(), num_ores: d.get("clust_num_ores").int(1), size
+        y_min: d.get("y_min").int(d.get("height_min").int(-31000)), y_max: d.get("y_max").int(d.get("height_max").int(31000))
+        threshold: d.get("noise_threshold").float(d.get("noise_threshhold").float(0.0))
+        use_noise: noise is .Some(_), noise: noise.unwrap_or(NoiseParams {}), biomes: biome_ids(d.get("biomes"), biomes)
+        column_min: d.get("column_height_min").int(1), column_max: d.get("column_height_max").int(size), column_mid: d.get("column_midpoint_factor").float(0.5)
+        puff_top: NoiseParams.read(d.get("np_puff_top")).unwrap_or(NoiseParams {}), puff_bottom: NoiseParams.read(d.get("np_puff_bottom")).unwrap_or(NoiseParams {})
+        puff_cliffs: d.get("flags").lists("puff_cliffs"), puff_additive: d.get("flags").lists("puff_additive_composition")
+        random_factor: d.get("random_factor").float(1.0), use_thickness_noise: thick is .Some(_), thickness_noise: thick.unwrap_or(NoiseParams {})
+        thickness: d.get("stratum_thickness").int(8)
+    }
+}
+
+priv fn Registry.make_schematic(r: Registry, d: view Value, replace: view Value) -> Option<Schematic> {
+    let size = d.get("size")
+    let s = Schematic { nx: size.get("x").int(0), ny: size.get("y").int(0), nz: size.get("z").int(0) }
+    if s.nx < 1 || s.ny < 1 || s.nz < 1 || s.nx > 1000 || s.ny > 1000 || s.nz > 1000 { return .None }
+    for n in d.get("data").items() {
+        let name = n.get("name").text("")
+        name = replace.get(name).text(name)
+        let odds = (n.get("param1").int(n.get("prob").int(255)) & 255) >> 1
+        s.ids.push(r.nodes.id(name))
+        s.chance.push((odds | (if n.get("force_place").flag(false) { 128 } else { 0 })).to_u8())
+        s.param2.push((n.get("param2").int(0) & 255).to_u8())
+    }
+    if s.ids.len().to_i64() != s.nx.to_i64() * s.ny.to_i64() * s.nz.to_i64() { return .None }
+    s.layers = Vec.filled(s.ny.to_u64(), 127)
+    for y in d.get("yslice_prob").items() {
+        let at = y.get("ypos").int(-1)
+        if at >= 0 && at < s.ny && y.get("prob").present() { s.layers[at.to_u64()] = ((y.get("prob").int(255) & 255) >> 1).to_u8() }
+    }
+    .Some(s)
+}
+
+priv fn Registry.make_decoration(r: Registry, d: Value, biomes: [Biome]) -> Decoration {
+    let flags = d.get("flags")
+    let noise = NoiseParams.read(d.get("noise_params"))
+    let turn = d.get("rotation").text("0")
+    Decoration {
+        place_on: r.lookup_all(d.get("place_on")), sidelen: std.num.max(d.get("sidelen").int(8), 1)
+        y_min: d.get("y_min").int(-31000), y_max: d.get("y_max").int(31000), fill_ratio: d.get("fill_ratio").float(0.02)
+        use_noise: noise is .Some(_), noise: noise.unwrap_or(NoiseParams {}), biomes: biome_ids(d.get("biomes"), biomes)
+        spawn_by: r.lookup_all(d.get("spawn_by")), num_spawn_by: d.get("num_spawn_by").int(-1), check_offset: d.get("check_offset").int(-1)
+        offset_y: d.get("place_offset_y").int(0), force: flags.lists("force_placement"), liquid_surface: flags.lists("liquid_surface")
+        floors: flags.lists("all_floors"), ceilings: flags.lists("all_ceilings")
+        center_x: flags.lists("place_center_x"), center_y: flags.lists("place_center_y"), center_z: flags.lists("place_center_z")
+        nodes: if d.get("deco_type").text("") == "simple" { r.lookup_all(d.get("decoration")) } else { [] }
+        height: std.num.max(d.get("height").int(1), 1), height_max: d.get("height_max").int(0), param2: d.get("param2").int(0) & 255, param2_max: d.get("param2_max").int(0) & 255
+        schematic: if d.get("deco_type").text("") == "schematic" { r.make_schematic(d.get("schematic"), d.get("replacements")) } else { .None }
+        turn: if turn == "random" { 4 } else if turn == "90" { 1 } else if turn == "180" { 2 } else if turn == "270" { 3 } else { 0 }
+    }
+}
+
+/// Looks up every name and returns the finished world description.
+pub fn Registry.finish(move r: Registry, seed: i32, move v7: V7) -> World {
+    let list: Vec<Biome> = [r.make_biome(.Table(Table {}))]
+    for b in r.biomes { list.push(r.make_biome(b)) }
+    let ores: Vec<Ore> = []
+    for o in r.ores { ores.push(r.make_ore(o, list)) }
+    let decorations: Vec<Decoration> = []
+    for d in r.decorations { decorations.push(r.make_decoration(d, list)) }
+    let water = r.lookup(.Nil, "mapgen_water_source", AIR)
+    World {
+        seed, biomes: Biomes.new(list), ores, decorations, v7, stone: r.lookup(.Nil, "mapgen_stone", AIR), water
+        river_water: r.lookup(.Nil, "mapgen_river_water_source", water), lava: r.lookup(.Nil, "mapgen_lava_source", water)
+        cobble: r.nodes.id("mapgen_cobble"), nodes: r.nodes
+    }
+}
+
+/// Fills a registry from the file the reference server's oracle mod writes.
+pub fn Registry.from_oracle(move defs: Value) -> Registry {
+    let r = Registry.new()
+    let names: Vec<(u16, str)> = []
+    let nodes = defs.get("nodes")
+    for name in nodes.keys() { names.push((nodes.get(name).get("id").int(0).to_u16(), name.clone())) }
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    for (id, name) in names { r.node(id, name, nodes.get(name)) }
+    let aliases = defs.get("aliases")
+    for from in aliases.keys() { r.nodes.alias(from, aliases.get(from).text("")) }
+    let biomes: Vec<(i32, str)> = []
+    let all = defs.get("biomes")
+    for name in all.keys() { biomes.push((all.get(name).get("id").int(0), name.clone())) }
+    biomes.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, name) in biomes { r.biomes.push(all.get(name)) }
+    r.ores = defs.get("ores").items()
+    r.decorations = defs.get("decorations").items()
+    r
+}

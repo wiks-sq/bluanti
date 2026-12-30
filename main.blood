@@ -1,0 +1,47 @@
+/// Command line entry point.
+namespace bluanti
+
+priv const USAGE: str = "usage: bluanti parity WORLD_DIR SEED\n       bluanti speed WORLD_DIR SEED ROUNDS"
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.len() == 3 && args[0] == "parity" { return run_parity(args[1], args[2])? }
+        if args.len() == 4 && args[0] == "speed" { return run_speed(args[1], args[2], std.num.parse_u64(args[3]) ?? 5)? }
+    } catch {
+        BadWorld { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+/// Prints one line. A closed pipe is not worth stopping for.
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out("${line}\n") ?? () }
+
+priv fn run_parity(dir: str, seed: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
+    let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32(), V7 {})?
+    let r = compare(w, read_order(read_text(dir, "order.txt")?), read_bytes(dir, "blocks.bin")?)
+    say("${r.chunks} chunks, ${r.blocks} blocks: ${r.missing} missing, wrong nodes ${r.bad_ids}, light ${r.bad_light}, param2 ${r.bad_param2}; ${r.ns / 1000 / std.num.max(r.chunks, 1)} us per chunk")
+    for s in r.samples { say("  ${s}") }
+    if r.missing + r.bad_ids + r.bad_light + r.bad_param2 == 0 && r.blocks > 0 { 0 } else { 1 }
+}
+
+priv fn run_speed(dir: str, seed: str, rounds: u64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
+    let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32(), V7 {})?
+    let best = time_chunks(w, read_order(read_text(dir, "order.txt")?), rounds)
+    let n = STAGES.len()
+    let chunks = std.num.max(best.len() / n, 1)
+    let total: u64 = 0
+    for ns in best { total += ns }
+    let each = ""
+    for i in 0..n {
+        let sum: u64 = 0
+        for c in 0..best.len() / n { sum += best[c * n + i] }
+        each = "${each} ${STAGES[i]} ${sum / 1000 / chunks}"
+    }
+    say("${total / 1000 / chunks} us per chunk, best of ${rounds}:${each}")
+    0
+}

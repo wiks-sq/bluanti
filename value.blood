@@ -1,0 +1,82 @@
+/// Loosely typed data, as games describe their nodes, biomes and items.
+namespace bluanti
+
+pub enum Value {
+    Nil
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    Table(Table)
+}
+
+/// A Lua-like table: a list part and named fields.
+pub struct Table {
+    pub list: Vec<Value> = []
+    pub fields: Map<str, Value> = Map.new()
+}
+
+/// Converts parsed JSON. Objects whose keys are 1, 2, 3 and so on become lists.
+pub fn Value.from_json(j: std.json.Value) -> Value {
+    match j {
+        .Null => .Nil
+        .Bool { value } => .Bool(value)
+        .Str { value } => .Str(value.clone())
+        .Number { .. } => .Num(j.as_f64() ?? 0.0)
+        .List { items } => {
+            let list: Vec<Value> = []
+            for i in 0..items.len() { list.push(Value.from_json(items[i])) }
+            .Table(Table { list })
+        }
+        .Object { keys, values } => {
+            let t = Table {}
+            for i in 0..keys.len() { t.fields.insert(keys[i].clone(), Value.from_json(values[i])) }
+            let n: u64 = 1
+            while t.fields.remove("${n}") is .Some(v) {
+                t.list.push(v)
+                n += 1
+            }
+            .Table(t)
+        }
+    }
+}
+
+/// A copy of the named field, or nil. Anything but a table has no fields.
+pub fn Value.get(v: view Value, name: str) -> Value {
+    if v is .Table(t) { if t.fields.get_view(name) is .Some(x) { return x.to_owned() } }
+    .Nil
+}
+
+/// The names of a table's fields.
+pub fn Value.keys(v: view Value) -> Vec<str> { if v is .Table(t) { t.fields.keys() } else { [] } }
+
+/// The list part of a table.
+pub fn Value.items(v: view Value) -> Vec<Value> { if v is .Table(t) { t.list.clone() } else { [] } }
+
+pub fn Value.present(v: view Value) -> bool { if v is .Nil { false } else { true } }
+
+pub fn Value.number(v: view Value, otherwise: f64) -> f64 { if v is .Num(x) { x } else { otherwise } }
+
+/// A whole number, limited to what an `i32` holds.
+pub fn Value.int(v: view Value, otherwise: i32) -> i32 {
+    if v is .Num(x) { x.max(-2_147_483_648.0).min(2_147_483_647.0).to_i32() } else { otherwise }
+}
+
+pub fn Value.float(v: view Value, otherwise: f32) -> f32 { if v is .Num(x) { x.to_f32() } else { otherwise } }
+
+pub fn Value.flag(v: view Value, otherwise: bool) -> bool { if v is .Bool(x) { x } else { otherwise } }
+
+pub fn Value.text(v: view Value, otherwise: str) -> str { if v is .Str(s) { s.clone() } else { otherwise.clone() } }
+
+/// One name, or a list of names.
+pub fn Value.names(v: view Value) -> Vec<str> {
+    if v is .Str(s) { return [s.clone()] }
+    let out: Vec<str> = []
+    for x in v.items() { if x is .Str(s) { out.push(s.clone()) } }
+    out
+}
+
+/// Whether a comma-separated flag list has `name` switched on.
+pub fn Value.lists(v: view Value, name: str) -> bool {
+    if v is .Str(s) { for part in s.split(",") { if part.trim() == name { return true } } }
+    v.get(name).flag(false)
+}

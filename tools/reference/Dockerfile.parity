@@ -1,0 +1,20 @@
+# Luanti with two additions: schematics are repeatable (their odds come from a global generator that is
+# seeded with the time), and the time each chunk spends in the C++ generator goes to the standard error output.
+FROM luanti-ref:5.18.1
+RUN python3 - <<'PY'
+p = "/luanti/src/mapgen/mg_decoration.cpp"
+s = open(p).read()
+old = "\tv3s16 nmin, v3s16 nmax)\n{\n\tfor (size_t i = 0; i != m_objects.size(); i++) {"
+assert s.count(old) == 1
+s = s.replace(old, old.replace("{\n\tfor", "{\n\tmysrand(blockseed);\n\tfor", 1))
+s = s.replace('#include "mg_decoration.h"', '#include "mg_decoration.h"\n#include "util/numeric.h"', 1)
+open(p, "w").write(s)
+p = "/luanti/src/emerge.cpp"
+s = open(p).read()
+old = "m_mapgen->makeChunk(&bmdata);"
+assert s.count(old) == 1
+s = s.replace(old, "u64 chunk_t0 = porting::getTimeNs();\n\t\t\t\t" + old + "\n\t\t\t\tfprintf(stderr, \"chunk_ns %llu\\n\", (unsigned long long)(porting::getTimeNs() - chunk_t0));")
+s = s.replace('#include "emerge_internal.h"', '#include "emerge_internal.h"\n#include "porting.h"\n#include <cstdio>', 1)
+open(p, "w").write(s)
+PY
+RUN cmake -B build -DBUILD_CLIENT=FALSE && cmake --build build -j12 --target luantiserver

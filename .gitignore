@@ -1,0 +1,4 @@
+/bin/
+/.cache/
+/vendor/luajit/
+/.claude/

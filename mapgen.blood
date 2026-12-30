@@ -1,0 +1,473 @@
+/// The v7 map generator. A chunk comes out node for node as Luanti makes it.
+namespace bluanti
+
+pub struct V7 {
+    pub water_level: i32 = 1
+    pub mount_zero: i32 = 0
+    pub cave_width: f32 = 0.09
+    pub large_cave_depth: i32 = -33
+    pub small_caves_min: i32 = 0
+    pub small_caves_max: i32 = 0
+    pub large_caves_min: i32 = 0
+    pub large_caves_max: i32 = 2
+    pub large_cave_flooded: f32 = 0.5
+    pub cavern_limit: f32 = -256.0
+    pub cavern_taper: f32 = 256.0
+    pub cavern_threshold: f32 = 0.7
+    pub dungeon_min: i32 = -31000
+    pub dungeon_max: i32 = 31000
+    pub mountains: bool = true
+    pub ridges: bool = true
+    pub caverns: bool = true
+    pub caves: bool = true
+    pub dungeons: bool = true
+    pub decorations: bool = true
+    pub ores: bool = true
+    pub biomes: bool = true
+    pub lit: bool = true
+    pub terrain_base: NoiseParams = NoiseParams { offset: 4.0, scale: 70.0, sx: 600.0, sy: 600.0, sz: 600.0, seed: 82341, octaves: 5, persist: 0.6 }
+    pub terrain_alt: NoiseParams = NoiseParams { offset: 4.0, scale: 25.0, sx: 600.0, sy: 600.0, sz: 600.0, seed: 5934, octaves: 5, persist: 0.6 }
+    pub terrain_persist: NoiseParams = NoiseParams { offset: 0.6, scale: 0.1, sx: 2000.0, sy: 2000.0, sz: 2000.0, seed: 539, octaves: 3, persist: 0.6 }
+    pub height_select: NoiseParams = NoiseParams { offset: -8.0, scale: 16.0, sx: 500.0, sy: 500.0, sz: 500.0, seed: 4213, octaves: 6, persist: 0.7 }
+    pub filler_depth: NoiseParams = NoiseParams { offset: 0.0, scale: 1.2, sx: 150.0, sy: 150.0, sz: 150.0, seed: 261, octaves: 3, persist: 0.7 }
+    pub mount_height: NoiseParams = NoiseParams { offset: 256.0, scale: 112.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 72449, octaves: 3, persist: 0.6 }
+    pub ridge_uwater: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 85039, octaves: 5, persist: 0.6 }
+    pub mountain: NoiseParams = NoiseParams { offset: -0.6, scale: 1.0, sx: 250.0, sy: 350.0, sz: 250.0, seed: 5333, octaves: 5, persist: 0.63 }
+    pub ridge: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 100.0, sy: 100.0, sz: 100.0, seed: 6467, octaves: 4, persist: 0.75 }
+    pub cavern: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 384.0, sy: 128.0, sz: 384.0, seed: 723, octaves: 5, persist: 0.63 }
+    pub cave1: NoiseParams = NoiseParams { offset: 0.0, scale: 12.0, sx: 61.0, sy: 61.0, sz: 61.0, seed: 52534, octaves: 3, persist: 0.5 }
+    pub cave2: NoiseParams = NoiseParams { offset: 0.0, scale: 12.0, sx: 67.0, sy: 67.0, sz: 67.0, seed: 10325, octaves: 3, persist: 0.5 }
+    pub dungeon: NoiseParams = NoiseParams { offset: 0.9, scale: 0.5, sx: 500.0, sy: 500.0, sz: 500.0, seed: 0, octaves: 2, persist: 0.8 }
+}
+
+/// Everything a game registers that shapes the map.
+pub struct World {
+    pub seed: i32
+    pub nodes: Nodes
+    pub biomes: Biomes
+    pub ores: Vec<Ore>
+    pub decorations: Vec<Decoration>
+    pub v7: V7
+    pub stone: u16
+    pub water: u16
+    pub river_water: u16
+    pub lava: u16
+    pub cobble: u16
+}
+
+/// Generator buffers. Each thread keeps one and reuses it for every chunk.
+pub struct Maker {
+    pub vol: Volume
+    /// First and last node of the chunk itself; the volume has 16 more on every side.
+    pub lo: Pos
+    pub hi: Pos
+    priv blockseed: u32
+    /// Height of the highest stone.
+    priv top: i32
+    priv glowing: bool
+    priv scratch: Scratch
+    priv climate: Climate
+    priv height: Vec<i32>
+    priv biome_of: Vec<u16>
+    priv base: Vec<f32>
+    priv alt: Vec<f32>
+    priv persist: Vec<f32>
+    priv select: Vec<f32>
+    priv mount: Vec<f32>
+    priv uwater: Vec<f32>
+    priv filler: Vec<f32>
+    priv rows: Vec<f32>
+    priv field_a: Field
+    priv field_b: Field
+    priv flood: Flood
+    /// Places where a liquid can start to flow.
+    pub flowing: Vec<Pos>
+}
+
+/// A maker for chunks of `cx` by `cy` by `cz` nodes.
+pub fn Maker.new(cx: i32, cy: i32, cz: i32) -> Maker {
+    let n = cx.to_u64() * cz.to_u64()
+    Maker {
+        vol: Volume.new(Pos {}, cx + 32, cy + 32, cz + 32), lo: Pos {}, hi: Pos.at(cx - 1, cy - 1, cz - 1), blockseed: 0, top: 0, glowing: false
+        scratch: Scratch.new(), climate: Climate.new(), height: Vec.filled(n, 0), biome_of: Vec.filled(n, 0)
+        base: Vec.filled(n, 0.0), alt: Vec.filled(n, 0.0), persist: Vec.filled(n, 0.0), select: Vec.filled(n, 0.0)
+        mount: Vec.filled(n, 0.0), uwater: Vec.filled(n, 0.0), filler: Vec.filled(n, 0.0), rows: Vec.filled(2 * cx.to_u64(), 0.0)
+        field_a: Field.new(), field_b: Field.new(), flood: Flood.new(), flowing: []
+    }
+}
+
+/// Points the maker at the chunk whose first node is `lo`, ready to be loaded with what exists there.
+pub fn Maker.aim(mut m: Maker, lo: Pos) {
+    let size = Pos.at(m.hi.x - m.lo.x, m.hi.y - m.lo.y, m.hi.z - m.lo.z)
+    m.lo = lo
+    m.hi = lo.plus(size)
+    m.vol.min = Pos.at(lo.x - 16, lo.y - 16, lo.z - 16)
+}
+
+@overflow(wrap)
+priv fn block_seed(p: Pos, seed: i32) -> u32 {
+    let n = 1619 * p.x.cast_unsigned() + 31337 * p.y.cast_unsigned() + 52591 * p.z.cast_unsigned() + 1013 * seed.cast_unsigned()
+    n = (n >> 13) ^ n
+    n * (n * n * 60493 + 19990303) + 1376312589
+}
+
+/// The steps of making a chunk, in order.
+pub const STAGES: [str; 13] = ["terrain", "heights", "biomes", "tunnels", "caves", "ores", "dungeons", "decorations", "dust", "liquids", "sunlight", "daylight", "glow"]
+
+/// Generates the chunk in the volume.
+pub fn Maker.make(mut m: Maker, w: World) { for i in 0..STAGES.len() { m.stage(w, i) } }
+
+/// Runs one of [[STAGES]].
+pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
+    let v: view V7 = w.v7
+    let ground = m.lo.y <= m.top
+    if i == 0 {
+        m.blockseed = block_seed(m.vol.min, w.seed)
+        m.flowing.clear()
+        m.top = m.terrain(w)
+    } else if i == 1 { m.heights(w.nodes) } else if i == 2 && v.biomes {
+        m.climate.prepare(w.seed, m.lo, m.hi.x - m.lo.x + 1, m.hi.y - m.lo.y + 1, m.hi.z - m.lo.z + 1, mut m.scratch)
+        m.dress(w)
+    } else if i == 3 && v.caves && ground { m.tunnels(w) } else if i == 4 && v.caves && ground {
+        let near_cavern = v.caverns && m.caverns(w)
+        m.walk_caves(w, m.top, if near_cavern { -31007 } else { v.large_cave_depth })
+    } else if i == 5 && v.ores {
+        place_ores(w, mut m.vol, m.blockseed, m.lo, m.hi, m.biome_of, mut m.scratch, mut m.field_a, mut m.field_b)
+    } else if i == 6 && v.dungeons && ground { m.dungeons(w) } else if i == 7 && v.decorations {
+        place_decorations(w, mut m.vol, m.blockseed, m.lo, m.hi, m.biome_of, m.height)
+    } else if i == 8 && v.biomes { m.dust(w) } else if i == 9 {
+        m.glowing = classify(w.nodes, mut m.vol)
+        find_flowing(m.vol, mut m.flowing)
+    } else if i == 10 && v.lit {
+        sunlight(mut m.vol, m.lo, m.hi, v.water_level)
+        if m.glowing { seed_glow(w.nodes, mut m.vol) }
+    } else if i == 11 && v.lit { spread(mut m.vol, 0, mut m.flood) } else if i == 12 && v.lit && m.glowing { spread(mut m.vol, 4, mut m.flood) }
+}
+
+/// Stone, water and air. Returns the height of the highest stone.
+@overflow(wrap)
+priv fn Maker.terrain(mut m: Maker, w: World) -> i32 {
+    let v: view V7 = w.v7
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sy = (m.hi.y - m.lo.y + 3).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    let fx = m.lo.x.to_f32()
+    let fy = (m.lo.y - 1).to_f32()
+    let fz = m.lo.z.to_f32()
+    map2(v.terrain_persist, w.seed, sx, sz, fx, fz, [], mut m.scratch, mut m.persist)
+    map2(v.terrain_base, w.seed, sx, sz, fx, fz, m.persist, mut m.scratch, mut m.base)
+    map2(v.terrain_alt, w.seed, sx, sz, fx, fz, m.persist, mut m.scratch, mut m.alt)
+    map2(v.height_select, w.seed, sx, sz, fx, fz, [], mut m.scratch, mut m.select)
+    if v.mountains { map2(v.mount_height, w.seed, sx, sz, fx, fz, [], mut m.scratch, mut m.mount) }
+    let rivers = v.ridges && m.hi.y >= v.water_level - 16
+    if rivers { map2(v.ridge_uwater, w.seed, sx, sz, fx, fz, [], mut m.scratch, mut m.uwater) }
+    let mountain_ready = false
+    let ridge_ready = false
+    let mountain_limit = v.mountain.limit()
+    let top: i32 = -31007
+    let surface: Vec<i32> = Vec.filled(sx, 0)
+    for z in 0..sz {
+        let col = z * sx
+        let low = std.i32.MAX
+        let tallest: f32 = 1.0
+        let river_row = false
+        for x in 0..sx {
+            let i = col + x
+            let select = if m.select[i] < 0.0 { 0.0 } else if m.select[i] > 1.0 { 1.0 } else { m.select[i] }
+            let h = if m.alt[i] > m.base[i] { m.alt[i] } else { m.base[i] * select + m.alt[i] * (1.0 - select) }
+            let y = h.to_i32()
+            surface[x] = y
+            top = std.num.max(top, y)
+            low = std.num.min(low, y)
+            if v.mountains { m.mount[i] = std.num.max(m.mount[i], 1.0) }
+            tallest = std.num.max(tallest, m.mount[i])
+            if rivers {
+                m.uwater[i] = m.uwater[i].abs() * 2.0
+                river_row = river_row || m.uwater[i] <= 0.2
+            }
+        }
+        for j in 0..sy {
+            let y = m.lo.y - 1 + j.to_i32()
+            let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32())
+            let solid = y <= low && !river_row
+            let rise = (y - v.mount_zero).to_f32()
+            let peaks = !solid && v.mountains && rise <= mountain_limit * tallest
+            if peaks {
+                if !mountain_ready {
+                    m.field_a.prepare(v.mountain, w.seed, sx, sy, sz, fx, fy, fz)
+                    mountain_ready = true
+                }
+                m.field_a.row(j, z, mut m.rows[0..sx])
+            }
+            if river_row {
+                if !ridge_ready {
+                    m.field_b.prepare(v.ridge, w.seed, sx, sy, sz, fx, fy, fz)
+                    ridge_ready = true
+                }
+                m.field_b.row(j, z, mut m.rows[sx..2 * sx])
+            }
+            let fill = std.simd.u16x16.splat(if y <= v.water_level { w.water } else { AIR })
+            let stone = std.simd.u16x16.splat(w.stone)
+            let altitude = (y - v.water_level).to_f32()
+            let above = std.simd.f32x8.splat(std.num.max(altitude, 0.0))
+            let height_mod = std.simd.f32x8.splat((altitude + 17.0) / 2.5)
+            let i: u64 = 0
+            while i < sx {
+                let open = equal16(m.vol.ids, at + i, IGNORE)
+                if open != 0 {
+                    let rock: u32 = 0xffff
+                    if !solid {
+                        rock = 0
+                        for half in 0..2u64 {
+                            let k = i + half * 8
+                            let bits = (std.simd.i32x8.load_slice(surface, k) >= std.simd.i32x8.splat(y)).bitmask()
+                            let ground = bits
+                            if peaks {
+                                let slope = -(std.simd.f32x8.splat(rise) / std.simd.f32x8.load_slice(m.mount, col + k))
+                                bits = bits | (std.simd.f32x8.load_slice(m.rows, k) + slope >= std.simd.f32x8.splat(0.0)).bitmask()
+                            }
+                            if river_row {
+                                let width = std.simd.f32x8.splat(0.2)
+                                let uw = std.simd.f32x8.load_slice(m.uwater, col + k)
+                                let n = std.simd.f32x8.load_slice(m.rows, sx + k) * above / std.simd.f32x8.splat(7.0)
+                                let channel = (uw <= width).bitmask() & (n + (width - uw) * height_mod >= std.simd.f32x8.splat(0.6)).bitmask()
+                                bits = bits & (0xff ^ channel)
+                                ground = ground & (0xff ^ channel)
+                            }
+                            // Only mountains count here: the ground's height is already known.
+                            if y > top && bits & (0xff ^ ground) & (open >> (half * 8).to_u32()) != 0 { top = y }
+                            rock = rock | (bits << (half * 8).to_u32())
+                        }
+                    }
+                    let made = std.simd.u16x16.select(lanes(rock), stone, fill)
+                    std.simd.u16x16.store_slice(std.simd.u16x16.select(lanes(open), made, std.simd.u16x16.load_slice(m.vol.ids, at + i)), mut m.vol.ids, at + i)
+                }
+                i += 16
+            }
+        }
+    }
+    top
+}
+
+/// Records the highest walkable node of every column.
+@overflow(wrap)
+priv fn Maker.heights(mut m: Maker, nodes: Nodes) {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    for h in mut m.height { h = -31007 }
+    for z in m.lo.z..=m.hi.z {
+        let col = (z - m.lo.z).to_u64() * sx
+        let left = sx
+        let y = m.hi.y
+        while y >= m.lo.y && left > 0 {
+            let at = m.vol.index(m.lo.x, y, z)
+            let i: u64 = 0
+            while i < sx {
+                if equal16(m.vol.ids, at + i, AIR) != 0xffff {
+                    for x in i..i + 16 {
+                        if m.height[col + x] == -31007 && nodes.has(m.vol.ids[at + x], WALKABLE) {
+                            m.height[col + x] = y
+                            left -= 1
+                        }
+                    }
+                }
+                i += 16
+            }
+            y -= 1
+        }
+    }
+}
+
+/// What the surface pass remembers about 16 columns. Each bit of a mask stands for one of them.
+@derive(Copy)
+priv struct Band {
+    /// The biome was chosen since the last height where the choice can change.
+    fresh: u32 = 0
+    /// What the node above was.
+    air: u32 = 0
+    water: u32 = 0
+    river: u32 = 0
+    /// No more surface nodes are due.
+    done: u32 = 0
+    /// Some surface nodes were placed; `placed` counts them.
+    begun: u32 = 0
+    /// The biome's water is plain water all the way up.
+    plain: u32 = 0
+}
+
+/// Per column: the chosen biome and what follows from it.
+@derive(Copy)
+priv struct Column { biome: u16 = 0, fallback: u16 = 0, placed: i32 = 0, depth_top: i32 = 0, depth_all: i32 = 0, depth_riverbed: i32 = 0 }
+
+/// Replaces bare stone and water with what each biome has at its surface and below.
+@overflow(wrap)
+priv fn Maker.dress(mut m: Maker, w: World) {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    map2(w.v7.filler_depth, w.seed, sx, (m.hi.z - m.lo.z + 1).to_u64(), m.lo.x.to_f32(), m.lo.z.to_f32(), [], mut m.scratch, mut m.filler)
+    let nx = m.vol.nx.to_u64()
+    let bands: Vec<Band> = Vec.filled(sx / 16, Band {})
+    let cols: Vec<Column> = Vec.filled(sx, Column {})
+    let stones: Vec<u16> = Vec.filled(sx, 0)
+    let picks: [u16; 16] = [0; 16]
+    let chosen: Vec<u16> = Vec.filled(sx, 0xffff)
+    for b in mut m.biome_of { b = 0 }
+    for z in m.lo.z..=m.hi.z {
+        let col = (z - m.lo.z).to_u64() * sx
+        let top = m.vol.index(m.lo.x, m.hi.y + 1, z)
+        for g in 0..sx / 16 {
+            let air = equal16(m.vol.ids, top + g * 16, AIR)
+            let river = equal16(m.vol.ids, top + g * 16, w.river_water)
+            let water = equal16(m.vol.ids, top + g * 16, w.water) | river
+            bands[g] = Band { air, water, river, done: 0xffff & ~(air | water) }
+        }
+        for x in 0..sx {
+            cols[x] = Column {}
+            chosen[x] = 0xffff
+        }
+        let next = w.biomes.next_step(m.hi.y)
+        let y = m.hi.y
+        while y >= m.lo.y {
+            if y <= next {
+                for b in mut bands { b.fresh = 0 }
+                next = w.biomes.next_step(y)
+            }
+            let row = m.vol.index(m.lo.x, y, z)
+            for g in 0..sx / 16 {
+                let at = row + g * 16
+                let ids = std.simd.u16x16.load_slice(m.vol.ids, at)
+                let air = (ids == std.simd.u16x16.splat(AIR)).bitmask()
+                let s = bands[g]
+                if air == 0xffff {
+                    s.air = 0xffff
+                    s.water = 0
+                    s.done = 0
+                    s.begun = 0
+                    bands[g] = s
+                    continue
+                }
+                let stone = (ids == std.simd.u16x16.splat(w.stone)).bitmask()
+                let deep = stone & s.fresh & s.done & ~(s.air | s.water | s.river)
+                if deep != 0 {
+                    let made = std.simd.u16x16.select(lanes(deep), std.simd.u16x16.load_slice(stones, g * 16), ids)
+                    std.simd.u16x16.store_slice(made, mut m.vol.ids, at)
+                    if deep == 0xffff { continue }
+                }
+                let water = (ids == std.simd.u16x16.splat(w.water)).bitmask()
+                let river = (ids == std.simd.u16x16.splat(w.river_water)).bitmask() & ~water
+                let sunk = water & s.fresh & s.water & s.plain & ~s.air
+                let other = 0xffff & ~(air | stone | water | river)
+                // Air, deep water and foreign nodes only change what is remembered.
+                s.air = (s.air | air) & ~(other | sunk)
+                s.water = s.water & ~(air | other)
+                s.done = (s.done | other) & ~(air | sunk)
+                s.begun = s.begun & ~(air | sunk)
+                let rest = 0xffff & ~(air | deep | sunk | other)
+                let stale = rest & ~s.fresh
+                if stale != 0 {
+                    m.climate.pick16(w.biomes, col + g * 16, m.lo.x + (g * 16).to_i32(), y, z, mut picks)
+                    let left = stale & ~(std.simd.u16x16.load_slice(picks, 0) == std.simd.u16x16.load_slice(chosen, g * 16)).bitmask()
+                    while left != 0 {
+                        let k = left.trailing_zeros().to_u64()
+                        left = left & (left - 1)
+                        let x = g * 16 + k
+                        let b: view Biome = w.biomes.list[picks[k].to_u64()]
+                        let c = cols[x]
+                        c.biome = picks[k]
+                        chosen[x] = picks[k]
+                        c.depth_top = b.depth_top
+                        c.depth_all = std.num.max((b.depth_top + b.depth_filler).to_f32() + m.filler[col + x], 0.0).to_i32()
+                        c.depth_riverbed = b.depth_riverbed
+                        cols[x] = c
+                        stones[x] = b.stone
+                        let bit = 1u32 << k.to_u32()
+                        if b.water == w.water && (b.water_top == w.water || b.depth_water_top <= 0) { s.plain = s.plain | bit } else { s.plain = s.plain & ~bit }
+                    }
+                }
+                while rest != 0 {
+                    let k = rest.trailing_zeros()
+                    let bit = 1u32 << k
+                    rest = rest & (rest - 1)
+                    let x = g * 16 + k.to_u64()
+                    let i = row + x
+                    let c = cols[x]
+                    let b: view Biome = w.biomes.list[c.biome.to_u64()]
+                    if stone & bit != 0 {
+                        if (s.air | s.water | stale) & bit != 0 && m.biome_of[col + x] == 0 { m.biome_of[col + x] = c.biome }
+                        let below = m.vol.ids[i - nx]
+                        let placed = if s.done & bit != 0 { DONE } else if s.begun & bit != 0 { c.placed } else { 0 }
+                        // Keep plain stone where nothing would hold the surface up.
+                        if below == AIR || below == w.water || below == w.river_water { placed = DONE }
+                        if s.river & bit != 0 {
+                            if placed < c.depth_riverbed {
+                                m.vol.put(i, b.riverbed, 0)
+                                placed += 1
+                            } else {
+                                placed = DONE
+                                s.river = s.river & ~bit
+                            }
+                        } else if placed < c.depth_top {
+                            m.vol.put(i, b.top, 0)
+                            placed += 1
+                        } else if placed < c.depth_all {
+                            m.vol.put(i, b.filler, 0)
+                            placed += 1
+                        } else {
+                            m.vol.put(i, b.stone, 0)
+                            placed = DONE
+                        }
+                        if placed == DONE { s.done = s.done | bit } else {
+                            s.done = s.done & ~bit
+                            s.begun = s.begun | bit
+                            cols[x].placed = placed
+                        }
+                        s.air = s.air & ~bit
+                        s.water = s.water & ~bit
+                    } else {
+                        if cols[x].fallback == 0 && (s.air | stale) & bit != 0 { cols[x].fallback = c.biome }
+                        if water & bit != 0 { m.vol.put(i, if y > w.v7.water_level - b.depth_water_top { b.water_top } else { b.water }, 0) } else {
+                            m.vol.put(i, b.river, 0)
+                            s.river = s.river | bit
+                        }
+                        s.done = s.done & ~bit
+                        s.begun = s.begun & ~bit
+                        s.air = s.air & ~bit
+                        s.water = s.water | bit
+                    }
+                }
+                s.fresh = s.fresh | stale
+                bands[g] = s
+            }
+            y -= 1
+        }
+        for x in 0..sx { if m.biome_of[col + x] == 0 { m.biome_of[col + x] = cols[x].fallback } }
+    }
+}
+
+/// The count of surface nodes placed once no more are due.
+priv const DONE: i32 = 65535
+
+/// Lets snow and similar settle on top of the finished chunk.
+@overflow(wrap)
+priv fn Maker.dust(mut m: Maker, w: World) {
+    if m.hi.y < w.v7.water_level { return }
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let nx = m.vol.nx.to_u64()
+    for z in m.lo.z..=m.hi.z {
+        for x in m.lo.x..=m.hi.x {
+            let dust = w.biomes.list[m.biome_of[(z - m.lo.z).to_u64() * sx + (x - m.lo.x).to_u64()].to_u64()].dust
+            if dust == IGNORE { continue }
+            let y = m.hi.y + 15
+            let ceiling = m.vol.ids[m.vol.index(x, m.hi.y + 16, z)]
+            if ceiling == IGNORE {
+                if m.vol.ids[m.vol.index(x, m.hi.y + 1, z)] != AIR { continue }
+                y = m.hi.y
+            } else if ceiling != AIR { continue }
+            let i = m.vol.index(x, y, z)
+            while y >= m.lo.y - 1 && m.vol.ids[i] == AIR {
+                i -= nx
+                y -= 1
+            }
+            let id = m.vol.ids[i]
+            if w.nodes.has(id, DUSTY) && w.nodes.has(id, WALKABLE) && id != dust { m.vol.put(i + nx, dust, 0) }
+        }
+    }
+}

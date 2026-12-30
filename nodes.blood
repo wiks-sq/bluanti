@@ -1,0 +1,58 @@
+/// What the engine needs to know about each kind of node, indexed by content id.
+namespace bluanti
+
+pub const UNKNOWN: u16 = 125
+pub const AIR: u16 = 126
+pub const IGNORE: u16 = 127
+
+pub const WALKABLE: u8 = 1
+pub const LIQUID: u8 = 2
+pub const FLOODABLE: u8 = 4
+pub const GROUND: u8 = 8
+/// Sunlight passes through without fading.
+pub const SUN: u8 = 16
+/// Light passes through, losing one level per node.
+pub const CLEAR: u8 = 32
+/// Dungeons may not replace it: drawn as air or liquid, or not ground.
+pub const HOLLOW: u8 = 64
+/// Dust can settle on it.
+pub const DUSTY: u8 = 128
+
+/// Which way `param2` stores a rotation.
+@derive(Copy, Eq)
+pub enum Turn { None, Facedir, FourDir, Wallmounted }
+
+pub struct Nodes {
+    pub flags: Vec<u8>
+    pub glow: Vec<u8>
+    pub turn: Vec<Turn>
+    pub names: Vec<str>
+    pub ids: Map<str, u16>
+}
+
+pub fn Nodes.new() -> Nodes {
+    let n = Nodes { flags: Vec.filled(65536, 0), glow: Vec.filled(65536, 0), turn: Vec.filled(65536, Turn.None), names: Vec.filled(65536, ""), ids: Map.new() }
+    n.define("unknown", UNKNOWN, WALKABLE | GROUND, 0, .None)
+    n.define("air", AIR, FLOODABLE | GROUND | SUN | CLEAR | HOLLOW, 0, .None)
+    n.define("ignore", IGNORE, GROUND | HOLLOW, 0, .None)
+    n
+}
+
+pub fn Nodes.define(mut n: Nodes, name: str, id: u16, flags: u8, glow: u8, turn: Turn) {
+    let i = id.to_u64()
+    n.flags[i] = flags
+    n.glow[i] = glow
+    n.turn[i] = turn
+    n.names[i] = name.clone()
+    n.ids.insert(name.clone(), id)
+}
+
+pub fn Nodes.alias(mut n: Nodes, name: str, to: str) {
+    if !n.ids.contains(name) && n.ids.get_view(to) is .Some(id) { n.ids.insert(name.clone(), id) }
+}
+
+/// The id of `name`, or [[IGNORE]].
+pub fn Nodes.id(n: Nodes, name: str) -> u16 { if n.ids.get_view(name) is .Some(id) { id } else { IGNORE } }
+
+@inline
+pub fn Nodes.has(n: Nodes, id: u16, flag: u8) -> bool { n.flags[id.to_u64()] & flag != 0 }

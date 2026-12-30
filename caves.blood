@@ -1,0 +1,441 @@
+/// Tunnels, caverns and wandering caves.
+namespace bluanti
+
+/// What the tunnel pass remembers about 16 columns on its way down. Each bit of a mask stands for one of them.
+@derive(Copy)
+priv struct Shaft {
+    /// The biomes are looked up again when this is behind the slice's count of height steps.
+    step: u32 = 0
+    open: u32 = 0
+    river: u32 = 0
+    tunnel: u32 = 0
+    /// The node above belongs to the surface.
+    covered: u32 = 0
+}
+
+/// The nodes each column's biome uses, as rows that load into vectors.
+priv struct Palette {
+    biome: Vec<u16>
+    top: Vec<u16>
+    filler: Vec<u16>
+    stone: Vec<u16>
+    water_top: Vec<u16>
+    water: Vec<u16>
+    river: Vec<u16>
+}
+
+priv fn Palette.set(mut p: Palette, w: World, x: u64, id: u16) {
+    if p.biome[x] == id { return }
+    let b: view Biome = w.biomes.list[id.to_u64()]
+    p.biome[x] = id
+    p.top[x] = b.top
+    p.filler[x] = b.filler
+    p.stone[x] = b.stone
+    p.water_top[x] = b.water_top
+    p.water[x] = b.water
+    p.river[x] = b.river
+}
+
+/// Carves tunnels where two noises are both near zero, and repairs the surface at their mouths.
+@overflow(wrap)
+fn Maker.tunnels(mut m: Maker, w: World) {
+    let v: view V7 = w.v7
+    if v.cave_width >= 10.0 { return }
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sy = (m.hi.y - m.lo.y + 2).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    let nx = m.vol.nx.to_u64()
+    m.field_a.prepare(v.cave1, w.seed, sx, sy, sz, m.lo.x.to_f32(), (m.lo.y - 1).to_f32(), m.lo.z.to_f32())
+    m.field_b.prepare(v.cave2, w.seed, sx, sy, sz, m.lo.x.to_f32(), (m.lo.y - 1).to_f32(), m.lo.z.to_f32())
+    let shafts: Vec<Shaft> = Vec.filled(sx / 16, Shaft {})
+    let placed: Vec<i32> = Vec.filled(sx, 0)
+    let blank: Vec<u16> = Vec.filled(sx, 0xffff)
+    let p = Palette { biome: blank.clone(), top: blank.clone(), filler: blank.clone(), stone: blank.clone(), water_top: blank.clone(), water: blank.clone(), river: blank.clone() }
+    let picks: [u16; 16] = [0; 16]
+    let bare = std.simd.u16x16.splat(AIR)
+    for z in m.lo.z..=m.hi.z {
+        let zi = (z - m.lo.z).to_u64()
+        let col = zi * sx
+        for x in 0..sx {
+            p.set(w, x, m.biome_of[col + x])
+            placed[x] = 0
+        }
+        for s in mut shafts { s = Shaft {} }
+        let next = w.biomes.next_step(m.hi.y)
+        let step: u32 = 0
+        let step_y: i32 = 0
+        let y = m.hi.y
+        while y >= m.lo.y - 1 {
+            if y <= next {
+                step += 1
+                step_y = y
+                next = w.biomes.next_step(y)
+            }
+            let row = m.vol.index(m.lo.x, y, z)
+            if all_equal(m.vol.ids[row..row + sx], AIR) {
+                for s in mut shafts {
+                    s.open = 0xffff
+                    s.covered = 0
+                }
+                y -= 1
+                continue
+            }
+            let j = (y - m.lo.y + 1).to_u64()
+            m.field_a.row(j, zi, mut m.rows[0..sx])
+            for g in 0..sx / 16 {
+                let x0 = g * 16
+                let at = row + x0
+                let ids = std.simd.u16x16.load_slice(m.vol.ids, at)
+                let air = (ids == bare).bitmask()
+                let s = shafts[g]
+                s.open = s.open | air
+                s.covered = s.covered & ~air
+                if air == 0xffff {
+                    shafts[g] = s
+                    continue
+                }
+                if s.step != step {
+                    s.step = step
+                    m.climate.pick16(w.biomes, col + x0, m.lo.x + x0.to_i32(), step_y, z, mut picks)
+                    for k in 0..16u64 { p.set(w, x0 + k, picks[k]) }
+                }
+                let sea = (ids == std.simd.u16x16.load_slice(p.water_top, x0)).bitmask() | (ids == std.simd.u16x16.load_slice(p.water, x0)).bitmask()
+                let river = (ids == std.simd.u16x16.load_slice(p.river, x0)).bitmask()
+                let wet = (sea | river) & ~air
+                s.river = s.river | (river & ~(sea | air))
+                s.open = s.open | wet
+                s.covered = s.covered & ~wet
+                let rock = 0xffff & ~(air | wet)
+                let cut = if rock == 0 { 0 } else { rock & near_zero(m.rows, x0, 1.0 - v.cave_width) }
+                if cut != 0 {
+                    // The second noise matters only where the first is near zero.
+                    m.field_b.part(j, zi, x0, mut m.rows[sx + x0..sx + x0 + 16])
+                    cut = cut & tunnel_bits(m.rows, x0, sx + x0, v.cave_width)
+                }
+                if cut != 0 {
+                    let left = cut
+                    while left != 0 {
+                        let k = left.trailing_zeros()
+                        left = left & (left - 1)
+                        let i = at + k.to_u64()
+                        if !w.nodes.has(m.vol.ids[i], GROUND) {
+                            cut = cut & ~(1u32 << k)
+                            continue
+                        }
+                        m.vol.put(i, AIR, 0)
+                        if s.covered & (1u32 << k) != 0 { m.vol.put(i + nx, p.stone[x0 + k.to_u64()], 0) }
+                    }
+                    s.tunnel = s.tunnel | cut
+                    s.covered = s.covered & ~cut
+                }
+                let solid = rock & ~cut
+                let filler = (ids == std.simd.u16x16.load_slice(p.filler, x0)).bitmask()
+                let mouth = solid & s.open & s.tunnel & (filler | (ids == std.simd.u16x16.load_slice(p.stone, x0)).bitmask())
+                let kept = solid & ~mouth
+                s.covered = s.covered | (kept & (filler | (ids == std.simd.u16x16.load_slice(p.top, x0)).bitmask()))
+                s.open = s.open & ~kept
+                while mouth != 0 {
+                    let k = mouth.trailing_zeros()
+                    let bit = 1u32 << k
+                    mouth = mouth & (mouth - 1)
+                    let x = x0 + k.to_u64()
+                    let i = row + x
+                    let under: view Biome = w.biomes.list[m.biome_of[col + x].to_u64()]
+                    if s.river & bit != 0 {
+                        if placed[x] < under.depth_riverbed {
+                            m.vol.put(i, w.biomes.list[p.biome[x].to_u64()].riverbed, 0)
+                            s.covered = s.covered | bit
+                            placed[x] += 1
+                        } else {
+                            s.open = s.open & ~bit
+                            s.river = s.river & ~bit
+                            s.tunnel = s.tunnel & ~bit
+                        }
+                    } else if placed[x] < under.depth_top {
+                        m.vol.put(i, p.top[x], 0)
+                        s.covered = s.covered | bit
+                        placed[x] += 1
+                    } else if placed[x] < (under.depth_top + under.depth_filler) & 0xffff {
+                        m.vol.put(i, p.filler[x], 0)
+                        s.covered = s.covered | bit
+                        placed[x] += 1
+                    } else {
+                        s.open = s.open & ~bit
+                        s.tunnel = s.tunnel & ~bit
+                    }
+                }
+                shafts[g] = s
+            }
+            y -= 1
+        }
+    }
+}
+
+/// Which of 16 columns lie in a tunnel, given both noises.
+@inline(always)
+@overflow(wrap)
+priv fn tunnel_bits(rows: [f32], a: u64, b: u64, width: f32) -> u32 {
+    let one = std.simd.f32x8.splat(1.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let bits: u32 = 0
+    for half in 0..2u64 {
+        let p = (one - std.simd.f32x8.load_slice(rows, a + half * 8).abs()).max(zero)
+        let q = (one - std.simd.f32x8.load_slice(rows, b + half * 8).abs()).max(zero)
+        bits = bits | ((p * q > std.simd.f32x8.splat(width)).bitmask() << (half * 8).to_u32())
+    }
+    bits
+}
+
+@inline
+fn contour(v: f32) -> f32 { if v.abs() >= 1.0 { 0.0 } else { 1.0 - v.abs() } }
+
+/// Which of 16 values lie strictly between `-limit` and `limit`.
+@inline(always)
+@overflow(wrap)
+priv fn near_zero(row: [f32], at: u64, limit: f32) -> u32 {
+    let l = std.simd.f32x8.splat(limit)
+    (std.simd.f32x8.load_slice(row, at).abs() < l).bitmask() | ((std.simd.f32x8.load_slice(row, at + 8).abs() < l).bitmask() << 8)
+}
+
+/// Hollows out large caverns deep down. Returns whether one is in or near the chunk.
+@overflow(wrap)
+fn Maker.caverns(mut m: Maker, w: World) -> bool {
+    let v: view V7 = w.v7
+    if m.lo.y.to_f32() > v.cavern_limit { return false }
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sy = (m.hi.y - m.lo.y + 2).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    m.field_a.prepare(v.cavern, w.seed, sx, sy, sz, m.lo.x.to_f32(), (m.lo.y - 1).to_f32(), m.lo.z.to_f32())
+    let limit = v.cavern.limit()
+    let near = false
+    for z in 0..sz {
+        for j in 0..sy {
+            let y = m.lo.y - 1 + j.to_i32()
+            let amp = std.num.min((v.cavern_limit - y.to_f32()) / v.cavern_taper, 1.0)
+            if limit * amp <= v.cavern_threshold - 0.1 { continue }
+            m.field_a.row(j, z, mut m.rows[0..sx])
+            let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32())
+            let x: u64 = 0
+            while x < sx {
+                let n = std.simd.f32x8.load_slice(m.rows, x).abs() * std.simd.f32x8.splat(amp)
+                if (n > std.simd.f32x8.splat(v.cavern_threshold - 0.1)).any() {
+                    near = true
+                    let bits = (n > std.simd.f32x8.splat(v.cavern_threshold)).bitmask()
+                    while bits != 0 {
+                        let i = at + x + bits.trailing_zeros().to_u64()
+                        bits = bits & (bits - 1)
+                        if w.nodes.has(m.vol.ids[i], GROUND) { m.vol.put(i, AIR, 0) }
+                    }
+                }
+                x += 8
+            }
+        }
+    }
+    near
+}
+
+priv const CAVE_LIQUID: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 150.0, sy: 150.0, sz: 150.0, seed: 776, octaves: 3, persist: 0.6 }
+
+/// The state of one wandering cave.
+priv struct Walk {
+    r: Lcg
+    large: bool
+    flooded: bool
+    liquid: u16
+    max_part: i32 = 0
+    min_wide: i32 = 0
+    max_wide: i32 = 0
+    flat: bool = false
+    ax: i32 = 0
+    ay: i32 = 0
+    az: i32 = 0
+    of: Pos = Pos {}
+    y_min: i32 = 0
+    y_max: i32 = 0
+    px: f32 = 0.0
+    py: f32 = 0.0
+    pz: f32 = 0.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    dz: f32 = 0.0
+    wide: i32 = 0
+}
+
+@overflow(wrap)
+fn Maker.walk_caves(mut m: Maker, w: World, top: i32, large_top: i32) {
+    let v: view V7 = w.v7
+    let r = Lcg.new(m.blockseed + 21343)
+    for _ in 0..r.range(v.small_caves_min, v.small_caves_max) { r = m.walk_cave(w, r, false, top) }
+    if m.hi.y > large_top { return }
+    for _ in 0..r.range(v.large_caves_min, v.large_caves_max) { r = m.walk_cave(w, r, true, top) }
+}
+
+priv fn limit(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+@overflow(wrap)
+priv fn Maker.walk_cave(mut m: Maker, w: World, start: Lcg, large: bool, top: i32) -> Lcg {
+    let c = Walk { r: start, large, flooded: false, liquid: IGNORE }
+    c.flooded = c.r.range(1, 1000).to_f32() <= w.v7.large_cave_flooded * 1000.0
+    if c.flooded {
+        let mid = Pos.at(m.lo.x + (m.hi.x - m.lo.x) / 2, m.lo.y + (m.hi.y - m.lo.y) / 2, m.lo.z + (m.hi.z - m.lo.z) / 2)
+        let b: view Biome = w.biomes.list[m.climate.at(w.biomes, mid).to_u64()]
+        if b.cave_liquids.len() > 0 && b.cave_liquids[0] != IGNORE {
+            c.liquid = b.cave_liquids[c.r.range(0, b.cave_liquids.len().to_i32() - 1).to_u64()]
+            if c.liquid == AIR { c.flooded = false }
+        }
+    }
+    let turn_every = c.r.range(1, 14).to_u32()
+    let points: i32 = 0
+    if large {
+        c.max_part = c.r.range(2, 4)
+        let most = c.r.range(15, 30)
+        points = c.r.range(5, most)
+        c.min_wide = 5
+        let widest = c.r.range(8, 24)
+        c.max_wide = c.r.range(7, widest)
+    } else {
+        c.max_part = c.r.range(2, 9)
+        let most = c.r.range(15, 30)
+        points = c.r.range(10, most)
+        c.min_wide = 2
+        c.max_wide = c.r.range(2, 6)
+    }
+    c.flat = c.r.range(0, 1) == 0
+    let more = std.num.max(16 - c.max_wide / 2 - 2, 1)
+    c.ax = m.hi.x - m.lo.x + 1 + more * 2
+    c.ay = m.hi.y - m.lo.y + 1 + more * 2
+    c.az = m.hi.z - m.lo.z + 1 + more * 2
+    c.of = Pos.at(m.lo.x - more, m.lo.y - more, m.lo.z - more)
+    c.y_max = limit(top - c.of.y + c.max_wide / 2 + 7, 0, c.ay - 1)
+    let water = w.v7.water_level
+    if large {
+        let lowest: i32 = 0
+        if m.lo.y < water && m.hi.y > water {
+            lowest = water - c.max_wide / 3 - c.of.y
+            c.y_max = water + c.max_wide / 3 - c.of.y
+        }
+        c.y_min = limit(c.r.range(lowest, lowest + c.max_wide), 0, c.y_max)
+    }
+    let from = limit(c.y_min, 0, c.ay - 1)
+    let to = limit(c.y_max, from, c.ay - 1)
+    c.pz = (c.r.next() % c.az.cast_unsigned()).to_f32() + 0.5
+    c.py = c.r.range(from, to).to_f32() + 0.5
+    c.px = (c.r.next() % c.ax.cast_unsigned()).to_f32() + 0.5
+    for j in 0..points.to_u32() { m.walk_part(w, mut c, j % turn_every == 0) }
+    c.r
+}
+
+@inline
+@overflow(wrap)
+priv fn Walk.centered(mut c: Walk, span: i32, half: f32) -> f32 { (c.r.next() % span.cast_unsigned()).to_f32() - half }
+
+@overflow(wrap)
+priv fn Maker.walk_part(mut m: Maker, w: World, mut c: Walk, turn: bool) {
+    if turn && !c.large {
+        c.dz = c.centered(20, 10.0) / 10.0
+        c.dy = c.centered(20, 10.0) / 30.0
+        c.dx = c.centered(20, 10.0) / 10.0
+        let k = c.r.range(0, 10).to_f32() / 10.0
+        c.dz = c.dz * k
+        c.dy = c.dy * k
+        c.dx = c.dx * k
+    }
+    c.wide = c.r.range(c.min_wide, c.max_wide)
+    let span = c.wide * c.max_part
+    let tall = if c.large { span / 2 } else { c.r.range(1, span) }
+    let down = !c.large && c.r.range(0, 12) == 0
+    let vz = c.centered(span, span.to_f32() / 2.0)
+    let vy = if down { c.centered(tall * 2, tall.to_f32()) } else { c.centered(tall, tall.to_f32() / 2.0) }
+    let vx = c.centered(span, span.to_f32() / 2.0)
+    let p1 = Pos.at(c.px.to_i32() + c.of.x + c.wide / 2, c.py.to_i32() + c.of.y + c.wide / 2, c.pz.to_i32() + c.of.z + c.wide / 2)
+    let p2 = p1.plus(Pos.at(vx.to_i32(), vy.to_i32(), vz.to_i32()))
+    if m.above_ground(w, p1) || m.above_ground(w, p2) { return }
+    let rx = c.px + (vx + c.dx)
+    let ry = c.py + (vy + c.dy)
+    let rz = c.pz + (vz + c.dz)
+    if rx < 0.0 { rx = 0.0 } else if rx >= c.ax.to_f32() { rx = (c.ax - 1).to_f32() }
+    if ry < c.y_min.to_f32() { ry = c.y_min.to_f32() } else if ry >= c.y_max.to_f32() { ry = (c.y_max - 1).to_f32() }
+    if rz < 0.0 { rz = 0.0 } else if rz >= c.az.to_f32() { rz = (c.az - 1).to_f32() }
+    let sx = rx - c.px
+    let sy = ry - c.py
+    let sz = rz - c.pz
+    let long = (sx * sx + sy * sy + sz * sz).sqrt()
+    if long < 0.05 { long = 1.0 }
+    let rough = c.r.range(1, 2) == 1
+    let f: f32 = 0.0
+    while f < 1.0 {
+        m.carve(w, mut c, sx, sy, sz, f, rough)
+        f += 1.0 / long
+    }
+    c.px = rx
+    c.py = ry
+    c.pz = rz
+}
+
+@overflow(wrap)
+priv fn Maker.above_ground(m: Maker, w: World, p: Pos) -> bool {
+    if p.z >= m.lo.z && p.z <= m.hi.z && p.x >= m.lo.x && p.x <= m.hi.x {
+        return m.height[((p.z - m.lo.z) * (m.hi.x - m.lo.x + 1) + (p.x - m.lo.x)).to_u64()] < p.y
+    }
+    p.y > w.v7.water_level
+}
+
+@overflow(wrap)
+priv fn Maker.carve(mut m: Maker, w: World, mut c: Walk, sx: f32, sy: f32, sz: f32, f: f32, rough: bool) {
+    let start = Pos.at(c.px.to_i32(), c.py.to_i32(), c.pz.to_i32()).plus(c.of)
+    let fx = c.px + sx * f
+    let fy = c.py + sy * f
+    let fz = c.pz + sz * f
+    fx += 0.1 * c.r.range(-10, 10).to_f32()
+    fz += 0.1 * c.r.range(-10, 10).to_f32()
+    let at = Pos.at(fx.to_i32(), fy.to_i32(), fz.to_i32()).plus(c.of)
+    let water = w.v7.water_level
+    let liquid: u16 = IGNORE
+    if c.flooded {
+        liquid = c.liquid
+        if liquid == IGNORE {
+            let n = CAVE_LIQUID.at3(start.x.to_f32(), start.y.to_f32(), start.z.to_f32(), w.seed)
+            liquid = if n < 0.4 && m.hi.y < water - 256 { w.lava } else { w.water }
+        }
+    }
+    let rs = c.wide
+    let d0 = -rs / 2
+    let d1 = d0 + rs
+    if rough {
+        d0 += c.r.range(-1, 1)
+        d1 += c.r.range(-1, 1)
+    }
+    let floor = !c.large && c.r.range(0, 2) == 2
+    let low = m.lo.y - 16
+    let high = m.hi.y + 16
+    let sea = c.large && c.flooded && low < water && high > water
+    let pool = c.large && c.flooded && high < water
+    for z0 in d0..=d1 {
+        let wide = z0.abs()
+        let si = rs / 2 - std.num.max(0, wide - rs / 7 - 1)
+        let x0 = -si - c.r.range(0, 1)
+        // The original draws a new number for the end of the row at every step.
+        let end = x0
+        while end <= si - 1 + c.r.range(0, 1) { end += 1 }
+        let z = at.z + z0
+        if end == x0 || z < m.vol.min.z || z >= m.vol.min.z + m.vol.nz { continue }
+        // Columns reach up and down by `rs / 2`, less where x0 or z0 are far from the middle.
+        let full = rs / 2 - std.num.max(0, wide - rs / 7 - 1)
+        for y0 in -full..=full {
+            if floor && y0 <= -rs / 2 && rs <= 7 { continue }
+            if c.flat && rs > 7 && y0.abs() >= rs / 3 { continue }
+            let y = at.y + y0
+            if y < m.vol.min.y || y >= m.vol.min.y + m.vol.ny { continue }
+            let reach = rs / 2 - y0.abs() + rs / 7 + 1
+            let from = std.num.max(std.num.max(x0, -reach) + at.x, m.vol.min.x)
+            let to = std.num.min(std.num.min(end - 1, reach) + at.x, m.vol.min.x + m.vol.nx - 1)
+            if from > to { continue }
+            let id = if sea && y <= water { w.water } else if pool && y < start.y - 4 { liquid } else { AIR }
+            let i = m.vol.index(from, y, z)
+            for _ in from..=to {
+                if m.vol.ids[i] != id && w.nodes.has(m.vol.ids[i], GROUND) { m.vol.put(i, id, 0) }
+                i += 1
+            }
+        }
+    }
+}

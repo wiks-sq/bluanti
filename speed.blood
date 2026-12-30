@@ -1,0 +1,24 @@
+/// Measures the generator.
+namespace bluanti
+
+/// Generates every chunk in `order` `rounds` times, always from the same surroundings. Returns the best time of
+/// each stage of each chunk, in nanoseconds, one chunk after another.
+pub fn time_chunks(w: World, order: [Pos], rounds: u64) -> Vec<u64> needs { std.sys.Clock } {
+    let map = WorldMap.new()
+    let m = Maker.new(80, 80, 80)
+    let best: Vec<u64> = Vec.filled(order.len() * STAGES.len(), std.u64.MAX)
+    for c in 0..order.len() {
+        for _ in 0..rounds {
+            m.aim(order[c])
+            map.read(mut m.vol)
+            for i in 0..STAGES.len() {
+                let start = std.sys.Clock.now()
+                m.stage(w, i)
+                let k = c * STAGES.len() + i
+                best[k] = std.num.min(best[k], std.sys.Clock.now() - start)
+            }
+        }
+        map.write(m.vol)
+    }
+    best
+}

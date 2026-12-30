@@ -1,0 +1,283 @@
+/// Ore veins, sheets and scattered lumps.
+namespace bluanti
+
+@derive(Copy, Eq)
+pub enum OreKind { Scatter, Sheet, Puff, Blob, Vein, Stratum }
+
+pub struct Ore {
+    pub kind: OreKind = .Scatter
+    pub id: u16 = AIR
+    pub param2: u8 = 0
+    pub wherein: Vec<u16> = []
+    pub scarcity: u32 = 1
+    pub num_ores: i32 = 1
+    pub size: i32 = 1
+    pub y_min: i32 = -31000
+    pub y_max: i32 = 31000
+    pub threshold: f32 = 0.0
+    pub use_noise: bool = false
+    pub noise: NoiseParams = NoiseParams {}
+    /// Numbers of the biomes it appears in. Empty means everywhere.
+    pub biomes: Vec<u16> = []
+    pub column_min: i32 = 1
+    pub column_max: i32 = 16
+    pub column_mid: f32 = 0.5
+    pub puff_top: NoiseParams = NoiseParams {}
+    pub puff_bottom: NoiseParams = NoiseParams {}
+    pub puff_cliffs: bool = false
+    pub puff_additive: bool = false
+    pub random_factor: f32 = 1.0
+    pub use_thickness_noise: bool = false
+    pub thickness_noise: NoiseParams = NoiseParams {}
+    pub thickness: i32 = 8
+}
+
+@inline
+priv fn Ore.fits(o: Ore, id: u16) -> bool {
+    for x in o.wherein { if x == id { return true } }
+    false
+}
+
+@inline
+priv fn Ore.lives_in(o: Ore, biome: u16) -> bool { o.biomes.len() == 0 || o.biomes.contains(biome) }
+
+/// Whether `list` has any biome found in the chunk.
+priv fn any_present(list: [u16], present: [bool]) -> bool {
+    if list.len() == 0 { return true }
+    for b in list { if present[b.to_u64()] { return true } }
+    false
+}
+
+/// Which biomes the columns of a chunk belong to.
+pub fn biomes_present(map: [u16], count: u64) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(count, false)
+    for b in map { seen[b.to_u64()] = true }
+    seen
+}
+
+@overflow(wrap)
+pub fn place_ores(w: World, mut vol: Volume, blockseed: u32, lo: Pos, hi: Pos, biome_of: [u16], mut s: Scratch, mut fa: Field, mut fb: Field) {
+    let present = biomes_present(biome_of, w.biomes.list.len())
+    let seed = blockseed
+    for o in w.ores {
+        let y0 = std.num.max(lo.y, o.y_min)
+        let y1 = std.num.min(hi.y, o.y_max)
+        if y0 <= y1 && o.size < y1 - y0 + 1 && any_present(o.biomes, present) {
+            let a = Pos.at(lo.x, y0, lo.z)
+            let b = Pos.at(hi.x, y1, hi.z)
+            match o.kind {
+                .Scatter => o.scatter(w, mut vol, seed, a, b, biome_of)
+                .Sheet => o.sheet(w, mut vol, seed, a, b, biome_of, mut s)
+                .Puff => o.puff(w, mut vol, seed, a, b, biome_of, mut s)
+                .Blob => o.blob(mut vol, seed, a, b, biome_of, mut fa)
+                .Vein => o.vein(w, mut vol, seed, a, b, biome_of, mut fa, mut fb)
+                .Stratum => o.stratum(mut vol, seed, a, b, biome_of, mut s)
+            }
+        }
+        seed += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn volume_of(a: Pos, b: Pos) -> u32 { ((b.x - a.x + 1) * (b.y - a.y + 1) * (b.z - a.z + 1)).cast_unsigned() }
+
+@inline
+@overflow(wrap)
+priv fn column_of(a: Pos, b: Pos, x: i32, z: i32) -> u64 { ((b.x - a.x + 1) * (z - a.z) + (x - a.x)).cast_unsigned().to_u64() }
+
+@overflow(wrap)
+priv fn Ore.scatter(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16]) {
+    let r = Pcg.new(seed.to_u64())
+    let n = o.size
+    if n < 1 { return }
+    let odds = Odds.of(std.num.max(o.num_ores, 0).to_u32(), (n * n * n).to_u32())
+    for _ in 0..volume_of(a, b) / o.scarcity {
+        let x0 = r.range(a.x, b.x - n + 1)
+        let y0 = r.range(a.y, b.y - n + 1)
+        let z0 = r.range(a.z, b.z - n + 1)
+        if o.use_noise && o.noise.at3(x0.to_f32(), y0.to_f32(), z0.to_f32(), w.seed) < o.threshold { continue }
+        if !o.lives_in(biome_of[column_of(a, b, x0, z0)]) { continue }
+        for z in z0..z0 + n {
+            for y in y0..y0 + n {
+                let i = vol.index(x0, y, z)
+                for _ in 0..n {
+                    if odds.hit(mut r) && o.fits(vol.ids[i]) { vol.put(i, o.id, o.param2) }
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Ore.column(o: Ore, mut vol: Volume, x: i32, y0: i32, y1: i32, z: i32) {
+    for y in y0..=y1 {
+        if !vol.contains(x, y, z) { continue }
+        let i = vol.index(x, y, z)
+        if o.fits(vol.ids[i]) { vol.put(i, o.id, o.param2) }
+    }
+}
+
+@overflow(wrap)
+priv fn plane(np: NoiseParams, seed: i32, a: Pos, b: Pos, mut s: Scratch) -> Vec<f32> {
+    let nx = (b.x - a.x + 1).to_u64()
+    let nz = (b.z - a.z + 1).to_u64()
+    let out: Vec<f32> = Vec.filled(nx * nz, 0.0)
+    map2(np, seed, nx, nz, a.x.to_f32(), a.z.to_f32(), [], mut s, mut out)
+    out
+}
+
+@overflow(wrap)
+priv fn Ore.sheet(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut s: Scratch) {
+    let r = Pcg.new((seed + 4234).to_u64())
+    let low = a.y + o.column_max
+    let high = b.y - o.column_max
+    let start = if low < high { r.range(low, high) } else { (low + high) / 2 }
+    let noise = plane(o.noise, w.seed + start, a, b, mut s)
+    let i: u64 = 0
+    for z in a.z..=b.z {
+        for x in a.x..=b.x {
+            let n = noise[i]
+            let here = o.lives_in(biome_of[i])
+            i += 1
+            if n < o.threshold || !here { continue }
+            let height = r.range(o.column_min, o.column_max)
+            let mid = (start.to_f32() + n).to_i32()
+            let y0 = std.num.max(a.y.to_f32(), mid.to_f32() - height.to_f32() * (1.0 - o.column_mid)).to_i32()
+            o.column(mut vol, x, y0, std.num.min(b.y, y0 + height - 1), z)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Ore.puff(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut s: Scratch) {
+    let r = Pcg.new((seed + 4234).to_u64())
+    let start = r.range(a.y, b.y)
+    let noise = plane(o.noise, w.seed + start, a, b, mut s)
+    let tops: Vec<f32> = []
+    let bottoms: Vec<f32> = []
+    let i: u64 = 0
+    for z in a.z..=b.z {
+        for x in a.x..=b.x {
+            let at = i
+            i += 1
+            if noise[at] < o.threshold || !o.lives_in(biome_of[at]) { continue }
+            if tops.len() == 0 {
+                tops = plane(o.puff_top, 0, a, b, mut s)
+                bottoms = plane(o.puff_bottom, 0, a, b, mut s)
+            }
+            let up = tops[at]
+            let down = bottoms[at]
+            let over = noise[at] - o.threshold
+            if !o.puff_cliffs && over < 1.0 {
+                up = up * over
+                down = down * over
+            }
+            let y0 = (start.to_f32() - down).to_i32()
+            let y1 = (start.to_f32() + up).to_i32()
+            if o.puff_additive && y0 > y1 {
+                let t = y0
+                y0 = y1
+                y1 = t
+            }
+            o.column(mut vol, x, y0, y1, z)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Ore.blob(o: Ore, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut f: Field) {
+    let r = Pcg.new((seed + 2404).to_u64())
+    let n = o.size
+    let side = n.to_u64()
+    let half = n / 2
+    let row: Vec<f32> = Vec.filled(side, 0.0)
+    for k in 0..volume_of(a, b) / o.scarcity {
+        let x0 = r.range(a.x, b.x - n + 1)
+        let y0 = r.range(a.y, b.y - n + 1)
+        let z0 = r.range(a.z, b.z - n + 1)
+        if !o.lives_in(biome_of[column_of(a, b, x0, z0)]) { continue }
+        let ready = false
+        for z in 0..n {
+            for y in 0..n {
+                let at = vol.index(x0, y0 + y, z0 + z)
+                let filled = false
+                for x in 0..n {
+                    let i = at + x.to_u64()
+                    if !o.fits(vol.ids[i]) { continue }
+                    if !ready {
+                        f.prepare(o.noise, (seed + k).cast_signed(), side, side, side, x0.to_f32(), y0.to_f32(), z0.to_f32())
+                        ready = true
+                    }
+                    if !filled {
+                        f.row(y.to_u64(), z.to_u64(), mut row)
+                        filled = true
+                    }
+                    let dx = (x - half).to_f32()
+                    let dy = (y - half).to_f32()
+                    let dz = (z - half).to_f32()
+                    if row[x.to_u64()] - (dx * dx + dy * dy + dz * dz).sqrt() / n.to_f32() < o.threshold { continue }
+                    vol.put(i, o.id, o.param2)
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Ore.vein(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut fa: Field, mut fb: Field) {
+    let r = Pcg.new((seed + 520).to_u64())
+    let nx = (b.x - a.x + 1).to_u64()
+    let ny = (b.y - a.y + 1).to_u64()
+    let nz = (b.z - a.z + 1).to_u64()
+    fa.prepare(o.noise, w.seed, nx, ny, nz, a.x.to_f32(), a.y.to_f32(), a.z.to_f32())
+    fb.prepare(o.noise, w.seed + 436, nx, ny, nz, a.x.to_f32(), a.y.to_f32(), a.z.to_f32())
+    let one: Vec<f32> = Vec.filled(nx, 0.0)
+    let two: Vec<f32> = Vec.filled(nx, 0.0)
+    for z in 0..nz {
+        for y in 0..ny {
+            let at = vol.index(a.x, a.y + y.to_i32(), a.z + z.to_i32())
+            let filled = false
+            for x in 0..nx {
+                if !o.fits(vol.ids[at + x]) || !o.lives_in(biome_of[nx * z + x]) { continue }
+                if !filled {
+                    fa.row(y, z, mut one)
+                    fb.row(y, z, mut two)
+                    filled = true
+                }
+                let roll = r.next().to_f32() / 2_147_483_648.0 - 1.0
+                if contour(one[x]) * contour(two[x]) + roll * o.random_factor < o.threshold { continue }
+                vol.put(at + x, o.id, o.param2)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Ore.stratum(o: Ore, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut s: Scratch) {
+    let r = Pcg.new((seed + 4234).to_u64())
+    let mids: Vec<f32> = if o.use_noise { plane(o.noise, 0, a, b, mut s) } else { [] }
+    let thick: Vec<f32> = if o.use_thickness_noise { plane(o.thickness_noise, 0, a, b, mut s) } else { [] }
+    let i: u64 = 0
+    for z in a.z..=b.z {
+        for x in a.x..=b.x {
+            let at = i
+            i += 1
+            if !o.lives_in(biome_of[at]) { continue }
+            let y0 = a.y
+            let y1 = b.y
+            if o.use_noise {
+                let half = (if o.use_thickness_noise { thick[at] } else { o.thickness.to_f32() }) / 2.0
+                y0 = std.num.max(a.y.to_f32(), (mids[at] - half).ceil()).to_i32()
+                y1 = std.num.min(b.y.to_f32(), mids[at] + half).to_i32()
+            }
+            for y in y0..=y1 {
+                if r.range(1, o.scarcity.cast_signed()) != 1 { continue }
+                if !vol.contains(x, y, z) { continue }
+                let k = vol.index(x, y, z)
+                if o.fits(vol.ids[k]) { vol.put(k, o.id, o.param2) }
+            }
+        }
+    }
+}

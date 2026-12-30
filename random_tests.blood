@@ -1,0 +1,47 @@
+/// Expected values come from Luanti 5.18.1's own classes, compiled and run separately.
+namespace bluanti
+
+test "Pcg repeats PcgRandom" {
+    let r = Pcg.new(42)
+    for want in [1898997482u32, 1014631766, 4096008554, 633901381] { assert r.next() == want }
+    for want in [17i32, 9, 14, -3, 11, 7] { assert r.range(-5, 20) == want }
+    let q = Pcg.new(0xffff_ffff_ffff_fff9)
+    assert q.next() == 4100181854
+}
+
+test "Lcg repeats PseudoRandom" {
+    let r = Lcg.new(12345)
+    for want in [21469u32, 9989, 22118, 3498] { assert r.next() == want }
+    for want in [5i32, 4, 5, 9, 6, 8] { assert r.range(3, 9) == want }
+    let n = Lcg.new(0xffff_fff7)
+    assert n.next() == 12296
+    assert n.next() == 31781
+}
+
+test "Odds draws the same numbers as range" {
+    let r = Pcg.new(7)
+    let odds = Odds.of(8, 27)
+    let seen = ""
+    for _ in 0..40u64 { seen = "${seen}${if odds.hit(mut r) { "1" } else { "0" }}" }
+    assert seen == "0000000000100001100010000000000010100111"
+    assert r.next() == 19673400
+}
+
+test "certain odds draw nothing for a single node, as range(1, 1) does" {
+    let r = Pcg.new(7)
+    let odds = Odds.of(1, 1)
+    for _ in 0..3u64 { assert odds.hit(mut r) }
+    assert r.next() == 3536637593
+}
+
+test "Odds agrees with range for every size and count of a cluster" {
+    for n in 1..9u32 {
+        let cube = n * n * n
+        for k in [0u32, 1, cube / 2, cube - 1, cube, cube + 1] {
+            let a = Pcg.new(n.to_u64())
+            let b = Pcg.new(n.to_u64())
+            let odds = Odds.of(k, cube)
+            for _ in 0..200u64 { assert odds.hit(mut a) == (b.range(1, cube.to_i32()) <= k.to_i32()) }
+        }
+    }
+}

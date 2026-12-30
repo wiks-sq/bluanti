@@ -1,0 +1,227 @@
+/// Biome definitions and the rule that picks one for a place.
+namespace bluanti
+
+pub struct Biome {
+    pub name: str = ""
+    pub top: u16 = AIR
+    pub filler: u16 = AIR
+    pub stone: u16 = AIR
+    pub water_top: u16 = AIR
+    pub water: u16 = AIR
+    pub river: u16 = AIR
+    pub riverbed: u16 = AIR
+    pub dust: u16 = IGNORE
+    pub cave_liquids: Vec<u16> = []
+    pub dungeon: u16 = IGNORE
+    pub dungeon_alt: u16 = IGNORE
+    pub dungeon_stair: u16 = IGNORE
+    pub depth_top: i32 = 0
+    pub depth_filler: i32 = -31007
+    pub depth_water_top: i32 = 0
+    pub depth_riverbed: i32 = 0
+    pub min: Pos = Pos { x: -31007, y: -31007, z: -31007 }
+    pub max: Pos = Pos { x: 31007, y: 31007, z: 31007 }
+    pub heat: f32 = 0.0
+    pub humidity: f32 = 0.0
+    pub blend: i32 = 0
+    pub weight: f32 = 1.0
+}
+
+/// All biomes. Number 0 is the fallback and never competes.
+pub struct Biomes {
+    pub list: Vec<Biome>
+    /// Heights where the set of possible biomes changes, highest first.
+    priv steps: Vec<i32>
+    /// Everything some biome uses as water or as the surface of water.
+    priv watery: Vec<u16>
+    /// Whether some biome only exists between certain x or z.
+    priv limited: bool
+}
+
+pub fn Biomes.new(move list: Vec<Biome>) -> Biomes {
+    let steps: Vec<i32> = []
+    let watery: Vec<u16> = []
+    let limited = false
+    for b in list {
+        for id in [b.water_top, b.water, b.river] { if !watery.contains(id) { watery.push(id) } }
+        limited = limited || b.min.x > -31007 || b.min.z > -31007 || b.max.x < 31007 || b.max.z < 31007
+        steps.push(b.max.y)
+        if b.min.y > -31007 { steps.push(b.min.y - 1) }
+    }
+    steps.sort_by { a, b => b.cmp(a) }
+    Biomes { list, steps, watery, limited }
+}
+
+pub fn Biomes.is_watery(b: Biomes, id: u16) -> bool { b.watery.contains(id) }
+
+/// The first height below `y` where the choice must be made again.
+pub fn Biomes.next_step(b: Biomes, y: i32) -> i32 {
+    for s in b.steps { if s < y { return s } }
+    -32768
+}
+
+/// A biome that is possible at some height.
+@derive(Copy)
+priv struct Candidate { heat: f32 = 0.0, humidity: f32 = 0.0, weight: f32 = 1.0, id: u16 = 0, above: bool = false }
+
+/// Heat and humidity of a chunk, and the biomes possible at each height.
+pub struct Climate {
+    pub heat: Vec<f32>
+    pub humidity: Vec<f32>
+    priv blend: Vec<f32>
+    /// Candidates of all heights asked about so far, and where those of each height start and end.
+    priv close: Vec<Candidate>
+    priv spans: Vec<(u32, u32)>
+    priv y0: i32
+    priv x0: i32
+    priv z0: i32
+    priv nx: i32
+}
+
+pub fn Climate.new() -> Climate { Climate { heat: [], humidity: [], blend: [], close: [], spans: [], y0: 0, x0: 0, z0: 0, nx: 0 } }
+
+priv const UNSEEN: (u32, u32) = (1, 0)
+
+priv const HEAT: NoiseParams = NoiseParams { offset: 50.0, scale: 50.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 5349, octaves: 3, persist: 0.5 }
+priv const HUMIDITY: NoiseParams = NoiseParams { offset: 50.0, scale: 50.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 842, octaves: 3, persist: 0.5 }
+priv const HEAT_BLEND: NoiseParams = NoiseParams { offset: 0.0, scale: 1.5, sx: 8.0, sy: 8.0, sz: 8.0, seed: 13, octaves: 2, persist: 1.0 }
+priv const HUMIDITY_BLEND: NoiseParams = NoiseParams { offset: 0.0, scale: 1.5, sx: 8.0, sy: 8.0, sz: 8.0, seed: 90003, octaves: 2, persist: 1.0 }
+
+/// Computes the climate for a chunk whose first node is `lo`. Heights from `lo.y - 1` up to `ny` more can be asked about.
+pub fn Climate.prepare(mut c: Climate, seed: i32, lo: Pos, nx: i32, ny: i32, nz: i32, mut s: Scratch) {
+    let x0 = lo.x
+    let z0 = lo.z
+    let n = nx.to_u64() * nz.to_u64()
+    if c.heat.len() != n {
+        c.heat = Vec.filled(n, 0.0)
+        c.humidity = Vec.filled(n, 0.0)
+        c.blend = Vec.filled(n, 0.0)
+    }
+    c.x0 = x0
+    c.z0 = z0
+    c.nx = nx
+    c.y0 = lo.y - 1
+    c.close.clear()
+    c.spans.clear()
+    for _ in 0..ny + 1 { c.spans.push(UNSEEN) }
+    let w = nx.to_u64()
+    let h = nz.to_u64()
+    map2(HEAT, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.heat)
+    map2(HEAT_BLEND, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.blend)
+    for i in 0..n { c.heat[i] += c.blend[i] }
+    map2(HUMIDITY, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.humidity)
+    map2(HUMIDITY_BLEND, seed, w, h, x0.to_f32(), z0.to_f32(), [], mut s, mut c.blend)
+    for i in 0..n { c.humidity[i] += c.blend[i] }
+}
+
+/// The candidates at height `y`, as a range of `c.close`.
+@overflow(wrap)
+priv fn Climate.at_height(mut c: Climate, all: Biomes, y: i32) -> (u64, u64) {
+    let k = (y - c.y0).to_u64()
+    let span = c.spans[k]
+    if span.0 > span.1 {
+        let from = c.close.len()
+        for i in 1..all.list.len() {
+            let b: view Biome = all.list[i]
+            if y >= b.min.y && y <= b.max.y + b.blend {
+                c.close.push(Candidate { heat: b.heat, humidity: b.humidity, weight: if b.weight > 0.0 { b.weight } else { 1.0 }, id: i.to_u16(), above: y > b.max.y })
+            }
+        }
+        span = (from.to_u32(), c.close.len().to_u32())
+        c.spans[k] = span
+    }
+    (span.0.to_u64(), span.1.to_u64())
+}
+
+/// Between a biome and the one below it lies a zone where chance decides.
+@overflow(wrap)
+priv fn blends(all: Biomes, id: u16, heat: f32, humidity: f32, y: i32) -> bool {
+    let b: view Biome = all.list[id.to_u64()]
+    let r = Pcg.new((y.to_f32() + (heat + humidity) * 0.9).to_i64().cast_unsigned())
+    r.range(0, b.blend) >= y - b.max.y
+}
+
+/// The biome at `(x, y, z)`, where `at` is the column's place in the climate maps.
+@overflow(wrap)
+pub fn Climate.pick(mut c: Climate, all: Biomes, at: u64, x: i32, y: i32, z: i32) -> u16 {
+    let (from, to) = c.at_height(all, y)
+    let heat = c.heat[at]
+    let humidity = c.humidity[at]
+    let best = std.f32.MAX
+    let best_above = std.f32.MAX
+    let pick: u16 = 0
+    let pick_above: u16 = 0
+    for k in from..to {
+        let n = c.close[k]
+        if all.limited {
+            let b: view Biome = all.list[n.id.to_u64()]
+            if x < b.min.x || x > b.max.x || z < b.min.z || z > b.max.z { continue }
+        }
+        let dh = heat - n.heat
+        let dw = humidity - n.humidity
+        let d = (dh * dh + dw * dw) / n.weight
+        if n.above {
+            if d < best_above {
+                best_above = d
+                pick_above = n.id
+            }
+        } else if d < best {
+            best = d
+            pick = n.id
+        }
+    }
+    if pick_above != 0 && best_above <= best && blends(all, pick_above, heat, humidity, y) { pick_above } else { pick }
+}
+
+/// The biomes of 16 columns next to each other, starting at `(x, z)`.
+@overflow(wrap)
+pub fn Climate.pick16(mut c: Climate, all: Biomes, at: u64, x: i32, y: i32, z: i32, mut out: [u16]) requires out.len() >= 16 {
+    if all.limited {
+        for k in 0..16u64 { out[k] = c.pick(all, at + k, x + k.to_i32(), y, z) }
+        return
+    }
+    let (from, to) = c.at_height(all, y)
+    for half in 0..2u64 {
+        let i = at + half * 8
+        let heat = std.simd.f32x8.load_slice(c.heat, i)
+        let humidity = std.simd.f32x8.load_slice(c.humidity, i)
+        let best = std.simd.f32x8.splat(std.f32.MAX)
+        let best_above = best
+        let pick = std.simd.i32x8.splat(0)
+        let pick_above = pick
+        for k in from..to {
+            let n = c.close[k]
+            let dh = heat - std.simd.f32x8.splat(n.heat)
+            let dw = humidity - std.simd.f32x8.splat(n.humidity)
+            let d = dh * dh + dw * dw
+            if n.weight != 1.0 { d = d / std.simd.f32x8.splat(n.weight) }
+            let id = std.simd.i32x8.splat(n.id.to_i32())
+            if n.above {
+                let less = d < best_above
+                best_above = std.simd.f32x8.select(less, d, best_above)
+                pick_above = std.simd.i32x8.select(less, id, pick_above)
+            } else {
+                let less = d < best
+                best = std.simd.f32x8.select(less, d, best)
+                pick = std.simd.i32x8.select(less, id, pick)
+            }
+        }
+        let ids = pick.to_array()
+        for k in 0..8u64 { out[half * 8 + k] = ids[k].to_u16() }
+        let near = (best_above <= best).bitmask() & (pick_above > std.simd.i32x8.splat(0)).bitmask()
+        if near != 0 {
+            let above = pick_above.to_array()
+            while near != 0 {
+                let k = near.trailing_zeros().to_u64()
+                near = near & (near - 1)
+                let id = above[k].to_u16()
+                if blends(all, id, c.heat[i + k], c.humidity[i + k], y) { out[half * 8 + k] = id }
+            }
+        }
+    }
+}
+
+/// The biome at a place inside the chunk.
+pub fn Climate.at(mut c: Climate, all: Biomes, p: Pos) -> u16 {
+    c.pick(all, ((p.z - c.z0) * c.nx + (p.x - c.x0)).to_u64(), p.x, p.y, p.z)
+}

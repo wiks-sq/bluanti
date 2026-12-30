@@ -1,0 +1,84 @@
+/// Random number generators that repeat Luanti's sequences exactly.
+namespace bluanti
+
+/// `PcgRandom` in Luanti's `noise.cpp`.
+@derive(Copy)
+pub struct Pcg { priv state: u64, priv inc: u64 }
+
+const PCG_SEQUENCE: u64 = 0xda3e_39cb_94b9_5bdb
+
+@overflow(wrap)
+pub fn Pcg.new(seed: u64) -> Pcg {
+    let p = Pcg { state: 0, inc: (PCG_SEQUENCE << 1) | 1 }
+    p.next()
+    p.state += seed
+    p.next()
+    p
+}
+
+@inline
+@overflow(wrap)
+pub fn Pcg.next(mut p: Pcg) -> u32 {
+    let old = p.state
+    p.state = old * 6_364_136_223_846_793_005 + p.inc
+    let x = ((((old >> 18) ^ old) >> 27) & 0xffff_ffff).to_u32()
+    let rot = (old >> 59).to_u32()
+    (x >> rot) | (x << ((0 - rot) & 31))
+}
+
+/// A value below `bound`, or any value when `bound` is 0.
+@inline
+@overflow(wrap)
+pub fn Pcg.below(mut p: Pcg, bound: u32) -> u32 {
+    if bound == 0 { return p.next() }
+    if bound == 1 { return 0 }
+    let threshold = (0 - bound) % bound
+    let r = p.next()
+    while r < threshold { r = p.next() }
+    r % bound
+}
+
+/// A value from `lo` to `hi`, both included. `lo <= hi` must hold.
+@inline
+@overflow(wrap)
+pub fn Pcg.range(mut p: Pcg, lo: i32, hi: i32) -> i32 {
+    p.below((hi - lo + 1).cast_unsigned()).cast_signed() + lo
+}
+
+/// `PseudoRandom` in Luanti's `noise.h`.
+@derive(Copy)
+pub struct Lcg { priv state: i32 }
+
+pub fn Lcg.new(seed: u32) -> Lcg { Lcg { state: seed.cast_signed() } }
+
+@overflow(wrap)
+pub fn Lcg.next(mut p: Lcg) -> u32 {
+    p.state = (p.state.cast_unsigned() * 1_103_515_245 + 12345).cast_signed()
+    (p.state / 65536).cast_unsigned() % 32768
+}
+
+@overflow(wrap)
+pub fn Lcg.range(mut p: Lcg, lo: i32, hi: i32) -> i32 {
+    (p.next() % (hi - lo + 1).cast_unsigned()).cast_signed() + lo
+}
+
+/// Precomputed odds of `k` in `n`, for drawing many times. Consumes the same numbers as `range(1, n) <= k`.
+@derive(Copy)
+pub struct Odds { reject: u32, scale: u64, limit: u64, always: bool, single: bool }
+
+@overflow(wrap)
+pub fn Odds.of(k: u32, n: u32) -> Odds requires n > 0 {
+    // For x below 2^32, x % n < k holds exactly when x * scale < k * scale in 64-bit arithmetic,
+    // where scale is 2^64 / n rounded up.
+    let scale = std.u64.MAX / n.to_u64() + 1
+    Odds { reject: (0u32 - n) % n, scale, limit: scale * k.to_u64(), always: k >= n, single: n == 1 }
+}
+
+@inline
+@overflow(wrap)
+pub fn Odds.hit(o: Odds, mut r: Pcg) -> bool {
+    if o.single { return o.always }
+    let x = r.next()
+    while x < o.reject { x = r.next() }
+    o.always || x.to_u64() * o.scale < o.limit
+}

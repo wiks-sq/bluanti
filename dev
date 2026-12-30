@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Project tasks. usage: ./dev TASK
+#   check       type-check, lint
+#   test        unit tests
+#   build       optimized build to bin/bluanti
+#   reference   build the real Luanti in Docker and generate the comparison worlds (slow, once)
+#   parity      compare generated worlds with the real Luanti's, node for node
+#   speed       time the generator on the same chunks, both implementations
+#   gate        check, test, build and parity: run before every commit
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+export PATH="$HOME/.blood/bin:$PATH"
+cache="${BLUANTI_CACHE:-$HOME/.cache/luanti-ref}"
+worlds=(mtg-surface mtg-far mtg-deep dev-surface)
+seed=1234567
+
+region() { # name -> game, first corner, last corner
+  case $1 in
+    mtg-surface) game=$cache/minetest_game from="(-112,-32,-112)" to="(127,47,127)" ;;
+    mtg-far) game=$cache/minetest_game from="(5008,-112,-7152)" to="(5167,47,-6993)" ;;
+    mtg-deep) game=$cache/minetest_game from="(-112,-1072,-112)" to="(47,-913,47)" ;;
+    dev-surface) game=$cache/src/games/devtest from="(-112,-112,-112)" to="(47,47,47)" ;;
+  esac
+}
+
+check() {
+  local out; out=$(blood check 2>&1) || true
+  [[ $out == "ok: check" ]] || { echo "$out"; return 1; }
+  if blood lint 2>&1 | grep "lint\["; then return 1; fi
+  echo "check: ok"
+}
+tests() { blood test 2>&1 | tail -n 3; return "${PIPESTATUS[0]}"; }
+build() { mkdir -p bin; blood build --lto thin -o bin/bluanti; }
+
+reference() {
+  mkdir -p "$cache"
+  [[ -d $cache/src ]] || git clone --depth 1 --branch 5.18.1 https://github.com/luanti-org/luanti "$cache/src"
+  [[ -d $cache/minetest_game ]] || git clone --depth 1 https://github.com/luanti-org/minetest_game "$cache/minetest_game"
+  docker build -t luanti-ref:5.18.1 -f tools/reference/Dockerfile "$cache/src"
+  local empty; empty=$(mktemp -d)
+  docker build -t luanti-ref:parity -f tools/reference/Dockerfile.parity "$empty"
+  rmdir "$empty"
+  local w; for w in "${worlds[@]}"; do generate "$w" "$cache/out/$w" & done; wait
+}
+generate() { # world, folder
+  region "$1"
+  LUANTI_TAG=parity ./tools/reference/generate.sh "$game" "$2" 1 "oracle_min=$from" "oracle_max=$to"
+  python3 -I tools/export_world.py "$2/world"
+}
+
+parity() {
+  local w failed=0 pids=()
+  for w in "${worlds[@]}"; do ./tools/parity.sh "$cache/out/$w/world" "$seed" & pids+=($!); done
+  for w in "${pids[@]}"; do wait "$w" || failed=1; done
+  return $failed
+}
+
+speed() {
+  local w tmp; tmp=$(mktemp -d)
+  for w in "${worlds[@]}"; do
+    region "$w"
+    local k; for k in 1 2 3; do LUANTI_TAG=parity ./tools/reference/generate.sh "$game" "$tmp/$w-$k" 1 "oracle_min=$from" "oracle_max=$to" >/dev/null; done
+    python3 -I - "$w" "$tmp" <<'PY'
+import re, sys
+world, folder = sys.argv[1:]
+runs = [[int(n) for n in re.findall(r"chunk_ns (\d+)", open(f"{folder}/{world}-{k}/stdout.log").read())] for k in (1, 2, 3)]
+best = [min(times) for times in zip(*runs)]
+print(f"{world:12} Luanti  {sum(best) // 1000 // len(best)} us per chunk, best of 3")
+PY
+    printf '%-12s bluanti %s\n' "$w" "$(./bin/bluanti speed "$cache/out/$w/world" "$seed" 10)"
+  done
+  rm -r "$tmp"
+}
+
+gate() { check; tests; build; parity; echo "gate: ok"; }
+
+case ${1:-} in
+  check | build | reference | parity | speed | gate) "$1" ;;
+  test) tests ;;
+  *) sed -n '2,10p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,7 @@
+/// Bluanti: a voxel game server compatible with Luanti 5.18.
+Package {
+    name: "bluanti"
+    version: "0.1.0"
+    entry: "bluanti.main"
+    toolchain: "0.0.28"
+}

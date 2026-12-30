@@ -1,0 +1,317 @@
+/// Dungeons: rooms joined by corridors, dug only where there is ground.
+namespace bluanti
+
+/// Set on nodes a dungeon has dug out.
+priv const INSIDE: u8 = 1
+/// Set on nodes that were air, liquid or not ground before any digging. Dungeons stay open to them.
+priv const KEEP: u8 = 2
+
+priv const ALT_WALL: NoiseParams = NoiseParams { offset: -0.4, scale: 1.0, sx: 40.0, sy: 40.0, sz: 40.0, seed: 32474, octaves: 6, persist: 1.1 }
+
+@derive(Copy)
+priv struct Digger {
+    r: Lcg
+    wall: u16
+    stair: u16
+    rooms: i32
+    large_chance: i32
+    diagonal: bool
+    hole: Pos
+    pos: Pos = Pos {}
+    dir: Pos = Pos {}
+}
+
+@overflow(wrap)
+fn Maker.dungeons(mut m: Maker, w: World) {
+    let v: view V7 = w.v7
+    if m.lo.y > v.dungeon_max || m.hi.y < v.dungeon_min { return }
+    let count = v.dungeon.at3(m.lo.x.to_f32(), m.lo.y.to_f32(), m.lo.z.to_f32(), w.seed).floor()
+    if count < 1.0 { return }
+    let r = Lcg.new(m.blockseed + 70033)
+    let rooms = r.range(2, 16)
+    let large_chance: i32 = if r.range(1, 4) == 1 { 8 } else { 0 }
+    let diagonal = r.range(1, 8) == 1
+    let wide = if diagonal { 2 } else { r.range(1, 2) }
+    let mid = Pos.at(m.lo.x + (m.hi.x - m.lo.x) / 2, m.lo.y + (m.hi.y - m.lo.y) / 2, m.lo.z + (m.hi.z - m.lo.z) / 2)
+    let b: view Biome = w.biomes.list[m.climate.at(w.biomes, mid).to_u64()]
+    let wall = b.stone
+    let alt = IGNORE
+    let stair = b.stone
+    if b.dungeon != IGNORE {
+        wall = b.dungeon
+        alt = b.dungeon_alt
+        stair = if b.dungeon_stair != IGNORE { b.dungeon_stair } else { b.dungeon }
+    } else if w.cobble != IGNORE {
+        wall = w.cobble
+        stair = w.cobble
+    }
+    mark_kept(w.nodes, mut m.vol)
+    let d = Digger { r: Lcg.new(m.blockseed + 2), wall, stair, rooms, large_chance, diagonal, hole: Pos.at(wide, 3, wide) }
+    for _ in 0..count.to_i32() { d.dig(mut m.vol) }
+    if alt == IGNORE { return }
+    let at: u64 = 0
+    while at < m.vol.ids.len() {
+        let bits = equal16(m.vol.ids, at, wall)
+        while bits != 0 {
+            let i = at + bits.trailing_zeros().to_u64()
+            bits = bits & (bits - 1)
+            let x = m.vol.min.x + (i % m.vol.nx.to_u64()).to_i32()
+            let y = m.vol.min.y + (i / m.vol.nx.to_u64() % m.vol.ny.to_u64()).to_i32()
+            let z = m.vol.min.z + (i / m.vol.nx.to_u64() / m.vol.ny.to_u64()).to_i32()
+            if ALT_WALL.at3(x.to_f32(), y.to_f32(), z.to_f32(), m.blockseed.cast_signed()) > 0.0 { m.vol.ids[i] = alt }
+        }
+        at += 16
+    }
+}
+
+@overflow(wrap)
+priv fn mark_kept(nodes: Nodes, mut vol: Volume) {
+    let at: u64 = 0
+    while at < vol.ids.len() {
+        let id = vol.ids[at]
+        if all_equal(vol.ids[at..at + 16], id) {
+            std.simd.u8x16.store_slice(std.simd.u8x16.splat(if nodes.has(id, HOLLOW) { KEEP } else { 0 }), mut vol.mark, at)
+        } else {
+            for i in at..at + 16 { vol.mark[i] = if nodes.has(vol.ids[i], HOLLOW) { KEEP } else { 0 } }
+        }
+        at += 16
+    }
+}
+
+@inline
+priv fn taken(vol: Volume, i: u64) -> bool { vol.mark[i] != 0 }
+
+@overflow(wrap)
+priv fn Digger.room_size(mut d: Digger, large: bool) -> Pos {
+    let z = if large { d.r.range(12, 16) } else { d.r.range(5, 12) }
+    let y = if large { d.r.range(6, 16) } else { d.r.range(5, 6) }
+    let x = if large { d.r.range(12, 16) } else { d.r.range(5, 12) }
+    Pos.at(x, y, z)
+}
+
+@overflow(wrap)
+priv fn Digger.dig(mut d: Digger, mut vol: Volume) {
+    let size = Pos {}
+    let place = Pos {}
+    let fits = false
+    for _ in 0..100u64 {
+        size = d.room_size(d.large_chance >= 1)
+        let z = vol.min.z + 16 + d.r.range(0, vol.nz - size.z - 16)
+        let y = vol.min.y + 16 + d.r.range(0, vol.ny - size.y - 16)
+        let x = vol.min.x + 16 + d.r.range(0, vol.nx - size.x - 16)
+        place = Pos.at(x, y, z)
+        fits = all_ground(vol, place, size)
+        if fits { break }
+    }
+    if !fits { return }
+    let last = place.plus(Pos.at(size.x / 2, 1, size.z / 2))
+    for i in 0..d.rooms {
+        d.room(mut vol, size, place)
+        let center = place.plus(Pos.at(size.x / 2, 1, size.z / 2))
+        if i + 1 == d.rooms { return }
+        if d.r.range(0, 2) != 0 { d.pos = last } else {
+            d.pos = center
+            last = center
+        }
+        let .Some((door, dir)) = d.find_door(vol) else { return }
+        if d.r.range(0, 1) == 0 { d.make_hole(mut vol, door) } else { door = door.plus(Pos.at(-dir.x, -dir.y, -dir.z)) }
+        let (end, end_dir) = d.corridor(mut vol, door, dir)
+        let large = d.large_chance > 1 && d.r.range(1, d.large_chance) == 1
+        size = d.room_size(large)
+        d.pos = end
+        d.dir = end_dir
+        let .Some((door2, dir2, place2)) = d.find_room_door(vol, size) else { return }
+        place = place2
+        if d.r.range(0, 1) == 0 { d.make_hole(mut vol, door2) } else { place = place.plus(Pos.at(-dir2.x, -dir2.y, -dir2.z)) }
+    }
+}
+
+/// Whether a room fits here without touching air or the edge of the generated land.
+@overflow(wrap)
+priv fn all_ground(vol: Volume, p: Pos, size: Pos) -> bool {
+    for z in p.z..p.z + size.z {
+        for y in p.y..p.y + size.y {
+            let i = vol.index(p.x, y, z)
+            for k in i..i + size.x.to_u64() { if taken(vol, k) || vol.ids[k] == IGNORE { return false } }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Digger.room(d: Digger, mut vol: Volume, size: Pos, p: Pos) {
+    d.walls(mut vol, p, Pos.at(1, size.y, size.z), Pos.at(size.x - 1, 0, 0))
+    d.walls(mut vol, p, Pos.at(size.x, size.y, 1), Pos.at(0, 0, size.z - 1))
+    d.walls(mut vol, p, Pos.at(size.x, 1, size.z), Pos.at(0, size.y - 1, 0))
+    d.fill(mut vol, p.plus(Pos.at(1, 1, 1)), Pos.at(size.x - 2, size.y - 2, size.z - 2), AIR, false, INSIDE)
+}
+
+/// Builds two opposite walls. Where a node of the first cannot be placed, Luanti skips its counterpart too.
+@overflow(wrap)
+priv fn Digger.walls(d: Digger, mut vol: Volume, p: Pos, size: Pos, across: Pos) {
+    for z in p.z..p.z + size.z {
+        for y in p.y..p.y + size.y {
+            for x in p.x..p.x + size.x {
+                if !vol.contains(x, y, z) { continue }
+                let i = vol.index(x, y, z)
+                if taken(vol, i) { continue }
+                vol.put(i, d.wall, 0)
+                if !vol.contains(x + across.x, y + across.y, z + across.z) { continue }
+                let k = vol.index(x + across.x, y + across.y, z + across.z)
+                if !taken(vol, k) { vol.put(k, d.wall, 0) }
+            }
+        }
+    }
+}
+
+/// Fills a box, leaving out nodes that are `taken` when `careful`.
+@overflow(wrap)
+priv fn Digger.fill(d: Digger, mut vol: Volume, p: Pos, size: Pos, id: u16, careful: bool, mark: u8) {
+    for z in p.z..p.z + size.z {
+        for y in p.y..p.y + size.y {
+            for x in p.x..p.x + size.x {
+                if !vol.contains(x, y, z) { continue }
+                let i = vol.index(x, y, z)
+                if careful && taken(vol, i) { continue }
+                vol.mark[i] = vol.mark[i] | mark
+                vol.put(i, id, 0)
+            }
+        }
+    }
+}
+
+priv fn Digger.make_hole(d: Digger, mut vol: Volume, p: Pos) { d.fill(mut vol, p, d.hole, AIR, false, INSIDE) }
+
+@overflow(wrap)
+priv fn Digger.corridor(mut d: Digger, mut vol: Volume, door: Pos, start_dir: Pos) -> (Pos, Pos) {
+    d.make_hole(mut vol, door)
+    let p0 = door
+    let dir = start_dir
+    let length = d.r.range(1, 13)
+    let part = d.r.range(1, 13)
+    let done: i32 = 0
+    let stairs: i32 = 0
+    if d.r.next() % 2 == 0 && part >= 3 { stairs = if d.r.next() % 2 != 0 { 1 } else { -1 } }
+    for i in 0..length {
+        let p = p0.plus(dir)
+        if done != 0 { p.y += stairs }
+        if !vol.contains(p.x, p.y, p.z) || !vol.contains(p.x, p.y + 1, p.z) {
+            dir = turn_side(dir, d.r.range(0, 1))
+            stairs = -stairs
+            done = 0
+            part = d.r.range(1, length)
+            continue
+        }
+        let around = p.plus(Pos.at(-1, -1, -1))
+        if stairs != 0 {
+            d.fill(mut vol, around, d.hole.plus(Pos.at(2, 3, 2)), d.wall, true, 0)
+            d.fill(mut vol, p, d.hole, AIR, true, INSIDE)
+            d.fill(mut vol, p.plus(Pos.at(-dir.x, -dir.y, -dir.z)), d.hole, AIR, true, INSIDE)
+            if (dir.x ^ dir.z) & 1 != 0 && ((stairs == 1 && i != 0) || (stairs == -1 && i != length - 1)) {
+                let facing = facedir(dir.x * stairs, dir.z * stairs)
+                let q = p
+                for _ in 0..(if dir.z != 0 { d.hole.x } else { d.hole.z }) {
+                    let s = if stairs == -1 { q.plus(Pos.at(-dir.x, -1, -dir.z)) } else { q.plus(Pos.at(0, -1, 0)) }
+                    if vol.contains(s.x, s.y, s.z) {
+                        let k = vol.index(s.x, s.y, s.z)
+                        if vol.ids[k] == d.wall {
+                            vol.mark[k] = vol.mark[k] | INSIDE
+                            vol.put(k, d.stair, facing)
+                        }
+                    }
+                    q = q.plus(if dir.z != 0 { Pos.at(1, 0, 0) } else { Pos.at(0, 0, 1) })
+                }
+            }
+        } else {
+            d.fill(mut vol, around, d.hole.plus(Pos.at(2, 2, 2)), d.wall, true, 0)
+            d.make_hole(mut vol, p)
+        }
+        p0 = p
+        done += 1
+        if done >= part {
+            done = 0
+            let turn = d.r.range(0, 2)
+            if turn != 0 { dir = turn_side(dir, turn - 1) }
+            part = d.r.range(1, length)
+            stairs = 0
+            if d.r.next() % 2 == 0 && part >= 3 { stairs = if d.r.next() % 2 != 0 { 1 } else { -1 } }
+        }
+    }
+    (p0, dir)
+}
+
+priv fn turn_side(d: Pos, t: i32) -> Pos { if t == 0 { Pos.at(d.z, d.y, -d.x) } else { Pos.at(-d.z, d.y, d.x) } }
+
+priv fn facedir(x: i32, z: i32) -> u8 { if x.abs() > z.abs() { if x < 0 { 3 } else { 1 } } else if z < 0 { 2 } else { 0 } }
+
+@overflow(wrap)
+priv fn Digger.new_dir(mut d: Digger) {
+    if d.diagonal && d.r.next() % 4 == 0 {
+        for _ in 0..10u64 {
+            let z = (d.r.next() % 3).cast_signed() - 1
+            let x = (d.r.next() % 3).cast_signed() - 1
+            d.dir = Pos.at(x, 0, z)
+            if x != 0 && z != 0 { return }
+        }
+        return
+    }
+    let along_x = d.r.next() % 2 == 0
+    let back = d.r.next() % 2 != 0
+    let s: i32 = if back { -1 } else { 1 }
+    d.dir = if along_x { Pos.at(s, 0, 0) } else { Pos.at(0, 0, s) }
+}
+
+@inline
+priv fn node_at(vol: Volume, x: i32, y: i32, z: i32) -> u16 { if vol.contains(x, y, z) { vol.ids[vol.index(x, y, z)] } else { IGNORE } }
+
+/// Walks through the dungeon until it meets a wall. Returns the place and the direction faced.
+@overflow(wrap)
+priv fn Digger.find_door(mut d: Digger, vol: Volume) -> Option<(Pos, Pos)> {
+    for i in 0..100u64 {
+        let p = d.pos.plus(d.dir)
+        if !vol.contains(p.x, p.y, p.z) || !vol.contains(p.x, p.y + 1, p.z) || i % 4 == 0 {
+            d.new_dir()
+            continue
+        }
+        if node_at(vol, p.x, p.y, p.z) == d.wall && node_at(vol, p.x, p.y + 1, p.z) == d.wall {
+            let dir = d.dir
+            d.new_dir()
+            return .Some((p, dir))
+        }
+        if node_at(vol, p.x, p.y, p.z) == d.wall && node_at(vol, p.x, p.y + 1, p.z) == AIR && node_at(vol, p.x, p.y + 2, p.z) == AIR { p.y += 1 }
+        if node_at(vol, p.x, p.y + 1, p.z) == d.wall && node_at(vol, p.x, p.y, p.z) == AIR && node_at(vol, p.x, p.y - 1, p.z) == AIR { p.y -= 1 }
+        if node_at(vol, p.x, p.y, p.z) != AIR || node_at(vol, p.x, p.y + 1, p.z) != AIR {
+            d.new_dir()
+            continue
+        }
+        d.pos = p
+    }
+    .None
+}
+
+/// Finds a door that leaves space for a room behind it. Returns the door, its direction and the room's corner.
+@overflow(wrap)
+priv fn Digger.find_room_door(mut d: Digger, vol: Volume, size: Pos) -> Option<(Pos, Pos, Pos)> {
+    for _ in 0..30u64 {
+        let .Some((door, dir)) = d.find_door(vol) else { continue }
+        let corner = Pos {}
+        if dir == Pos.at(1, 0, 0) { corner = door.plus(Pos.at(0, -1, d.r.range(-size.z + 2, -2))) }
+        if dir == Pos.at(-1, 0, 0) { corner = door.plus(Pos.at(-size.x + 1, -1, d.r.range(-size.z + 2, -2))) }
+        if dir == Pos.at(0, 0, 1) { corner = door.plus(Pos.at(d.r.range(-size.x + 2, -2), -1, 0)) }
+        if dir == Pos.at(0, 0, -1) { corner = door.plus(Pos.at(d.r.range(-size.x + 2, -2), -1, -size.z + 1)) }
+        if room_free(vol, corner, size) { return .Some((door, dir, corner)) }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn room_free(vol: Volume, p: Pos, size: Pos) -> bool {
+    for z in p.z + 1..p.z + size.z - 1 {
+        for y in p.y + 1..p.y + size.y - 1 {
+            for x in p.x + 1..p.x + size.x - 1 {
+                if !vol.contains(x, y, z) || vol.mark[vol.index(x, y, z)] & INSIDE != 0 { return false }
+            }
+        }
+    }
+    true
+}
