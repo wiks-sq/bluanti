@@ -1,4 +1,7 @@
 /* The thin layer between Blood and LuaJIT: opening a Lua state, running files in it, handing over function addresses. */
+/* For sigaction. */
+#define _POSIX_C_SOURCE 200809L
+#include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +18,17 @@
 extern void bl_toil(uint64_t);
 extern void bl_do_jobs(uint64_t);
 void lu_enter(int32_t what, uint64_t kit) { if (what) bl_do_jobs(kit); else bl_toil(kit); }
+
+/* Ctrl+C and the wish of the system to stop the server. The second one ends it at once. */
+static volatile sig_atomic_t stop_signal;
+static void note_signal(int number) { stop_signal = number; }
+void lu_watch_signals(void) {
+	struct sigaction how = { .sa_handler = note_signal, .sa_flags = SA_RESETHAND };
+	sigemptyset(&how.sa_mask);
+	sigaction(SIGINT, &how, NULL);
+	sigaction(SIGTERM, &how, NULL);
+}
+int32_t lu_stop_signal(void) { return stop_signal; }
 
 /* Text on its way from Blood to Lua. Valid until the next call on the same thread. */
 static _Thread_local struct { const uint8_t *p; size_t n; } mail;

@@ -2,7 +2,8 @@
 local E, core = ...
 local text = E.text
 
--- Files that mods add while the server starts or runs, by name: { path = ... } or { data = ... }.
+-- Files that mods add while the server starts or runs, by name: { path or data, to = the only player who gets it or "",
+-- ephemeral = it is not kept, cached = clients may keep it, silent = clients that join later do not hear about it }.
 E.dynamic_media = {}
 
 local function is_file(path)
@@ -60,6 +61,20 @@ function E.media_named(pattern)
 	table.sort(out)
 	return out
 end
+function E.has_media(name)
+	if not collected and not E.loading then collect() end
+	return E.dynamic_media[name] ~= nil or collected ~= nil and collected[name] ~= nil
+end
+-- What clients compare with the files they already have, and files as they are sent. Both are kept.
+local digests, packed = {}, {}
+function E.media_digest(name)
+	digests[name] = digests[name] or core.sha1(E.media_data(name), true)
+	return digests[name]
+end
+function E.packed_media(name)
+	packed[name] = packed[name] or core.compress(E.media_data(name), "zstd", 1)
+	return packed[name]
+end
 -- What is in a file.
 function E.media_data(name)
 	local added = E.dynamic_media[name]
@@ -105,10 +120,34 @@ function core.dynamic_add_media(options, callback)
 		E.log(1, "Server: cannot read " .. path)
 		return false
 	end
-	if E.dynamic_media[name] and not options.ephemeral then
-		E.log(2, 'Server: file "' .. name .. '" is replaced')
+	local ephemeral, to = E.get_flag(options, "ephemeral") or false, E.get_text(options, "to_player") or ""
+	if E.loading and (to ~= "" or ephemeral) then
+		E.log(1, "Server: adding ephemeral or player-specific media at startup is nonsense")
+		return false
 	end
-	E.dynamic_media[name] = { path = path, data = data, to = options.to_player, ephemeral = options.ephemeral and true or false }
+	local old = E.dynamic_media[name]
+	if E.has_media(name) and (ephemeral or old and old.ephemeral or data or (old and old.path or collected[name]) ~= path) then
+		E.log(1, ('Server::dynamicAddMedia(): file "%s" already exists in media list'):format(name))
+		return false
+	end
+	if ephemeral and path then
+		-- The mod need not keep the file.
+		local file = E.raw.open(path, "rb")
+		data = file and file:read("*a")
+		if file then file:close() end
+	end
+	if data and (data == "" or #data > LARGEST) then
+		E.log(1, 'Server: file "' .. name .. '" is empty or too big')
+		return false
+	end
+	digests[name], packed[name] = nil, nil
+	local cached = E.get_flag(options, "client_cache")
+	if cached == nil then cached = not ephemeral end
+	local media = { path = path, data = data, to = to, ephemeral = ephemeral, cached = cached, silent = ephemeral or to ~= "" }
+	E.dynamic_media[name] = media
 	if name:match("%.[tpm][ro]$") then E.forget_translations() end
+	if not E.loading then E.push_media(name, media, callback) end
 	return true
 end
+-- A file that was only for those who played at the time.
+function E.forget_media(name) E.dynamic_media[name], digests[name], packed[name] = nil, nil, nil end

@@ -28,11 +28,19 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `biome.blood`, `caves.blood`, `ores.blood`, `dungeon.blood`, `decorations.blood`, `light.blood` | The other stages |
 | `map_settings.blood`, `share/map_defaults.conf` | `map_meta.txt` and what the generator reads from it |
 | `noise_calls.blood` | Noise for mods |
+| `lane.blood`, `post.blood`, `net_calls.blood` | One client's reliable and split messages; the thread that owns the socket; what Lua calls to send |
+| `srp.blood`, `sql.blood` | Logins without sending passwords; SQLite for Lua (players, accounts, mod storage) |
+| `viewers.blood`, `viewer_calls.blood` | Which block each client gets next, and node changes for those who have them |
 | `settings.blood`, `mods.blood` | Configuration files; finding a game's mods and their loading order |
 | `host.blood`, `native/` | Blood functions that Lua calls, and the C glue to LuaJIT. `native/bridge.def` lists every one |
 | `share/engine/` | The Lua side of the engine: sandbox, item stacks, inventories, crafting, definitions |
+| `share/engine/clients.lua`, `wire.lua`, `wire_defs.lua`, `media.lua` | Joining and leaving; writing messages, definitions and files for clients |
+| `share/engine/players.lua`, `player_calls.lua`, `objects_wire.lua`, `viewers.lua` | Players, their methods, objects and blocks they see |
+| `share/engine/interact.lua`, `inventory_actions.lua`, `effects.lua`, `client_info.lua` | What clients do: dig, place, move items, forms; sounds, particles, mod channels |
+| `share/engine/database.lua` | Players, accounts and mod storage on disk |
 | `share/builtin/` | Luanti's own Lua code, unchanged. Never edit it |
 | `parity.blood`, `speed.blood`, `main.blood` | Comparison, timing, command line |
+| `tools/wire/` | A client that records what a server sends, and the comparison of two recordings (`./dev wire`) |
 | `tools/reference/` | The real Luanti in Docker, and the mod that dumps its definitions |
 
 ## Lua notes

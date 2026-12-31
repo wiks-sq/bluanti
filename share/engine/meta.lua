@@ -135,9 +135,10 @@ end
 
 -- What `core.get_meta` returns ---------------------------------------------------------------------------------------
 
-local function changed(o)
+local function changed(o, name)
 	local m, metas, key, index = find(o._x, o._y, o._z, false)
 	if not m then return end
+	if not (name and m.private[name]) then E.note_meta(o._x, o._y, o._z) end
 	if next(m.fields) == nil and #inventory(m) == 0 then metas[index] = nil end
 	dirty[key] = true
 end

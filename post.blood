@@ -1,0 +1,264 @@
+/// The thread that owns the socket. The server gives it messages for clients and gets theirs.
+namespace bluanti
+
+/// What the server wants from the post.
+pub enum Order {
+    Send { to: Vec<u16>, lane: u8, reliable: bool, data: Vec<u8> }
+    /// Ends a connection once everything sent before has arrived.
+    Drop { peer: u16 }
+}
+
+/// What the post tells the server.
+pub enum News {
+    Joined { peer: u16, address: str }
+    Got { peer: u16, data: Vec<u8> }
+    /// `silent` when nothing was heard for too long.
+    Left { peer: u16, silent: bool }
+    /// Round trip and its variation in seconds, every now and then.
+    Measured { peer: u16, round_trip: f32, jitter: f32 }
+    Broken { why: str }
+}
+
+pub linear struct Post {
+    priv orders: std.sync.Channel<Order>
+    priv news: std.sync.Channel<News>
+    priv waker: std.sys.Waker
+    priv thread: std.sys.Thread<()>
+    pub port: u16
+}
+
+priv linear struct PostKit { fd: std.os.Fd, poller: std.sys.Poller, orders: std.sync.Receiver<Order>, news: std.sync.Sink<News>, seed: u64 }
+
+priv const SOCKET: u64 = 0
+priv const ORDERS: u64 = 1
+/// More strangers than this in one second have to try again, as in Luanti.
+priv const NEW_PEERS: u32 = 30
+/// How much news may wait for the server.
+priv const BACKLOG: u64 = 100_000
+
+/// Listens on `address`, or on all of the computer's IPv4 addresses when it is empty. Port 0 takes any free one.
+pub fn Post.open(address: str, port: u16) -> Post needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads } fails { BadWorld } {
+    let at = if address == "" { std.sys.SocketAddr.unspecified(port) } else {
+        try { std.sys.SocketAddr.parse_ip(address, port)? } catch { std.Malformed { .. } => fail BadWorld { why: "bind_address is not an address: ${address}" } }
+    }
+    let seed = try { std.bytes.load_u64_le(std.sys.Random.bytes(8)?, 0) } catch { std.os.Errno { .. } => fail BadWorld { why: "the system has no random numbers" } }
+    let fd = try { std.sys.bind_udp(at)? } catch { e => fail BadWorld { why: "cannot listen on ${at.text()}: ${e.kind.message()}" } }
+    let problem = ""
+    let ready: Option<(std.sys.Poller, std.sys.Waker, u16)> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let given = std.sys.Net.local_port(fd)?
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable))?
+        let waker = poller.waker(std.sys.Token { raw: ORDERS })?
+        Option.Some((poller, waker, given))
+    } catch { e => {
+        problem = e.kind.message()
+        Option.None
+    } }
+    let .Some((poller, waker, taken)) = ready else {
+        std.sys.Net.close_quiet(move fd)
+        fail BadWorld { why: "cannot watch the socket: ${problem}" }
+    }
+    let orders: std.sync.Channel<Order> = std.sync.Channel.unbounded()
+    // When it is full the thread waits, takes nothing from the network, and clients repeat what gets lost.
+    let news: std.sync.Channel<News> = std.sync.Channel.new(BACKLOG)
+    let kit = PostKit { fd: move fd, poller, orders: orders.with_receiver(|r| r.share()), news: news.sink(), seed }
+    match std.sys.Thread.spawn(move kit, std.sys.Thread.Options { name: .Some("post") }, { move kit => work(move kit) }) {
+        .Ok(thread) => Post { orders: move orders, news: move news, waker, thread: move thread, port: taken }
+        .Err(refusal) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refusal
+            PostKit.drop(move arg)
+            std.sync.Channel.release(move orders)
+            std.sync.Channel.release(move news)
+            std.sys.Waker.release(waker)
+            fail BadWorld { why: "cannot start a thread: ${error}" }
+        }
+    }
+}
+
+priv fn PostKit.drop(move kit: PostKit) needs { std.sys.Net, std.sys.Poll } {
+    let PostKit { fd, poller, orders, news, seed: _ } = move kit
+    // Nothing uses it any more, so it does not matter whether that works.
+    let _ = (try std.sys.Poll.close(mut poller)) is .Ok(_)
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Receiver.release(move orders)
+    std.sync.Sink.release(move news)
+}
+
+/// Gives an order. [[Post.flush]] makes the thread look at it.
+pub fn Post.give(p: Post, move order: Order) { let _ = p.orders.send(order) }
+pub fn Post.flush(p: Post) { p.waker.wake() }
+
+/// The next news, waiting for at most `ns` nanoseconds.
+pub fn Post.next(p: Post, ns: u64) -> Option<News> {
+    if ns == 0 { return if p.news.try_recv() is .Ok(n) { .Some(n) } else { .None } }
+    if p.news.recv_timeout(ns) is .Ok(n) { .Some(n) } else { .None }
+}
+
+/// Says goodbye to all clients and stops.
+pub fn Post.close(move p: Post) {
+    let Post { orders, news, waker, thread, port: _ } = move p
+    std.sync.Channel.close(orders)
+    std.sync.Channel.close(news)
+    waker.wake()
+    std.sys.Thread.join(move thread)
+    std.sys.Waker.release(waker)
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move news)
+}
+
+/// A client with its address.
+priv struct Caller { peer: Peer, address: std.sys.SocketAddr, out: Outbox, leaving: Option<u64>, measured: u64 }
+
+priv struct Desk {
+    callers: Vec<Caller> = []
+    /// Where in that list each number is.
+    index: Map<u16, u64> = Map.new()
+    dice: Pcg
+    second: u64 = 0
+    strangers: u32 = 0
+}
+
+priv fn Desk.add(mut d: Desk, address: std.sys.SocketAddr, now: u64) -> Option<u64> {
+    if now - d.second > 1000 * MS {
+        d.second = now
+        d.strangers = 0
+    }
+    d.strangers += 1
+    if d.strangers > NEW_PEERS { return .None }
+    for _ in 0..100 {
+        let id = d.dice.range(2, 65534).to_u16()
+        if d.index.contains(id) { continue }
+        d.index.insert(id, d.callers.len())
+        let peer = Peer.new(id, now)
+        peer.greet()
+        d.callers.push(Caller { peer, address, out: Outbox {}, leaving: .None, measured: now })
+        return .Some(d.callers.len() - 1)
+    }
+    .None
+}
+
+priv fn Desk.remove(mut d: Desk, i: u64) {
+    let _ = d.index.remove(d.callers[i].peer.id)
+    let _ = d.callers.swap_remove(i) ?? return
+    if i < d.callers.len() { d.index.insert(d.callers[i].peer.id, i) }
+}
+
+priv fn work(move kit: PostKit) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let PostKit { fd, poller, orders, news, seed } = move kit
+    let desk = Desk { dice: Pcg.new(seed) }
+    let events: Vec<std.sys.PollEvent> = []
+    let datagram = std.bytes.Bytes.new()
+    let got: Vec<Vec<u8>> = []
+    let open = true
+    while open {
+        let now = std.sys.Clock.now()
+        let due = now + 1000 * MS
+        for c in desk.callers { due = std.num.min(due, if c.leaving is .Some(_) { now + 10 * MS } else { c.peer.next_due() }) }
+        // Not shorter than a millisecond, or a datagram that is late would keep a processor busy.
+        let wait = if due > now + MS { due - now } else { MS }
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(wait))) is .Err(e) {
+            let _ = news.send(News.Broken { why: "the network stopped working: ${e.kind.message()}" })
+            break
+        }
+        now = std.sys.Clock.now()
+        for _ in 0..1024 {
+            datagram.clear()
+            match try std.sys.Net.recv_from(fd, mut datagram, 65_536) {
+                .Ok(info) => desk.arrived(info.addr, datagram.view_of(), now, mut got, news)
+                .Err(e) => {
+                    if e.kind == .WouldBlock { break }
+                    // Others tell of datagrams that somebody did not want. Those clients time out.
+                }
+            }
+        }
+        loop {
+            match orders.try_recv() {
+                .Ok(order) => desk.obey(order, now)
+                .Err(problem) => {
+                    if problem is .Closed { open = false }
+                    break
+                }
+            }
+        }
+        let i: u64 = 0
+        while i < desk.callers.len() {
+            let alive = desk.callers[i].peer.pump(now, mut desk.callers[i].out)
+            let address = desk.callers[i].address
+            send_all(fd, address, mut desk.callers[i].out)
+            let done = false
+            if desk.callers[i].leaving is .Some(until) { done = now > until || desk.callers[i].peer.is_done() }
+            if done { let _ = throw_to(fd, desk.callers[i].address, farewell()) }
+            if !alive || done {
+                let _ = news.send(News.Left { peer: desk.callers[i].peer.id, silent: !alive })
+                desk.remove(i)
+                continue
+            }
+            if now - desk.callers[i].measured > 1000 * MS {
+                desk.callers[i].measured = now
+                let p: view Peer = desk.callers[i].peer
+                let _ = news.send(News.Measured { peer: p.id, round_trip: (p.round_trip / 1e9).to_f32(), jitter: (p.jitter / 1e9).to_f32() })
+            }
+            i += 1
+        }
+    }
+    for c in desk.callers { let _ = throw_to(fd, c.address, farewell()) }
+    PostKit.drop(PostKit { fd: move fd, poller, orders: move orders, news: move news, seed })
+}
+
+/// Whether the system took the datagram. One that it did not take counts as lost and is repeated later.
+priv fn throw_to(fd: std.os.Fd, address: std.sys.SocketAddr, data: [u8]) -> bool needs { std.sys.Net } { (try std.sys.Net.send_to(fd, address, data)) is .Ok(_) }
+
+priv fn send_all(fd: std.os.Fd, address: std.sys.SocketAddr, mut out: Outbox) needs { std.sys.Net } {
+    if out.ends.is_empty() { return }
+    let from: u64 = 0
+    for end in out.ends {
+        let _ = throw_to(fd, address, out.bytes[from..end])
+        from = end
+    }
+    out.clear()
+}
+
+priv fn Desk.arrived(mut d: Desk, address: std.sys.SocketAddr, data: [u8], now: u64, mut got: Vec<Vec<u8>>, news: std.sync.Sink<News>) {
+    if data.len() < HEAD || std.bytes.load_u32_be(data, 0) != PROTOCOL { return }
+    let id = std.bytes.load_u16_be(data, 4)
+    let lane = data[6].to_u64()
+    if lane >= LANES { return }
+    let i = std.u64.MAX
+    if id == 0 {
+        // Somebody who has no number, or does not know it yet because the answer got lost.
+        for k in 0..d.callers.len() { if d.callers[k].address == address { i = k } }
+        if i == std.u64.MAX {
+            let .Some(k) = d.add(address, now) else { return }
+            i = k
+            let _ = news.send(News.Joined { peer: d.callers[i].peer.id, address: address.ip().text() })
+        } else {
+            if d.callers[i].peer.open { return }
+            d.callers[i].peer.remind(mut d.callers[i].out)
+        }
+    } else {
+        let .Some(k) = d.index.lookup(id) else { return }
+        // Nobody can speak for somebody else.
+        if d.callers[k].address != address { return }
+        i = k
+        d.callers[i].peer.open = true
+    }
+    let peer = d.callers[i].peer.id
+    let standing = d.callers[i].peer.receive(lane, data[HEAD..], now, mut d.callers[i].out, mut got)
+    std.Vec.drain_with(std.mem.take(mut got), { move m => { let _ = news.send(News.Got { peer, data: m }) } })
+    if standing != .Fine {
+        let _ = news.send(News.Left { peer, silent: false })
+        d.remove(i)
+    }
+}
+
+priv fn Desk.obey(mut d: Desk, move order: Order, now: u64) {
+    match order {
+        .Send { to, lane, reliable, data } => for id in to {
+            if d.index.lookup(id) is .Some(i) { d.callers[i].peer.send(lane.to_u64(), reliable, data, mut d.callers[i].out) }
+        }
+        .Drop { peer } => if d.index.lookup(peer) is .Some(i) {
+            if d.callers[i].leaving is .None { d.callers[i].leaving = .Some(now + 3000 * MS) }
+        }
+    }
+}

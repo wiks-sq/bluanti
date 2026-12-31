@@ -1,0 +1,30 @@
+/// The client's side of a login, written from the description of SRP-6a, against the server's.
+namespace bluanti
+
+test "the right password proves itself and a wrong one does not" {
+    let salt: Vec<u8> = [1, 2, 3, 4]
+    let v = verifier_of(b"Singer", b"open sesame", salt)
+    for (password, right) in [("open sesame", true), ("open sesame!", false)] {
+        let n = std.bigint.BigInt.parse_radix(PRIME, 16) ?? std.bigint.BigInt.zero()
+        let g = std.bigint.BigInt.from_u64(2)
+        let a = number(Vec.filled<u8>(32, 77))
+        let half = power(g, a, n)
+        let .Some(l) = Login.begin(b"Singer", salt, v, bytes_of(half), Vec.filled<u8>(32, 99)) else { assert false; return }
+        let b = number(l.half)
+        let u = number(digest([padded(half), padded(b)]))
+        let k = number(digest([padded(n), padded(g)]))
+        let x = secret_of(b"Singer", std.bytes.of_str(password), salt)
+        // (b - k * g^x) ^ (a + u * x), kept above zero.
+        let base = rest(b.add(n.mul(k)).sub(k.mul(power(g, x, n))), n)
+        let key = digest([bytes_of(power(base, a.add(u.mul(x)), n))]).to_vec()
+        assert (proof_of(n, g, b"Singer", salt, half, b, key) == l.proof) == right
+    }
+}
+
+test "a login that would work without a password is refused" {
+    let v = verifier_of(b"x", b"y", [1])
+    assert Login.begin(b"x", [1], v, [], [5]) is .None
+    assert Login.begin(b"x", [1], v, [0, 0], [5]) is .None
+    let n = std.bigint.BigInt.parse_radix(PRIME, 16) ?? std.bigint.BigInt.zero()
+    assert Login.begin(b"x", [1], v, bytes_of(n), [5]) is .None
+}

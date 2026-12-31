@@ -1,0 +1,120 @@
+/// What Lua calls about clients that look at the world. See `viewers.blood`.
+namespace bluanti
+
+/// Runs something on one viewer. Those that are gone are ignored.
+priv fn on_viewer(world: u64, peer: i32, f: |mut Viewer|) {
+    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        if w.audience.place(peer.to_u16()) is .Some(i) { f(mut w.audience.viewers[i]) }
+        true
+    })
+}
+
+/// Hands messages to the post.
+priv fn mail_out(engine: u64, move letters: Vec<Letter>, lane: u8) needs { std.Unsafe } {
+    std.Vec.drain_with(letters, { move l =>
+        let Letter { to, data } = move l
+        give_order(engine, Order.Send { to, lane, reliable: true, data })
+    })
+}
+
+/// A client starts to look at the world, or stops.
+@c_fn("bl_viewer")
+pub fn bl_viewer(world: u64, peer: i32, there: i32) {
+    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        w.audience.viewers.retain { v => v.peer != peer.to_u16() }
+        if there != 0 { w.audience.viewers.push(Viewer { peer: peer.to_u16() }) }
+        true
+    })
+}
+
+priv fn in_short(x: f64) -> i32 { std.num.clamp(x, -32768.0, 32767.0).to_i32() }
+priv fn in_count(x: f64) -> u32 { std.num.clamp(x, 0.0, 65535.0).to_u32() }
+
+/// Settings about sending, in the order of [[Manners]].
+@c_fn("bl_manners")
+pub fn bl_manners(world: u64, values: [f64]) {
+    if values.len() < 12 { return }
+    let m = Manners {
+        most_flying: std.num.max(in_count(values[0]), 1).to_u64(), building_time: values[1].to_f32(), far: in_short(values[2]), far_air: in_short(values[3]), far_dense: in_short(values[4]), far_new: in_short(values[5])
+        hides: values[6] != 0.0, patience: values[7].to_f32(), queue: in_count(values[8]).to_u64(), queue_old: in_count(values[9]), queue_new: in_count(values[10]), users: in_count(values[11]).to_u64()
+    }
+    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        w.audience.manners = m
+        true
+    })
+}
+
+/// Where a client is and looks: feet, eyes, direction, speed, angle of view, angle when zooming, and blocks it can see far.
+@c_fn("bl_viewer_look")
+pub fn bl_viewer_look(world: u64, peer: i32, at: [f32]) {
+    if at.len() < 15 { return }
+    for x in at { if !x.is_finite() { return } }
+    on_viewer(world, peer, |mut v: Viewer| {
+        v.feet = [at[0], at[1], at[2]]
+        v.eye = [at[3], at[4], at[5]]
+        v.facing = [at[6], at[7], at[8]]
+        v.speed = [at[9], at[10], at[11]]
+        v.angle = at[12]
+        v.zoom = at[13]
+        v.range = std.num.clamp(at[14], 0.0, 32767.0).to_i32()
+    })
+}
+
+/// A client says that it got blocks (`what` is 0) or threw them away (1). `data` is a number of blocks in one byte, then
+/// their places. Returns 0 when the message ends early.
+@c_fn("bl_viewer_said")
+pub fn bl_viewer_said(world: u64, peer: i32, what: i32, data: [u8]) -> i32 {
+    let r = Reader {}
+    for _ in 0..r.u8(data) {
+        let p = r.pos(data)
+        if r.failed { return 0 }
+        on_viewer(world, peer, |mut v: Viewer| { if what == 0 { v.got(p) } else { v.lacks(p, .None) } })
+    }
+    1
+}
+
+/// A client may have a wrong idea of a block. With `only_flying` that is so only when the block is on its way.
+@c_fn("bl_viewer_lacks")
+pub fn bl_viewer_lacks(world: u64, peer: i32, x: i32, y: i32, z: i32, only_flying: i32) {
+    let p = Pos.at(x, y, z)
+    on_viewer(world, peer, |mut v: Viewer| { if only_flying == 0 || v.awaits(p) { v.lacks(p, .None) } })
+}
+
+/// A client built something, so other things can wait.
+@c_fn("bl_viewer_built")
+pub fn bl_viewer_built(world: u64, peer: i32) { on_viewer(world, peer, |mut v: Viewer| { v.built = 0.0 }) }
+
+/// Sends blocks to all clients that need some.
+@c_fn("bl_send_blocks")
+pub fn bl_send_blocks(engine: u64, world: u64, dtime: f32) {
+    let letters: Vec<Letter> = []
+    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        w.send_blocks(dtime, mut letters)
+        true
+    })
+    provide { std.Unsafe } { mail_out(engine, letters, 2) }
+}
+
+/// Sends one block to one client. Returns 0 when it is not in memory or the client has it.
+@c_fn("bl_send_block")
+pub fn bl_send_block(engine: u64, world: u64, peer: i32, x: i32, y: i32, z: i32) -> i32 {
+    let letters: Vec<Letter> = []
+    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool { w.send_block(peer.to_u16(), Pos.at(x, y, z), mut letters) })
+    let sent = letters.len()
+    provide { std.Unsafe } { mail_out(engine, letters, 2) }
+    sent.to_i32()
+}
+
+/// Tells clients about changed nodes, and about changed metadata at the places in `meta`, three numbers each.
+@c_fn("bl_tell_edits")
+pub fn bl_tell_edits(engine: u64, world: u64, meta: [i32]) {
+    let letters: Vec<Letter> = []
+    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        w.tell_edits(mut letters)
+        let places: Vec<Pos> = []
+        for i in 0..meta.len() / 3 { places.push(Pos.at(meta[3 * i], meta[3 * i + 1], meta[3 * i + 2])) }
+        w.tell_meta(places, mut letters)
+        true
+    })
+    provide { std.Unsafe } { mail_out(engine, letters, 0) }
+}

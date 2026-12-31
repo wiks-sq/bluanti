@@ -18,16 +18,16 @@ pub struct Active {
 priv const RESAVE: u32 = 60
 
 @inline
-priv fn key(p: Pos) -> u64 { ((p.x + 32768).to_u64() << 32) | ((p.y + 32768).to_u64() << 16) | (p.z + 32768).to_u64() }
+pub fn place_key(p: Pos) -> u64 { ((p.x + 32768).to_u64() << 32) | ((p.y + 32768).to_u64() << 16) | (p.z + 32768).to_u64() }
 
 /// Where `p` is in an ordered list, or where it belongs.
 priv fn place_in(list: [Pos], p: Pos) -> (u64, bool) {
     let lo: u64 = 0
     let hi = list.len()
-    let k = key(p)
+    let k = place_key(p)
     while lo < hi {
         let mid = (lo + hi) / 2
-        if key(list[mid]) < k { lo = mid + 1 } else { hi = mid }
+        if place_key(list[mid]) < k { lo = mid + 1 } else { hi = mid }
     }
     (lo, lo < list.len() && list[lo] == p)
 }
@@ -54,7 +54,7 @@ priv fn without(a: [Pos], b: [Pos]) -> Vec<Pos> {
     let out: Vec<Pos> = []
     let j: u64 = 0
     for p in a {
-        while j < b.len() && key(b[j]) < key(p) { j += 1 }
+        while j < b.len() && place_key(b[j]) < place_key(p) { j += 1 }
         if j == b.len() || b[j] != p { out.push(p) }
     }
     out
@@ -63,12 +63,12 @@ priv fn without(a: [Pos], b: [Pos]) -> Vec<Pos> {
 /// Works out anew which blocks are awake, with `range` blocks around each of the players' blocks.
 pub fn Active.update(mut a: Active, players: [Pos], range: i32) {
     let keys: Vec<u64> = []
-    for p in a.forced { keys.push(key(p)) }
+    for p in a.forced { keys.push(place_key(p)) }
     for p in players {
         for dx in -range..range + 1 { for dy in -range..range + 1 { for dz in -range..range + 1 {
             let q = Pos.at(p.x + dx, p.y + dy, p.z + dz)
             // Luanti rounds the distance down.
-            if dx * dx + dy * dy + dz * dz < (range + 1) * (range + 1) && !beyond(q, 32767) { keys.push(key(q)) }
+            if dx * dx + dy * dy + dz * dz < (range + 1) * (range + 1) && !beyond(q, 32767) { keys.push(place_key(q)) }
         } } }
     }
     keys.sort()

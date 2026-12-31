@@ -1,0 +1,110 @@
+/// SQLite for the engine's Lua side: accounts, players and what mods store. Mods never get here.
+namespace bluanti
+
+/// An open database file.
+pub linear struct Store { priv db: bsqlite.Database, priv path: str }
+
+priv fn Store.open(path: str, schema: str) -> Store needs { std.sys.Fs } fails { BadWorld } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail BadWorld { why: "${path}: cannot open: ${e}" } }
+    try { let _ = db.exec(schema)? } catch { e => {
+        bsqlite.Database.close(move db)
+        fail BadWorld { why: "${path}: cannot create the tables: ${e}" }
+    } }
+    Store { db, path: path.clone() }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db, path: _ } = move s
+    bsqlite.Database.close(move db)
+}
+
+/// Values between Lua and SQL: a letter for the kind, the length in 32 bits, and the value as text.
+priv fn read_values(data: [u8]) -> Vec<bsqlite.OwnedVal> fails { BadWorld } {
+    let out: Vec<bsqlite.OwnedVal> = []
+    let at: u64 = 0
+    while at < data.len() {
+        if data.len() - at < 5 { fail BadWorld { why: "a value is cut off" } }
+        let n = std.bytes.load_u32_le(data, at + 1).to_u64()
+        if data.len() - at - 5 < n { fail BadWorld { why: "a value is cut off" } }
+        let bytes = data[at + 5..at + 5 + n]
+        out.push(match data[at] {
+            105 => bsqlite.OwnedVal.Int(std.num.parse_i64(std.text.from_utf8_lossy(bytes)) ?? fail BadWorld { why: "a value is not a whole number" })
+            102 => bsqlite.OwnedVal.Real(std.num.parse_f64(std.text.from_utf8_lossy(bytes)) ?? fail BadWorld { why: "a value is not a number" })
+            116 => bsqlite.OwnedVal.Text(bytes.to_vec())
+            _ => bsqlite.OwnedVal.blob(bytes)
+        })
+        at += 5 + n
+    }
+    out
+}
+
+priv fn push_value(mut out: Vec<u8>, kind: u8, bytes: [u8]) {
+    out.push_byte(kind)
+    push_number(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn Store.run(mut s: Store, sql: str, values: [u8]) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs } fails { BadWorld } {
+    let args = read_values(values)?
+    let out: Vec<u8> = []
+    try {
+        s.db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+        if sql.starts_with("SELECT") {
+            let rows = s.db.query_params(sql, args)?
+            for row in rows.rows { for v in row.vals { match v {
+                .Null => push_value(mut out, 110, [])
+                .Int(n) => push_value(mut out, 105, std.bytes.of_str("${n}"))
+                .Real(x) => push_value(mut out, 102, std.bytes.of_str("${x}"))
+                .Text(t) => push_value(mut out, 116, t)
+                .Blob(b) => push_value(mut out, 98, b)
+            } } }
+        } else if args.is_empty() {
+            let _ = s.db.exec(sql)?
+        } else {
+            push_value(mut out, 105, std.bytes.of_str("${s.db.exec_params(sql, args)?}"))
+        }
+    } catch { e => fail BadWorld { why: "${s.path}: ${e}" } }
+    out
+}
+
+/// Opens a file, creating it with `schema` when it does not exist. 0 when that fails, with the reason in the mailbox.
+@c_fn("bl_sql_open")
+pub fn bl_sql_open(engine: u64, path: [u8], schema: [u8]) -> u64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Engine, u64>(engine, |mut e: Engine| -> u64 {
+            match try Store.open(std.text.from_utf8_lossy(path), std.text.from_utf8_lossy(schema)) {
+                .Ok(store) => match std.hot.try_box_new<Store>(move store) {
+                    .Ok(handle) => {
+                        e.stores.push(handle)
+                        handle
+                    }
+                    .Err(store) => {
+                        Store.close(move store)
+                        0
+                    }
+                }
+                .Err(problem) => {
+                    e.say(problem.why)
+                    0
+                }
+            }
+        }) ?? 0
+    }
+}
+
+/// Runs one statement and leaves its rows in the mailbox. -1 when it fails, with the reason there.
+@c_fn("bl_sql")
+pub fn bl_sql(engine: u64, store: u64, statement: [u8], values: [u8]) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs, std.sys.Clock.Live } {
+        let s = std.hot.box_take<Store>(store)
+        let (fine, out) = match try s.run(std.text.from_utf8_lossy(statement), values) {
+            .Ok(out) => (true, out)
+            .Err(problem) => (false, std.bytes.of_str(problem.why))
+        }
+        std.hot.box_put<Store>(store, move s)
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            let n = e.answer(out)
+            if fine { n } else { -1 }
+        }) ?? -1
+    }
+}

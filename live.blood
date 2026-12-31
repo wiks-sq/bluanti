@@ -1,7 +1,7 @@
 /// The running world: blocks in memory, blocks on disk, and the generator for places nobody has been to.
 namespace bluanti
 
-/// A block that something waits for. Lua knows the request by its ticket.
+/// A block that something waits for. Lua knows the request by its ticket; [[FOR_VIEWERS]] stands for clients.
 @derive(Copy)
 pub struct Wanted { pub at: Pos, pub ticket: i32 }
 
@@ -12,7 +12,9 @@ pub struct Live {
     /// Places that are known to have no block on disk, because asking for each one takes longer than anything else about
     /// a chunk that nobody has been to.
     priv blanks: Blanks
-    priv packer: Packer
+    pub packer: Packer
+    /// The clients that look at this world.
+    pub audience: Audience = Audience {}
     pub world: World
     pub makers: Vec<Maker>
     priv day: Relight
@@ -117,7 +119,7 @@ fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     }
     let slot = w.map.insert(p, move b)
     w.day.joined(mut w.map, w.world.nodes, slot)
-    w.note_changes()
+    w.note_changes(true)
     // It is as new as its copy on disk.
     w.map.blocks[slot.to_u64()].dirty = false
     slot
@@ -129,22 +131,24 @@ pub fn Live.fetch_or_make(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     if slot != NOWHERE { slot } else { w.map.insert(p, Block.blank()) }
 }
 
-/// Counts the blocks whose light changed as changed.
-priv fn Live.note_changes(mut w: Live) {
+/// Counts the blocks whose light changed as changed. `can_wait` when clients may get them a little later.
+priv fn Live.note_changes(mut w: Live, can_wait: bool) {
     for list in [std.mem.take(mut w.day.touched), std.mem.take(mut w.night.touched)] {
         for slot in list {
             w.map.blocks[slot.to_u64()].touched = false
             w.map.blocks[slot.to_u64()].edition += 1
+            w.outdate(w.map.places[slot.to_u64()], can_wait)
         }
     }
 }
 
-/// Replaces a node and corrects the light around it. False when its block is not in memory.
-pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8) -> bool {
+/// Replaces a node and corrects the light around it. False when its block is not in memory. `kind` says what clients hear.
+pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8, kind: i32) -> bool {
     let slot = w.map.find(block_of(p))
     if slot == NOWHERE { return false }
     // Luanti says that this worked, but leaves the node as it is.
     if id == IGNORE { return true }
+    w.audience.edit(p, kind, id, param1, param2)
     let i = within(p)
     let s = slot.to_u64()
     let old = w.world.nodes.optics[w.map.blocks[s].ids[i].to_u64()]
@@ -159,7 +163,11 @@ pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8) -> bo
     } else {
         w.map.blocks[s].light[i] = if new & CLEAR != 0 { 0 } else { param1 }
         w.day.replaced(mut w.map, w.world.nodes, slot, i, light, old)
-        w.note_changes()
+        for slot in std.mem.take(mut w.day.touched) {
+            w.map.blocks[slot.to_u64()].touched = false
+            w.map.blocks[slot.to_u64()].edition += 1
+            w.audience.edited_too(w.map.places[slot.to_u64()])
+        }
     }
     for d in [Pos.at(0, 1, 0), Pos.at(0, 0, 1), Pos.at(1, 0, 0), Pos.at(0, 0, -1), Pos.at(-1, 0, 0), Pos.at(0, -1, 0), Pos {}] {
         let q = p.plus(d)
@@ -195,7 +203,7 @@ pub fn Live.repair(mut w: Live, lo: Pos, hi: Pos) -> bool needs { std.sys.Fs } {
         }
         let _ = w.fetch(p.plus(AROUND[1]))
         repair_light(mut w.day, mut w.night, mut w.map, w.world.nodes, slot)
-        w.note_changes()
+        w.note_changes(false)
     } } }
     all
 }
@@ -259,11 +267,12 @@ pub fn Live.copy_in(mut w: Live, area: Box3, ids: [u16], mut light: [u8], param2
         }
         w.map.blocks[s].dirty = true
         w.map.blocks[s].edition += 1
+        w.outdate(p, false)
     } } }
     if relight {
         w.day.finish(mut w.map, w.world.nodes, 0, lo, hi)
         w.night.finish(mut w.map, w.world.nodes, 4, lo, hi)
-        w.note_changes()
+        w.note_changes(false)
     }
 }
 
@@ -301,7 +310,7 @@ pub fn Live.save(mut w: Live, all: bool) needs { std.sys.Fs, std.tasks.Tasks } f
 priv fn Live.pack_all(mut w: Live, slots: [u32]) -> Vec<(Pos, Vec<u8>)> needs { std.tasks.Tasks } {
     let out: Vec<(Pos, Vec<u8>)> = []
     if slots.len() <= 2 * PORTION {
-        for slot in slots { out.push((w.map.places[slot.to_u64()], w.packer.pack(w.map.blocks[slot.to_u64()], .Some(w.world.nodes)))) }
+        for slot in slots { out.push((w.map.places[slot.to_u64()], w.packer.pack(w.map.blocks[slot.to_u64()], w.world.nodes))) }
         return out
     }
     let portions: Vec<u64> = []
@@ -311,7 +320,7 @@ priv fn Live.pack_all(mut w: Live, slots: [u32]) -> Vec<(Pos, Vec<u8>)> needs { 
     let packed = std.tasks.par_map_dynamic(portions, 1, { from =>
         let p = Packer.new()
         let part: Vec<(Pos, Vec<u8>)> = []
-        for i in from..std.num.min(from + PORTION, slots.len()) { part.push((map.places[slots[i].to_u64()], p.pack(map.blocks[slots[i].to_u64()], .Some(nodes)))) }
+        for i in from..std.num.min(from + PORTION, slots.len()) { part.push((map.places[slots[i].to_u64()], p.pack(map.blocks[slots[i].to_u64()], nodes))) }
         part
     })
     std.Vec.drain_with(packed, { move part => out.append_move(part) })
@@ -347,6 +356,7 @@ pub fn Live.delete(mut w: Live, p: Pos) -> bool needs { std.sys.Fs } {
     }
     let slot = w.map.find(p)
     if slot != NOWHERE { let _ = w.map.take(slot) }
+    w.outdate(p, false)
     true
 }
 

@@ -42,7 +42,7 @@ BL(int32_t, bl_noise_map, (const float *, size_t, int32_t, int32_t, int32_t, int
 BL(uint64_t, bl_world_open, (uint64_t, int32_t))
 BL(int32_t, bl_world_seed, (uint64_t))
 BL(int32_t, bl_fetch, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t))
-BL(int32_t, bl_set_node, (uint64_t, int32_t, int32_t, int32_t, uint16_t, uint8_t, uint8_t))
+BL(int32_t, bl_set_node, (uint64_t, int32_t, int32_t, int32_t, uint16_t, uint8_t, uint8_t, int32_t))
 BL(int32_t, bl_repair_light, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t))
 BL(int32_t, bl_sunlight, (uint64_t, int32_t, int32_t, int32_t))
 BL(void, bl_copy_out, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint16_t *, size_t, uint8_t *, size_t, uint8_t *, size_t, uint8_t *, size_t))
@@ -103,3 +103,22 @@ BL(int32_t, bl_grow_tree, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t
 BL(int32_t, bl_strew, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint16_t *, size_t, uint8_t *, size_t, uint8_t *, size_t))
 BL(int32_t, bl_climate, (uint64_t, int32_t, int32_t, int32_t, float *, size_t))
 BL(int32_t, bl_spawn_level, (uint64_t, int32_t, int32_t))
+
+/* Clients: logging in, databases, sending. */
+BL(int64_t, bl_srp_begin, (uint64_t, const char *, size_t, const char *, size_t, const char *, size_t, const char *, size_t))
+BL(int64_t, bl_srp_verifier, (uint64_t, const char *, size_t, const char *, size_t, const char *, size_t))
+BL(uint64_t, bl_sql_open, (uint64_t, const char *, size_t, const char *, size_t))
+BL(int64_t, bl_sql, (uint64_t, uint64_t, const char *, size_t, const char *, size_t))
+BL(void, bl_send, (uint64_t, const uint16_t *, size_t, int32_t, int32_t, const uint8_t *, size_t))
+BL(void, bl_drop, (uint64_t, int32_t))
+
+/* What clients see of the map. */
+BL(void, bl_viewer, (uint64_t, int32_t, int32_t))
+BL(void, bl_manners, (uint64_t, const double *, size_t))
+BL(void, bl_viewer_look, (uint64_t, int32_t, const float *, size_t))
+BL(int32_t, bl_viewer_said, (uint64_t, int32_t, int32_t, const uint8_t *, size_t))
+BL(void, bl_viewer_lacks, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t))
+BL(void, bl_viewer_built, (uint64_t, int32_t))
+BL(void, bl_send_blocks, (uint64_t, uint64_t, float))
+BL(int32_t, bl_send_block, (uint64_t, uint64_t, int32_t, int32_t, int32_t, int32_t))
+BL(void, bl_tell_edits, (uint64_t, uint64_t, const int32_t *, size_t))

@@ -3,7 +3,7 @@ namespace bluanti
 
 priv const USAGE: str = "usage: bluanti parity WORLD_DIR SEED\n       bluanti speed WORLD_DIR SEED ROUNDS\n       bluanti crowd WORLD_DIR SEED SIDE THREADS...\n       bluanti resave WORLD_DIR\n       bluanti serve GAME_DIR WORLD_DIR SHARE_DIR [CONFIG_FILE]"
 
-pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Threads } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Threads } {
     let args = std.os.args()
     try {
         if args.len() == 3 && args[0] == "parity" { return run_parity(args[1], args[2])? }
@@ -11,7 +11,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
         if args.len() >= 5 && args[0] == "crowd" { return provide { std.Unsafe, LuaGate } { run_crowd(args[1], args[2], (std.num.parse_i64(args[3]) ?? 4).to_i32(), args[4..])? } }
         if args.len() >= 4 && args[0] == "serve" {
             let paths = Paths { share: args[3].clone(), user: "${args[2]}/user", world: args[2].clone() }
-            return provide { std.Unsafe, LuaGate, LuaVm } { serve(args[1], paths, if args.len() > 4 { args[4].clone() } else { "" })? }
+            return provide { std.Unsafe, LuaGate, LuaVm, StopSignals } { serve(args[1], paths, if args.len() > 4 { args[4].clone() } else { "" })? }
         }
         if args.len() == 2 && args[0] == "resave" { return run_resave(args[1])? }
     } catch {
@@ -74,7 +74,7 @@ priv fn run_resave(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
 }
 
 /// Loads a game and its mods and runs the world until something asks to stop.
-priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { BadWorld } {
+priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGate, LuaVm, StopSignals, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { BadWorld } {
     try {
         let game = Game.open(game_dir)?
         let own = if config == "" { Settings.new() } else { Settings.read(config)? }
@@ -83,6 +83,7 @@ priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGa
             map: Settings.new(), map_defaults: Settings.new()
         }
         std.sys.Fs.make_dir_all(paths.world)?
+        begin_world(settings, game, paths.world)?
         settings.map = read_map_settings(settings, Settings.read("${paths.share}/map_defaults.conf")?, paths.world)?
         let missing: Vec<str> = []
         let folders: Vec<str> = ["${paths.share}/mods"]
@@ -90,27 +91,44 @@ priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGa
         let mods = world_mods(game, paths.world, folders, mut missing)?
         for name in missing { say_log(1, "The mod ${name} is turned on in world.mt but not installed") }
         let level = log_level(settings.get("debug_log_level"))
+        let pace = (settings.float("dedicated_server_step").min(10.0).max(0.001) * 1e9).to_u64()
         let engine = Engine { config: settings, paths, game, mods, log_level: level, commons: std.hot.box_new_shared<Commons>(Commons {}) }
         let started = std.sys.Clock.now()
         let lua = Lua.start(engine)?
         say_log(3, "loaded in ${(std.sys.Clock.now() - started) / 1_000_000} ms")
         let stopped: Option<LuaError> = try {
             let world = std.hot.try_with_box_mut<Engine, u64>(lua.engine, |mut e: Engine| -> u64 { e.live }) ?? 0
+            let (post, port) = match std.hot.try_with_box_mut<Engine, (u64, Result<u16, BadWorld>)>(lua.engine, |mut e: Engine| -> (u64, Result<u16, BadWorld>) {
+                let port = try open_post(mut e)
+                (e.post, port)
+            }) {
+                .Some((post, .Ok(port))) => (post, port)
+                .Some((_, .Err(problem))) => fail LuaError { text: problem.why }
+                .None => fail LuaError { text: "the engine is gone" }
+            }
+            say_log(3, "listening on port ${port}")
+            StopSignals.watch()
             let saved = std.sys.Clock.now()
-            while lua.event(1, 0.09, 0.0, [])? == 0 {
-                let woke = std.sys.Clock.now()
-                provide_blocks(lua, world, woke + 80_000_000)?
-                if std.sys.Clock.now() - saved > SAVE_EVERY {
+            // Seconds that the last step took with all that came after it. The first one starts at once.
+            let took: f64 = 0.0
+            loop {
+                let begun = std.sys.Clock.now()
+                if lua.event(1, took, 0.0, [])? != 0 { break }
+                if begun - saved > SAVE_EVERY {
                     let _ = lua.event(5, 0.0, 0.0, [])?
-                    saved = std.sys.Clock.now()
+                    saved = begun
                 }
                 let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
                     w.rest()
                     true
                 })
-                if take_trouble(world) is .Some(why) { fail LuaError { text: why } }
-                let spent = (std.sys.Clock.now() - woke) / 1_000_000
-                if spent < 90 { std.sys.Clock.sleep(std.time.millis((90 - spent).to_i64())) }
+                flush_post(post)
+                attend(lua, world, post, begun + pace)?
+                if StopSignals.came() != 0 {
+                    say_log(3, "asked to stop")
+                    break
+                }
+                took = (std.sys.Clock.now() - begun).to_f64() / 1e9
             }
             // As in Luanti, the generator stops before mods hear of the end.
             let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
@@ -132,29 +150,96 @@ priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGa
     }
 }
 
+/// Writes `world.mt` for a new world, as Luanti does.
+priv fn begin_world(c: Config, game: Game, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/world.mt"
+    let conf = Settings.read(path)?
+    if !conf.sorted_names().is_empty() { return }
+    let _ = conf.set("world_name", std.path.file_name(dir) ?? dir)
+    let _ = conf.set("gameid", game.id)
+    for name in ["backend", "player_backend", "auth_backend", "mod_storage_backend"] { let _ = conf.set(name, "sqlite3") }
+    for name in ["creative_mode", "enable_damage"] { let _ = conf.set(name, if is_yes(c.get(name)) { "true" } else { "false" }) }
+    conf.write(path)?
+}
+
+/// Signals that ask the server to stop. See `native/lua.c`.
+pub extern service StopSignals {
+    fn watch() = "lu_watch_signals"
+    fn came() -> i32 = "lu_stop_signal"
+}
+
+/// Hears clients and looks after wanted blocks until the next step is due.
+priv fn attend(lua: Lua, world: u64, post: u64, until: u64) needs { LuaGate, LuaVm, StopSignals, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Threads } fails { LuaError } {
+    loop {
+        hear(lua, post)?
+        let state = provide_block(lua, world)?
+        if take_trouble(world) is .Some(why) { fail LuaError { text: why } }
+        let now = std.sys.Clock.now()
+        if now >= until || StopSignals.came() != 0 { return }
+        match state {
+            .News => {}
+            // Clients should not wait for long while the generator works.
+            .Busy => { let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+                w.wait_for_crew(std.num.min(until - now, CREW_NAP))
+                true
+            }) }
+            .Idle => { if next_news(post, std.num.min(until - now, LONGEST_NAP)) is .Some(n) {
+                tell(lua, n)?
+                flush_post(post)
+            } }
+        }
+    }
+}
+priv const CREW_NAP: u64 = 1_000_000
+/// The server looks this often whether it has to stop.
+priv const LONGEST_NAP: u64 = 100_000_000
+/// More messages than this at a time must not keep the world waiting.
+priv const EARFUL: u64 = 10_000
+
+/// Tells Lua what clients sent already.
+priv fn hear(lua: Lua, post: u64) needs { LuaVm, std.Unsafe } fails { LuaError } {
+    let heard: u64 = 0
+    while heard < EARFUL {
+        let .Some(n) = next_news(post, 0) else { break }
+        tell(lua, n)?
+        heard += 1
+    }
+    if heard > 0 { flush_post(post) }
+}
+
+priv fn tell(lua: Lua, n: News) needs { LuaVm, std.Unsafe } fails { LuaError } {
+    let _ = match n {
+        .Joined { peer, address } => lua.event(6, peer.to_f64(), 0.0, std.bytes.of_str(address))?
+        .Got { peer, data } => lua.event(7, peer.to_f64(), 0.0, data)?
+        .Left { peer, silent } => lua.event(8, peer.to_f64(), if silent { 1.0 } else { 0.0 }, [])?
+        .Measured { peer, round_trip, jitter } => {
+            let more: Vec<u8> = []
+            push_number(mut more, jitter.to_bits().to_u64())
+            lua.event(9, peer.to_f64(), round_trip.to_f64(), more)?
+        }
+        .Broken { why } => fail LuaError { text: why.clone() }
+    }
+}
+
 /// Nanoseconds between two saves, as in Luanti.
 priv const SAVE_EVERY: u64 = 5_300_000_000
 
-/// Loads and generates wanted blocks until none are left or the time is up, and tells Lua.
-priv fn provide_blocks(lua: Lua, world: u64, until: u64) needs { LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Threads } fails { LuaError } {
-    let news: Vec<u8> = []
-    loop {
-        let now = std.sys.Clock.now()
-        if now >= until { return }
-        match work_on_wanted(world) {
-            .Idle => return
-            .Busy => { let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
-                w.wait_for_crew(until - now)
-                true
-            }) }
-            .News { made, answer } => {
-                if made { let _ = lua.event(3, 0.0, 0.0, [])? }
-                if answer is .Some((wanted, how)) {
-                    for n in [wanted.ticket, how, wanted.at.x, wanted.at.y, wanted.at.z] { push_number(mut news, n.cast_unsigned().to_u64()) }
-                    let _ = lua.event(4, 0.0, 0.0, news)?
-                    news.clear()
-                }
+@derive(Copy)
+priv enum Labour { Idle, Busy, News }
+
+/// Goes on with loading and generating wanted blocks, and tells Lua about one that is ready.
+priv fn provide_block(lua: Lua, world: u64) -> Labour needs { LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads } fails { LuaError } {
+    match work_on_wanted(world) {
+        .Idle => .Idle
+        .Busy => .Busy
+        .News { made, answer } => {
+            if made { let _ = lua.event(3, 0.0, 0.0, [])? }
+            if answer is .Some((wanted, how)) {
+                let news: Vec<u8> = []
+                for n in [wanted.ticket, how, wanted.at.x, wanted.at.y, wanted.at.z] { push_number(mut news, n.cast_unsigned().to_u64()) }
+                let _ = lua.event(4, 0.0, 0.0, news)?
             }
+            .News
         }
     }
 }

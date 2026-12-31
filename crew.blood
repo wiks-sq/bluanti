@@ -192,6 +192,7 @@ priv fn Live.take_over(mut w: Live, mut m: Maker, lo: Pos) needs { std.sys.Fs } 
         let s = slot.to_u64()
         w.map.blocks[s].dirty = true
         w.map.blocks[s].edition += 1
+        w.outdate(p, false)
         if x >= lo.x && x <= last.x && y >= lo.y && y <= last.y && z >= lo.z && z <= last.z {
             w.map.blocks[s].generated = true
             w.map.blocks[s].stamp = w.game_time
@@ -218,8 +219,10 @@ priv fn Live.look_ahead(mut w: Live, mut crew: Crew) needs { std.sys.Fs } {
     let left: u64 = 1024
     while crew.ahead.len() < VIEW * crew.busy.len() && w.planned < w.wanted.len() && left > 0 {
         let p = w.wanted[w.planned].at
+        let old = w.wanted[w.planned].ticket == FOR_VIEWERS && !w.audience.may_make(p)
         w.planned += 1
         left -= 1
+        if old { continue }
         let lo = w.chunk_of(p)
         if !crew.plans(lo) && w.at_hand(p) is .None { crew.ahead.push(lo) }
     }
@@ -328,9 +331,15 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { std.s
     let next: Option<Wanted> = .None
     if w.next_wanted < w.wanted.len() {
         let first = w.wanted[w.next_wanted]
-        if w.at_hand(first.at) is .Some(how) {
+        let viewers = first.ticket == FOR_VIEWERS
+        let there = w.at_hand(first.at)
+        if there is .None && viewers && !w.audience.may_make(first.at) { there = .Some(EMERGE_CANCELLED) }
+        if there is .Some(how) {
             w.next_wanted += 1
-            return .News { made: false, answer: .Some((first, how)) }
+            if !viewers { return .News { made: false, answer: .Some((first, how)) } }
+            w.audience.served(first.at)
+            if how != EMERGE_CANCELLED { w.outdate(first.at, false) }
+            return .News { made: false, answer: .None }
         }
         next = .Some(first)
         let lo = w.chunk_of(first.at)
@@ -352,7 +361,8 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { std.s
     if !down { return .Busy }
     if next is .Some(first) && w.chunk_of(first.at) == lo {
         w.next_wanted += 1
-        return .News { made: true, answer: .Some((first, EMERGE_GENERATED)) }
+        if first.ticket != FOR_VIEWERS { return .News { made: true, answer: .Some((first, EMERGE_GENERATED)) } }
+        w.audience.served(first.at)
     }
     .News { made: true, answer: .None }
 }

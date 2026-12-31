@@ -189,9 +189,8 @@ end
 
 -- Changing nodes -----------------------------------------------------------------------------------------------------
 
--- The callback of a node, looked up when it is needed because mods may replace it.
-local function callback(id, what)
-	local name = core.get_name_from_content_id(id)
+-- The callback of an item, looked up when it is needed because mods may replace it.
+local function item_callback(name, what)
 	local def = core.registered_items[name]
 	if type(def) ~= "table" then
 		E.log(1, 'Item "' .. name .. '" not defined')
@@ -201,16 +200,20 @@ local function callback(id, what)
 	if type(f) == "function" then return f end
 	if f ~= nil then E.log(1, ('Item "%s" callback "%s" is not a function'):format(name, what)) end
 end
+E.item_callback = item_callback
+local function callback(id, what) return item_callback(core.get_name_from_content_id(id), what) end
 E.node_callback = callback
 
-local function set_node(x, y, z, id, param1, param2)
+-- What clients hear about a changed node. See viewers.blood.
+local ADDED, SWAPPED, REMOVED = 0, 1, 2
+local function set_node(x, y, z, id, param1, param2, kind)
 	local old, old1, old2 = node_at(x, y, z)
 	local has = hooks[old]
 	if has ~= 0 and band(has, ON_DESTRUCT) ~= 0 then
 		local f = callback(old, "on_destruct")
 		if f then f(E.push_vector(x, y, z)) end
 	end
-	if E.bl_set_node(world, x, y, z, id, param1, param2) == 0 then return false end
+	if E.bl_set_node(world, x, y, z, id, param1, param2, kind or ADDED) == 0 then return false end
 	E.forget_meta(x, y, z)
 	if has ~= 0 and band(has, AFTER_DESTRUCT) ~= 0 then
 		local f = callback(old, "after_destruct")
@@ -260,13 +263,13 @@ function core.remove_node(pos)
 	-- Air has no constructor, whatever a mod may say.
 	local has = hooks[AIR]
 	hooks[AIR] = band(has, 3)
-	local ok, result = pcall(set_node, x, y, z, AIR, 0, 0)
+	local ok, result = pcall(set_node, x, y, z, AIR, 0, 0, REMOVED)
 	hooks[AIR] = has
 	if not ok then error(result, 0) end
 	return result
 end
 
-local function swap_node(x, y, z, id, param1, param2) return E.bl_set_node(world, x, y, z, id, param1, param2) ~= 0 end
+local function swap_node(x, y, z, id, param1, param2) return E.bl_set_node(world, x, y, z, id, param1, param2, SWAPPED) ~= 0 end
 E.swap_node = swap_node
 function core.swap_node(pos, node)
 	if not world then return end
@@ -440,6 +443,8 @@ end
 function E.set_time(time)
 	if clock.time > time then clock.days = clock.days + 1 end
 	clock.time, clock.fraction = time, f32(time / 24000)
+	-- Clients hear of it at once.
+	E.time_due = 0
 end
 function core.set_timeofday(fraction)
 	if not world then return end
@@ -740,6 +745,10 @@ function core.load_area(pos1, pos2)
 	end
 	E.bl_fetch(world, block(x1), block(y1), block(z1), block(x2), block(y2), block(z2))
 end
+-- Makes a block ready that was saved before.
+local load_area = core.load_area
+function E.emerge_block(x, y, z) load_area(E.push_vector(x, y, z)) end
+
 function core.fix_light(pos1, pos2)
 	if not world then return end
 	local x1, y1, z1 = node_pos(pos1)
@@ -841,6 +850,8 @@ end
 -- Hands everything Lua knows to the engine and has it saved.
 function E.save_world(all)
 	E.flush_metadata()
+	E.save_storage()
+	E.save_players()
 	local function put(name, value)
 		if state[name] == nil then state_order[#state_order + 1] = name end
 		state[name] = value
@@ -883,4 +894,5 @@ function E.open_world()
 	load_state()
 	E.open_objects(world)
 	E.open_environment(world)
+	E.open_viewers(world)
 end

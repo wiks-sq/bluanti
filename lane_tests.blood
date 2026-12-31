@@ -1,0 +1,111 @@
+/// Two ends of the transport talking to each other through a network that loses, repeats and mixes up datagrams.
+namespace bluanti
+
+priv struct Far { peer: Peer, got: Vec<Vec<u8>> = [] }
+
+/// Hands the datagrams in `out` to the other side. The dice decide which get lost, come twice or late.
+priv fn carry(mut out: Outbox, mut to: Far, mut late: Vec<Vec<u8>>, mut dice: Pcg, loss: i32, now: u64) -> Outbox {
+    let back = Outbox {}
+    let arrive: Vec<Vec<u8>> = std.mem.take(mut late)
+    let from: u64 = 0
+    for end in out.ends {
+        let d = out.bytes[from..end].to_vec()
+        from = end
+        assert d.len() <= DATAGRAM
+        assert std.bytes.load_u32_be(d, 0) == PROTOCOL
+        let luck = dice.range(0, 99)
+        if luck < loss { continue }
+        if luck < 2 * loss { late.push(d) } else {
+            if luck < 3 * loss { arrive.push(d.clone()) }
+            arrive.push(d)
+        }
+    }
+    out.clear()
+    for d in arrive {
+        let standing = to.peer.receive(d[6].to_u64(), d[HEAD..], now, mut back, mut to.got)
+        assert standing == .Fine
+    }
+    back
+}
+
+priv fn message(i: u64, size: u64) -> Vec<u8> {
+    let m: Vec<u8> = []
+    for k in 0..size { m.push_byte(((i * 31 + k * 7 + k / 251) & 0xff).to_u8()) }
+    m
+}
+
+priv fn talk(loss: i32) {
+    let dice = Pcg.new(7)
+    let a = Far { peer: Peer.new(2, 0) }
+    let b = Far { peer: Peer.new(1, 0) }
+    a.peer.open = true
+    b.peer.open = true
+    let to_b = Outbox {}
+    let to_a = Outbox {}
+    let sizes: [u64; 7] = [1, 501, 502, 503, 5000, 70_000, 300_000]
+    for i in 0..sizes.len() { a.peer.send(1, true, message(i, sizes[i]), mut to_b) }
+    let late_a: Vec<Vec<u8>> = []
+    let late_b: Vec<Vec<u8>> = []
+    let now: u64 = MS
+    let rounds: u64 = 0
+    while b.got.len() < sizes.len() || !a.peer.is_done() {
+        rounds += 1
+        assert rounds < 20_000
+        now += 5 * MS
+        assert a.peer.pump(now, mut to_b)
+        assert b.peer.pump(now, mut to_a)
+        let answers = carry(mut to_b, mut b, mut late_b, mut dice, loss, now)
+        to_a.bytes.push_bytes(answers.bytes)
+        let had = if to_a.ends.is_empty() { 0 } else { to_a.ends[to_a.ends.len() - 1] }
+        for e in answers.ends { to_a.ends.push(had + e) }
+        to_b = carry(mut to_a, mut a, mut late_a, mut dice, loss, now)
+    }
+    assert b.got.len() == sizes.len()
+    for i in 0..sizes.len() { assert b.got[i] == message(i, sizes[i]) }
+    assert b.peer.held == 0
+}
+
+test "messages arrive whole and in order" { talk(0) }
+test "also when the network loses, repeats and delays datagrams" { talk(8) }
+
+test "an unreliable message needs no answer" {
+    let a = Peer.new(2, 0)
+    let b = Far { peer: Peer.new(1, 0) }
+    let out = Outbox {}
+    a.send(0, false, message(3, 1200), mut out)
+    assert out.ends.len() == 3
+    let dice = Pcg.new(1)
+    let late: Vec<Vec<u8>> = []
+    let back = carry(mut out, mut b, mut late, mut dice, 0, 1)
+    assert back.ends.is_empty()
+    assert b.got.len() == 1 && b.got[0] == message(3, 1200)
+}
+
+test "nonsense does no harm" {
+    let p = Peer.new(5, 0)
+    let out = Outbox {}
+    let got: Vec<Vec<u8>> = []
+    let dice = Pcg.new(99)
+    for _ in 0..200_000 {
+        let d: Vec<u8> = []
+        for _ in 0..dice.range(0, 24) { d.push_byte(dice.range(0, 5).to_u8()) }
+        if p.receive(dice.range(0, 2).to_u64(), d, 1, mut out, mut got) != .Fine { p = Peer.new(5, 0) }
+        assert p.held <= MOST_HELD_HALF_OPEN + DATAGRAM
+        out.clear()
+    }
+}
+
+test "a stranger cannot make the server remember much" {
+    let p = Peer.new(5, 0)
+    let out = Outbox {}
+    let got: Vec<Vec<u8>> = []
+    // The first piece of a message with 65,535 of them.
+    assert p.receive(0, [2, 0, 1, 255, 255, 0, 0, 1], 1, mut out, mut got) == .Misbehaves
+}
+
+test "silence ends a connection" {
+    let p = Peer.new(5, 0)
+    let out = Outbox {}
+    assert p.pump(7_000 * MS, mut out)
+    assert !p.pump(8_000 * MS, mut out)
+}

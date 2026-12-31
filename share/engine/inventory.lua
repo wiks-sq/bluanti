@@ -10,7 +10,14 @@ local function find_list(inv, name)
 end
 E.find_list = find_list
 
+-- Lists that are in use, because a player moves something in them, stay as they are. See inventory_actions.lua.
+local function check_unlocked(list)
+	if (list.locked or 0) > 0 then
+		error(("InventoryList '%s' is currently in use and cannot be deleted or resized."):format(list.name), 4)
+	end
+end
 local function resize(list, size)
+	if size ~= list.size then check_unlocked(list) end
 	for i = list.size + 1, size do list[i] = Stack() end
 	for i = size + 1, list.size do list[i] = nil end
 	list.size = size
@@ -30,8 +37,10 @@ local function add_list(inv, name, size)
 	return list
 end
 local function delete_list(inv, name)
-	local _, i = find_list(inv, name)
-	if i then table.remove(inv, i) end
+	local list, i = find_list(inv, name)
+	if not i then return end
+	check_unlocked(list)
+	table.remove(inv, i)
 end
 E.add_list = add_list
 
@@ -243,6 +252,7 @@ function m.set_lists(ref, lists)
 	-- Built aside, so that nothing changes when an item cannot be read.
 	local new = {}
 	for name, items in pairs(lists) do set_list(new, text(name, 1), items) end
+	for _, list in ipairs(inv) do check_unlocked(list) end
 	for i = math.max(#inv, #new), 1, -1 do inv[i] = new[i] end
 	changed(ref)
 end
@@ -299,7 +309,9 @@ function core.remove_detached_inventory_raw(name)
 	if not detached[name] then return false end
 	local ref = E.inventory_ref("detached", name)
 	changed(ref)
+	local owner = detached[name].owner
 	detached[name] = nil
+	if E.detached_gone then E.detached_gone(name, owner) end
 	return true
 end
 function core.get_inventory(where)

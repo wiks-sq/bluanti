@@ -38,6 +38,7 @@ local function get(o, name)
 	end
 end
 E.object_state = get
+function E.body_of(s) return view.bodies[s.id] end
 
 -- Callbacks of entities ----------------------------------------------------------------------------------------------
 
@@ -114,6 +115,7 @@ local function set_parent(s, parent, bone, position, rotation, visible)
 end
 local ZERO = { 0, 0, 0 }
 local function clear_parent(s) set_parent(s, nil, "", ZERO, ZERO, false) end
+E.detach_object = clear_parent
 
 -- Appearing and disappearing -------------------------------------------------------------------------------------------
 
@@ -139,6 +141,7 @@ local function forget(s)
 	E.bl_body_remove(world, id)
 	if s.registered then core.luaentities[id] = nil end
 end
+E.forget_object = forget
 
 -- All objects by number, for a pass over them. Objects that appear during the pass are not part of it.
 local function begin_pass()
@@ -176,7 +179,10 @@ end
 local LIMIT = (31007 + 0.5) * 10
 
 -- Makes an object at a position in tenths of a node.
-local function new_object(x, y, z, name, guid)
+local new_object
+function E.new_object(...) return new_object(...) end
+function E.object_by_id(id) return objects[id] end
+function new_object(x, y, z, name, guid)
 	local id = free_id()
 	if not id then return E.log(1, "no free id available for an object") end
 	if not (x >= -LIMIT and x <= LIMIT and y >= -LIMIT and y <= LIMIT and z >= -LIMIT and z <= LIMIT) then
@@ -349,11 +355,17 @@ local function move_result(result)
 	return { touching_ground = ground, collides = n > 0, standing_on_object = on_object, collisions = collisions }
 end
 
-function E.step_objects(dtime)
+-- `tell` says that clients should hear about it.
+function E.step_objects(dtime, tell)
 	local n = begin_pass()
 	for i = 1, n do
 		local s = order[i]
-		if not s.gone and not s.player then
+		if s.player then
+			if not s.gone then
+				E.step_player(s, dtime)
+				if tell and s.watchers then E.tell_object(s, dtime) end
+			end
+		elseif not s.gone then
 			local id = s.id
 			local result = E.bl_body_step(world, id, dtime)
 			if s.registered then
@@ -365,6 +377,7 @@ function E.step_objects(dtime)
 					f(entity, dtime, result >= 0 and move_result(result) or nil)
 				end
 			end
+			if tell and s.watchers and not s.gone then E.tell_object(s, dtime) end
 		end
 	end
 	end_pass()
@@ -431,6 +444,12 @@ function core.clear_objects(options)
 	E.env_state.last_clear_objects_time = ("%d"):format(E.clock.game)
 end
 
+-- Calls `f` for the objects that are at most `radius` away. All in tenths of a node.
+function E.each_object_near(pos, radius, f)
+	local n = tonumber(E.bl_bodies_in(world, pos[0], pos[1], pos[2], 0, 0, 0, radius)) / 4
+	local list = ffi.cast("const uint32_t *", E.mail.p)
+	for i = 0, n - 1 do f(objects[list[i]]) end
+end
 -- The states of the objects between two corners, in tenths of a node.
 function E.objects_between(x1, y1, z1, x2, y2, z2)
 	local n = E.bl_bodies_in(world, x1, y1, z1, x2, y2, z2, -1)
@@ -505,6 +524,7 @@ function methods.set_pos(o, pos)
 	if not s then return end
 	local x, y, z = exact_pos(pos)
 	if s.parent then return end
+	if s.player then return E.teleport(s, x * 10, y * 10, z * 10) end
 	go(s, x * 10, y * 10, z * 10)
 	s.changed.position = true
 end
@@ -514,6 +534,7 @@ function methods.add_pos(o, pos)
 	local x, y, z = exact_pos(pos)
 	if s.parent then return end
 	local p = view.bodies[s.id].pos
+	if s.player then return E.shift_player(s, f32(x * 10), f32(y * 10), f32(z * 10)) end
 	go(s, p[0] + f32(x * 10), p[1] + f32(y * 10), p[2] + f32(z * 10))
 end
 function methods.move_to(o, pos, continuous)
@@ -521,26 +542,63 @@ function methods.move_to(o, pos, continuous)
 	if not s then return end
 	local x, y, z = exact_pos(pos)
 	if s.parent then return end
+	if s.player then return E.teleport(s, x * 10, y * 10, z * 10, true) end
 	go(s, x * 10, y * 10, z * 10)
 	if not continuous then s.changed.position = "smooth" end
 end
 
 -- Gives an entity new hit points. At 0 it dies.
 function E.set_object_hp(s, hp, killer)
+	if s.player then return E.set_player_hp(s, hp, "set_hp_max") end
 	s.hp = hp < 0 and 0 or hp > 65535 and 65535 or hp
-	s.changed.hp = true
+	E.tell_punched(s)
 	if s.hp == 0 and not s.gone then
 		if s.registered then call(s, "on_death", killer) end
 		mark(s, true)
 	end
 end
-function methods.set_hp(o, hp)
+function methods.set_hp(o, hp, reason)
 	local s = get(o, "set_hp")
-	if s then E.set_object_hp(s, wrap(float(hp, 2), 32, true)) end
+	if not s then return end
+	hp = wrap(float(hp, 2), 32, true)
+	if s.player then return E.set_player_hp(s, hp, "set_hp", type(reason) == "table" and reason or {}) end
+	E.set_object_hp(s, hp)
 end
 function methods.get_hp(o)
 	local s = get(o, "get_hp")
 	return s and s.hp or 1
+end
+
+-- What an object is called in the log.
+function E.describe_object(s)
+	if s.player then return "player " .. s.name end
+	local pos = view.bodies[s.id].pos
+	local function node(v) return floor(v / 10 + 0.5) end
+	return ('LuaEntitySAO "%s" at (%d,%d,%d)'):format(s.name, node(pos[0]), node(pos[1]), node(pos[2]))
+end
+-- Has the state of an object take a punch from another, or from nobody. Returns the wear on the tool.
+function E.punch_object(s, by, time, caps, x, y, z)
+	if s.player then return E.punch_player(s, by, time, caps, x, y, z) end
+	if not s.registered then
+		mark(s, true)
+		return 0
+	end
+	local item = by and (by.player and E.tool_in_hand(by) or E.wielded_item(by))
+	local hit = not (s.armor.immortal or by and s.armor.punch_operable and item:get_name() == "")
+	local damage, wear = 0, 0
+	if hit then damage, wear = E.hit_params(s.armor, caps, time, item and item:get_wear() or 0) end
+	local killer, old = by and by.ref or nil, s.hp
+	local handled = call(s, "on_punch", killer, time, E.copy_table(caps), E.push_vector(x, y, z), damage)
+	if not handled and hit then E.set_object_hp(s, s.hp - damage, killer) end
+	if by and by.player then
+		E.log(3, ("%s (id=%d, hp=%d) punched %s (id=%d, hp=%d), damage=%d%s"):format(E.describe_object(by), by.id, by.hp,
+			E.describe_object(s), s.id, s.hp, old - s.hp, handled and " (handled by Lua)" or ""))
+	end
+	return wear
+end
+function E.right_click(s, by)
+	if s.player then return core.run_callbacks(core.registered_on_rightclickplayers, 0, s.ref, by.ref) end
+	if s.registered then call(s, "on_rightclick", by.ref) end
 end
 
 function methods.punch(o, puncher, time, caps, dir)
@@ -564,22 +622,11 @@ function methods.punch(o, puncher, time, caps, dir)
 			x, y, z = f32(x * scale), f32(y * scale), f32(z * scale)
 		end
 	end
-	if not s.registered then
-		mark(s, true)
-		return 0
-	end
-	local item = by and E.wielded_item(by)
-	local hit = not (s.armor.immortal or by and s.armor.punch_operable and item:get_name() == "")
-	local damage, wear = 0, 0
-	if hit then damage, wear = E.hit_params(s.armor, caps, time, item and item:get_wear() or 0) end
-	local killer = by and by.ref or nil
-	local handled = call(s, "on_punch", killer, time, E.copy_table(caps), E.push_vector(x, y, z), damage)
-	if not handled and hit then E.set_object_hp(s, s.hp - damage, killer) end
-	return wear
+	return E.punch_object(s, by, time, caps, x, y, z)
 end
 function methods.right_click(o, clicker)
 	local s, by = get(o, "right_click"), get(clicker, "right_click")
-	if s and by and s.registered then call(s, "on_rightclick", by.ref) end
+	if s and by then E.right_click(s, by) end
 end
 
 function E.wielded_item(s) return s.player and E.player_wields(s) or E.globals_item_stack() end
@@ -593,7 +640,7 @@ function methods.get_wield_list(o)
 end
 function methods.get_wield_index(o)
 	local s = get(o, "get_wield_index")
-	if s then return s.player and s.wield_index or 1 end
+	if s then return s.player and E.wield_index(s) or 1 end
 end
 function methods.get_wielded_item(o)
 	local s = get(o, "get_wielded_item")
@@ -628,6 +675,12 @@ local function track_of(v)
 	if v < 1 or v > 65536 then error("Track number out of range (1 to 65536)", 0) end
 	return v
 end
+-- Clients are told of the tracks that changed.
+local function animated(s, track, how)
+	local changed = s.changed.tracks or {}
+	s.changed.tracks = changed
+	if how ~= "speed" or not changed[track] then changed[track] = how or "all" end
+end
 function methods.set_animation(o, frames, speed, blend, loop)
 	local s = get(o, "set_animation")
 	if not s then return end
@@ -636,7 +689,7 @@ function methods.set_animation(o, frames, speed, blend, loop)
 	s.tracks[1] = { min_frame = math.max(0, math.min(a, b)), max_frame = math.max(0, math.max(a, b)), start_frame = 0,
 		speed = speed == nil and 15 or float(speed, 3), blend = blend == nil and 0 or float(blend, 4),
 		loop = loop == nil or loop and true or false, priority = 0 }
-	s.changed.animation = true
+	animated(s, 1)
 end
 function methods.get_animation(o)
 	local s = get(o, "get_animation")
@@ -650,7 +703,10 @@ function methods.set_animation_frame_speed(o, speed)
 	if not s then return end
 	if speed == nil then return false end
 	speed = float(speed, 2)
-	if s.tracks[1] then s.tracks[1].speed, s.changed.animation = speed, true end
+	if s.tracks[1] then
+		s.tracks[1].speed = speed
+		animated(s, 1, "speed")
+	end
 	return true
 end
 local function must_get(o, name) return get(o, name) or error("Invalid ObjectRef", 0) end
@@ -667,19 +723,28 @@ function methods.play_animation(o, track, spec)
 		if loop ~= nil then t.loop = loop end
 		t.priority = wrap(E.get_number(spec, "priority") or 0, 32, true)
 	end
-	s.tracks[track], s.changed.animation = t, true
+	s.tracks[track] = t
+	animated(s, track)
 end
 function methods.update_animation(o, track, spec)
 	local s = must_get(o, "update_animation")
 	track = track_of(track)
 	if spec == nil then return end
 	local speed = E.get_number(spec, "speed")
-	if speed and s.tracks[track] then s.tracks[track].speed, s.changed.animation = f32(speed), true end
+	if speed and s.tracks[track] then
+		s.tracks[track].speed = f32(speed)
+		animated(s, track, "speed")
+	end
 end
 function methods.stop_animation(o, track)
 	local s = must_get(o, "stop_animation")
-	if track == nil then s.tracks = {} else s.tracks[track_of(track)] = nil end
-	s.changed.animation = true
+	if track ~= nil then track = track_of(track) end
+	for name in pairs(s.tracks) do
+		if track == nil or name == track then
+			animated(s, name)
+			s.tracks[name] = nil
+		end
+	end
 end
 function methods.get_animations(o) return E.copy_table(must_get(o, "get_animations").tracks) end
 
@@ -910,8 +975,8 @@ function methods.set_sprite(o, start, frames, length, by_view)
 	if not s then return end
 	local x, y = 0, 0
 	if start ~= nil then x, y = E.read_pair(start) end
-	s.changed.sprite = { x = wrap(x, 16, true), y = wrap(y, 16, true), frames = frames == nil and 1 or wrap(number(frames, 3), 32, true),
-		length = length == nil and f32(0.2) or float(length, 4), by_view = by_view and true or false }
+	E.tell_sprite(s, { x = wrap(x, 16, true), y = wrap(y, 16, true), frames = frames == nil and 1 or wrap(number(frames, 3), 32, true),
+		length = length == nil and f32(0.2) or float(length, 4), by_view = by_view and true or false })
 end
 function methods.get_entity_name(o)
 	local s = entity(o, "get_entity_name")
@@ -935,28 +1000,6 @@ for old, new in pairs({ getpos = "get_pos", setpos = "set_pos", moveto = "move_t
 	add_player_velocity = "add_velocity", getvelocity = "get_velocity", get_player_velocity = "get_velocity",
 	setacceleration = "set_acceleration", getacceleration = "get_acceleration", setyaw = "set_yaw", getyaw = "get_yaw",
 	settexturemod = "set_texture_mod", setsprite = "set_sprite" }) do methods[old] = methods[new] end
-
--- What only players have. For entities and objects that are gone these return nothing.
-for name in ("get_look_dir get_look_pitch get_look_yaw get_look_vertical "
-	.. "get_look_horizontal set_look_horizontal set_look_vertical set_look_yaw set_look_pitch get_fov set_fov "
-	.. "get_breath set_breath get_attribute set_attribute get_meta set_inventory_formspec get_inventory_formspec "
-	.. "set_formspec_prepend get_formspec_prepend get_player_control_bits set_physics_override "
-	.. "get_physics_override hud_add hud_remove hud_change hud_get hud_get_all hud_set_flags hud_get_flags "
-	.. "hud_set_hotbar_itemcount hud_get_hotbar_itemcount hud_set_hotbar_image hud_get_hotbar_image "
-	.. "hud_set_hotbar_selected_image hud_get_hotbar_selected_image set_sky get_sky get_sky_color set_sun get_sun "
-	.. "set_moon get_moon set_stars get_stars set_clouds get_clouds override_day_night_ratio get_day_night_ratio "
-	.. "set_local_animation get_local_animation set_eye_offset get_eye_offset send_mapblock set_minimap_modes "
-	.. "set_lighting get_lighting respawn set_flags get_flags set_camera get_camera"):gmatch("%S+") do
-	methods[name] = function(o)
-		local s = get(o, name)
-		if s and s.player then error("ObjectRef:" .. name .. " is not supported by bluanti yet", 2) end
-	end
-end
-
-function methods.get_player_control(o)
-	local s = get(o, "get_player_control")
-	return s and s.player and E.player_control(s) or {}
-end
 
 local addresses, address_of = 0, setmetatable({}, { __mode = "k" })
 function meta.__tostring(o)

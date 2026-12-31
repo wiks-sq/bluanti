@@ -23,7 +23,11 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [ ] Let the real Luanti run on a world bluanti saved; time loading and saving on both sides
 - [ ] Save in the background. Packing uses all cores, but writing to `map.sqlite` still stops the server: 17 us per block
 - [ ] Unload blocks nobody needs
-- [ ] Network: reliable UDP, login (SRP), definitions, media, block sending
+- [x] Network: reliable UDP, login (SRP), definitions, media, block sending. A test client logs in, gets the world and
+  chats
+- [ ] Network: the same messages as Luanti. `./dev wire` lists what still differs: names of nodes that only modifiers
+  use, clouds, lighting, one HUD message, and what block modifiers and liquids change in the world
+- [ ] Network: dig, place, move items, craft and use forms with the test client in both servers
 - [ ] A real client joins, walks, digs and places
 - [ ] Active block modifiers, liquids, falling nodes, chests and furnaces in use
 - [ ] Load test against Luanti: players, blocks per second, step time, memory

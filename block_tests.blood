@@ -35,7 +35,7 @@ test "a block with metadata, timers and objects survives storage" {
     let nodes = few_nodes()
     let p = Packer.new()
     let b = full_block()
-    let data = p.pack(b, .Some(nodes))
+    let data = p.pack(b, nodes)
     let c = p.unpack(data, nodes)?
     assert c.ids == b.ids && c.light == b.light && c.param2 == b.param2
     assert c.generated && c.stamp == 77 && !c.dirty
@@ -45,7 +45,7 @@ test "a block with metadata, timers and objects survives storage" {
     assert c.sleepers.len() == 3 && c.sleepers[0].pos == b.sleepers[0].pos && c.sleepers[0].data == b.sleepers[0].data
     // Those that were awake follow by number.
     assert c.sleepers[1].data == [2] && c.sleepers[2].data == [9]
-    assert p.pack(c, .Some(nodes)) == data
+    assert p.pack(c, nodes) == data
 }
 
 test "clients are not sent hidden text" {
@@ -90,7 +90,7 @@ test "damaged blocks are refused, wherever they are cut" {
 test "a node nobody defines is reported by name" {
     let nodes = few_nodes()
     let p = Packer.new()
-    let data = p.pack(full_block(), .Some(nodes))
+    let data = p.pack(full_block(), nodes)
     let fewer = Nodes.new()
     fewer.define("air", AIR, 0, 0, .None)
     fewer.define("t:stone", 200, WALKABLE | GROUND, 0, .None)
@@ -103,5 +103,5 @@ test "a node nobody defines is reported by name" {
     }
     assert !ok && p.unknown.len() == 1 && p.unknown[0] == "t:chest"
     let b = p.unpack_all(data, mut fewer)?
-    assert p.pack(b, .Some(fewer)) == data
+    assert p.pack(b, fewer) == data
 }

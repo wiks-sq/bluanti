@@ -42,45 +42,41 @@ function core.get_server_status()
 	local motd = core.settings:get("motd") or ""
 	return motd == "" and status or status .. "\n# Server: " .. motd
 end
+
+-- Stopping, at once or after some time.
+local stop = { left = 0, message = "", reconnect = false, now = false }
+local function stop_text(seconds) return "*** Server shutting down in " .. duration(math.floor(seconds + 0.5)) .. "." end
+function E.stop_message() return stop.left > 0 and stop_text(stop.left) or nil end
 function core.request_shutdown(message, reconnect, delay)
-	E.shutdown = { message = message or "", reconnect = reconnect and true or false, delay = tonumber(delay) or 0 }
+	message, delay = message ~= nil and text(message, 1) or "", delay ~= nil and E.f32(E.number(delay, 3)) or 0
+	if delay == 0 then
+		stop.now = true
+	elseif delay < 0 and stop.left > 0 then
+		stop.left, stop.message, stop.reconnect, stop.now = 0, "", false, false
+		E.tell_all("*** Server shutdown canceled.")
+		return
+	elseif delay > 0 then
+		E.tell_all(stop_text(delay))
+	end
+	stop.left, stop.message, stop.reconnect = delay, message, reconnect and true or false
+end
+local REMINDERS = { 1, 2, 3, 4, 5, 10, 20, 40, 60, 120, 180, 300, 600, 1200, 1800, 3600 }
+local function count_down(dtime)
+	if stop.left <= 0 then return end
+	for _, t in ipairs(REMINDERS) do
+		if stop.left > t and stop.left - dtime < t then
+			E.tell_all(stop_text(stop.left))
+			break
+		end
+	end
+	stop.left = stop.left - dtime
+	if stop.left < 0 then stop.left, stop.now = 0, true end
 end
 
 -- Mods cannot reach the network, so nothing uses the helpers that builtin offers for it.
 function core.set_http_api_lua() end
 
 -- Channels between mods here and on clients. Nobody has joined one while no client mods can connect.
-local channel_methods = {}
-local channel_meta = E.class("ModChannelRef", channel_methods)
-local channels = {}
-function core.mod_channel_join(name)
-	name = text(name, 1)
-	if name == "" then return nil end
-	channels[name] = true
-	return setmetatable({ _name = name }, channel_meta)
-end
-function channel_methods.leave(c) channels[c._name] = nil end
-function channel_methods.is_writeable(c) return channels[c._name] == true end
-function channel_methods.send_all(c, message)
-	message = text(message, 1)
-	if #message > 65535 then error("Message too long", 2) end
-end
-
-core.auth = {}
-for _, name in ipairs({ "read", "save", "create", "delete", "list_names", "reload" }) do
-	core.auth[name] = function() error("core.auth." .. name .. " is not supported by bluanti yet", 2) end
-end
-
--- Text that a mod keeps between runs.
-local storage = {}
-E.storage = storage
-local storage_meta = E.metadata_class("StorageRef", function(o) return storage[o._ref] end, function() E.storage_changed = true end)
-function core.get_mod_storage(name)
-	if not E.loading then error("get_mod_storage can only be called at load time", 2) end
-	storage[name] = storage[name] or {}
-	return setmetatable({ _ref = name }, storage_meta)
-end
-
 -- Definitions as JSON. Tables may mix names and numbers here, so all keys become text.
 local function keyed(value)
 	if type(value) == "table" then
@@ -117,6 +113,7 @@ end
 
 -- Events from the engine. The numbers are those in host.blood.
 local events = {}
+E.events = events
 local function step_mods(dtime)
 	core.run_callbacks(core.registered_globalsteps, 0, dtime)
 	E.finish_jobs()
@@ -124,10 +121,18 @@ end
 events[1] = function(dtime)
 	E.uptime = (E.uptime or 0) + dtime
 	note_lag(dtime)
+	E.send_blocks(dtime)
+	E.tell_time(dtime)
 	E.step_world(dtime, step_mods)
-	return E.shutdown and 1 or 0
+	E.send_objects()
+	E.send_particles()
+	E.tell_edits()
+	E.step_media(dtime)
+	count_down(dtime)
+	return stop.now and 1 or 0
 end
 events[2] = function()
+	E.close_clients(stop.message, stop.reconnect)
 	core.run_callbacks(core.registered_on_shutdown, 0)
 	E.close_environment()
 	return E.save_world(true) and 0 or 1

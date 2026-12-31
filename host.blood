@@ -48,6 +48,10 @@ pub struct Engine {
     pub result: Vec<u8> = []
     /// Why the server has to stop.
     pub trouble: Option<str> = .None
+    /// Handle of the [[Post]] once the server listens.
+    pub post: u64 = 0
+    /// Handles of open databases, each a [[Store]].
+    pub stores: Vec<u64> = []
     priv open: Vec<OpenSettings> = []
     /// Keeps the last text given to Lua alive while Lua reads it.
     priv reply: Vec<u8> = []
@@ -542,7 +546,9 @@ pub fn Lua.close(move lua: Lua) needs { LuaVm, std.Unsafe, std.sys.Fs } {
     if state != 0 { LuaVm.close(state) }
     let e = std.hot.box_into_inner<Engine>(engine)
     // Threads first, because they use the rest.
+    if e.post != 0 { Post.close(std.hot.box_into_inner<Post>(e.post)) }
     if e.office != 0 { Office.close(std.hot.box_into_inner<Office>(e.office)) }
     if e.live != 0 { Live.close(std.hot.box_into_inner<Live>(e.live)) }
+    for s in e.stores { Store.close(std.hot.box_into_inner<Store>(s)) }
     if e.kind == "game" && e.commons != 0 { let _ = std.hot.box_into_inner<Commons>(e.commons) }
 }

@@ -1,0 +1,54 @@
+/// The connection to clients, for Lua and for the server's main loop. The [[Post]] is kept in a box because it has to be closed.
+namespace bluanti
+
+/// Starts to listen where the settings say. Without `bind_address` only this computer can connect.
+pub fn open_post(mut e: Engine) -> u16 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads } fails { BadWorld } {
+    let port = e.config.int("port")
+    if port < 0 || port > 65535 { fail BadWorld { why: "port = ${port} is not a port" } }
+    let address = e.config.get("bind_address")
+    let post = Post.open(if address == "" { "127.0.0.1" } else { address }, port.to_u16())?
+    let port = post.port
+    match std.hot.try_box_new<Post>(move post) {
+        .Ok(handle) => e.post = handle
+        .Err(post) => {
+            Post.close(move post)
+            fail BadWorld { why: "out of memory" }
+        }
+    }
+    port
+}
+
+/// The next news from clients, waiting for at most `ns` nanoseconds.
+pub fn next_news(post: u64, ns: u64) -> Option<News> needs { std.Unsafe } {
+    let p = std.hot.box_take<Post>(post)
+    let news = p.next(ns)
+    std.hot.box_put<Post>(post, move p)
+    news
+}
+
+/// Makes the post look at what it was given.
+pub fn flush_post(post: u64) needs { std.Unsafe } {
+    let p = std.hot.box_take<Post>(post)
+    p.flush()
+    std.hot.box_put<Post>(post, move p)
+}
+
+fn give_order(engine: u64, move order: Order) needs { std.Unsafe } {
+    let post = std.hot.try_with_box_mut<Engine, u64>(engine, |mut e: Engine| -> u64 { e.post }) ?? 0
+    if post == 0 { return }
+    let p = std.hot.box_take<Post>(post)
+    p.give(move order)
+    std.hot.box_put<Post>(post, move p)
+}
+
+/// Sends a message to some clients.
+@c_fn("bl_send")
+pub fn bl_send(engine: u64, to: [u16], lane: i32, reliable: i32, data: [u8]) {
+    provide { std.Unsafe } { give_order(engine, Order.Send { to: to.to_vec(), lane: lane.to_u8(), reliable: reliable != 0, data: data.to_vec() }) }
+}
+
+/// Ends a connection after everything sent so far has arrived.
+@c_fn("bl_drop")
+pub fn bl_drop(engine: u64, peer: i32) {
+    provide { std.Unsafe } { give_order(engine, Order.Drop { peer: peer.to_u16() }) }
+}

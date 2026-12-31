@@ -1,0 +1,116 @@
+/// Passwords: SRP-6a with SHA-256 and the 2048-bit group, as Luanti does it. The server keeps a verifier from which nobody
+/// can log in, and the password itself never leaves the player's computer.
+namespace bluanti
+
+priv const PRIME: str = "AC6BDB41324A9A9BF166DE5E1389582FAF72B6651987EE07FC3192943DB56050A37329CBB4A099ED8193E0757767A13DD52312AB4B03310DCD7F48A9DA04FD50E8083969EDB767B0CF6095179A163AB3661A05FBD5FAAAE82918A9962F0B93B855F97993EC975EEAA80D740ADBF4FF747359D041D5C33EA71D281E446B14773BCA97B43A23FB801676BD207A436C6481F1D2B9078717461A5B9D32E688F87748544523B524B0D57D5EA77A2775D2ECFA032CFBDBF52FB3786160279004E57AE6AF874E7303CE53299CCC041C7BC308D82A5698F3A8D0C38271AE35F8E9DBFBB694B5C803D89F7AE435DE236D525F54759B65E372FCD68EF20FA7111F9E4AFF73"
+priv const SIZE: u64 = 256
+
+/// What the server found out when a client started to log in.
+pub struct Login {
+    /// The server's half of the exchange.
+    pub half: Vec<u8>
+    /// What a client that knows the password will send, and the answer that shows it to be talking to the real server.
+    pub proof: [u8; 32]
+    pub reply: [u8; 32]
+}
+
+priv fn number(bytes: [u8]) -> std.bigint.BigInt { if bytes.is_empty() { std.bigint.BigInt.zero() } else { std.bigint.BigInt.parse_radix(std.enc.hex_str(bytes), 16) ?? std.bigint.BigInt.zero() } }
+
+/// The number without zeros in front. Zero has no bytes at all.
+priv fn bytes_of(n: std.bigint.BigInt) -> Vec<u8> {
+    if n.is_zero() { return [] }
+    let digits = n.to_str_radix(16)
+    std.enc.hex_decode_vec(if digits.len() % 2 == 1 { "0${digits}" } else { digits }) ?? []
+}
+
+/// The same with zeros in front, as long as the prime.
+priv fn padded(n: std.bigint.BigInt) -> Vec<u8> {
+    let b = bytes_of(n)
+    let out: Vec<u8> = Vec.filled(SIZE - std.num.min(b.len(), SIZE), 0)
+    out.push_bytes(b)
+    out
+}
+
+priv fn rest(a: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt { a.rem(n) ?? std.bigint.BigInt.zero() }
+
+priv fn power(base: std.bigint.BigInt, exponent: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt {
+    let out = std.bigint.BigInt.one()
+    let b = rest(base, n)
+    for byte in bytes_of(exponent) { for i in 0..8u8 {
+        out = rest(out.mul(out), n)
+        if byte >> (7 - i) & 1 == 1 { out = rest(out.mul(b), n) }
+    } }
+    out
+}
+
+priv fn digest(parts: [Vec<u8>]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    for p in parts { h.update(p) }
+    h.finish()
+}
+
+/// Begins a login. `secret` must be random and is used once. None when the client's half is one that cheats would send.
+pub fn Login.begin(name: [u8], salt: [u8], verifier: [u8], half: [u8], secret: [u8]) -> Option<Login> {
+    if half.len() > SIZE || verifier.len() > SIZE { return .None }
+    let n = std.bigint.BigInt.parse_radix(PRIME, 16) ?? return .None
+    let g = std.bigint.BigInt.from_u64(2)
+    let a = number(half)
+    let v = number(verifier)
+    if rest(a, n).is_zero() { return .None }
+    let b = number(secret)
+    let k = number(digest([padded(n), padded(g)]))
+    let ours = rest(rest(k.mul(v), n).add(power(g, b, n)), n)
+    let u = number(digest([padded(a), padded(ours)]))
+    let key = digest([bytes_of(power(rest(a.mul(power(v, u, n)), n), b, n))]).to_vec()
+    let proof = proof_of(n, g, name, salt, a, ours, key)
+    let reply = digest([bytes_of(a), proof.to_vec(), key])
+    .Some(Login { half: bytes_of(ours), proof, reply })
+}
+
+priv fn proof_of(n: std.bigint.BigInt, g: std.bigint.BigInt, name: [u8], salt: [u8], a: std.bigint.BigInt, b: std.bigint.BigInt, key: [u8]) -> [u8; 32] {
+    let mixed: Vec<u8> = []
+    let hn = digest([bytes_of(n)])
+    let hg = digest([bytes_of(g)])
+    for i in 0..32u64 { mixed.push_byte(hn[i] ^ hg[i]) }
+    digest([mixed, digest([name.to_vec()]).to_vec(), salt.to_vec(), bytes_of(a), bytes_of(b), key.to_vec()])
+}
+
+priv fn secret_of(name: [u8], password: [u8], salt: [u8]) -> std.bigint.BigInt {
+    let inner: Vec<u8> = []
+    for c in name { inner.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    inner.push_byte(58)
+    inner.push_bytes(password)
+    number(digest([salt.to_vec(), digest([inner]).to_vec()]))
+}
+
+/// What the server keeps of a password.
+pub fn verifier_of(name: [u8], password: [u8], salt: [u8]) -> Vec<u8> {
+    let n = std.bigint.BigInt.parse_radix(PRIME, 16) ?? return []
+    bytes_of(power(std.bigint.BigInt.from_u64(2), secret_of(name, password, salt), n))
+}
+
+/// Starts a login and leaves the server's half after its 32-bit length, the expected proof and the answer in the mailbox.
+/// Returns -1 when the client cheats, or when there are no random numbers.
+@c_fn("bl_srp_begin")
+pub fn bl_srp_begin(engine: u64, name: [u8], salt: [u8], verifier: [u8], half: [u8]) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.Random.Live } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            let secret = std.sys.Random.bytes(32) ?? return -1
+            let .Some(l) = Login.begin(name, salt, verifier, half, secret) else { return -1 }
+            let out: Vec<u8> = []
+            push_number(mut out, l.half.len())
+            out.push_bytes(l.half)
+            out.push_bytes(l.proof[..])
+            out.push_bytes(l.reply[..])
+            e.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Leaves the verifier of a password in the mailbox.
+@c_fn("bl_srp_verifier")
+pub fn bl_srp_verifier(engine: u64, name: [u8], password: [u8], salt: [u8]) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 { e.answer(verifier_of(name, password, salt)) }) ?? -1
+    }
+}

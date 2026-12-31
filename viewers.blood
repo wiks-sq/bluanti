@@ -1,0 +1,543 @@
+/// What each client knows of the map, and choosing which blocks it gets next. Ported from Luanti's `clientiface.cpp` and
+/// `map.cpp`.
+namespace bluanti
+
+/// A message and the clients it is for.
+pub struct Letter { pub to: Vec<u16>, pub data: Vec<u8> }
+
+/// A client that looks at the world. Distances are in tenths of a node, and those that count blocks are whole numbers.
+pub struct Viewer {
+    pub peer: u16
+    pub feet: [f32; 3] = [0.0, 0.0, 0.0]
+    pub eye: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Where it looks, as a vector of length one.
+    pub facing: [f32; 3] = [0.0, 0.0, 1.0]
+    pub speed: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Angle of view in radians, and the one the server allows for zooming.
+    pub angle: f32 = 0.0
+    pub zoom: f32 = 0.0
+    /// How many blocks far it can see.
+    pub range: i32 = 0
+    /// Blocks it has, and those on their way that it did not confirm yet.
+    priv sent: Set<u64> = Set.new()
+    priv flying: Set<u64> = Set.new()
+    /// Blocks that something hides, as seen from about here.
+    priv hidden: Set<u64> = Set.new()
+    /// The search goes on in this distance from `center`.
+    priv nearest: i32 = 0
+    priv center: Pos = Pos {}
+    priv faced: [f32; 3] = [0.0, 0.0, 0.0]
+    /// Seconds until the search starts again after everything was sent.
+    priv pause: f32 = 0.0
+    /// How long the search has been under way.
+    priv lap: f32 = 0.0
+    /// Seconds since the client last built something.
+    pub built: f32 = 9999.0
+    /// How many blocks are being loaded or generated for it.
+    priv asked: u32 = 0
+}
+
+/// Settings about sending blocks.
+@derive(Copy)
+pub struct Manners {
+    pub most_flying: u64 = 50
+    pub building_time: f32 = 2.0
+    pub far: i32 = 13
+    /// From this distance on, blocks of air are left out.
+    pub far_air: i32 = 4
+    /// From this distance on, places that are not in memory count as solid when looking for what hides a block.
+    pub far_dense: i32 = 25
+    pub far_new: i32 = 10
+    pub hides: bool = true
+    pub patience: f32 = 29.0
+    pub queue: u64 = 1200
+    pub queue_old: u32 = 150
+    pub queue_new: u32 = 150
+    pub users: u64 = 15
+}
+
+/// What a node was replaced by, for clients that have its block. Clients work out the light themselves.
+@derive(Copy)
+priv struct Edit { at: Pos, kind: i32, id: u16, param1: u8, param2: u8, from: u64, to: u64 }
+
+/// A block somebody waits for, and whether it may be generated.
+@derive(Copy)
+priv struct Queued { peer: u16, make: bool }
+
+pub struct Audience {
+    pub viewers: Vec<Viewer> = []
+    pub manners: Manners = Manners {}
+    /// Blocks that are being loaded or generated for viewers.
+    priv queued: Map<u64, Queued> = Map.new()
+    priv edits: Vec<Edit> = []
+    /// Blocks that those changed, one after the other.
+    priv edited: Vec<Pos> = []
+    /// The places at each distance from a block, in the order they are looked at.
+    priv shells: Vec<Vec<Pos>> = []
+}
+
+/// The kinds of [[Edit]], as `world.lua` numbers them: a new node, one that keeps its metadata, and none.
+pub const NODE_ADDED: i32 = 0
+pub const NODE_SWAPPED: i32 = 1
+pub const NODE_REMOVED: i32 = 2
+
+priv fn length(v: [f32; 3]) -> f32 { std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) }
+priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// Half the way from one corner of a block to the opposite one.
+priv const RADIUS: f32 = 0.866025403784 * 160.0
+
+/// A cone in which blocks can be seen.
+@derive(Copy)
+priv struct Cone { from: [f32; 3], to: [f32; 3], cos_sq: f32, back: f32, range: f32 }
+
+priv fn Cone.new(from: [f32; 3], to: [f32; 3], angle: f32, range: f32) -> Cone {
+    let c = std.f32.cos(angle * 0.55)
+    Cone { from, to, cos_sq: c * c, back: RADIUS / std.f32.sin(angle * 0.5), range }
+}
+
+/// How far away the block is, when it is in sight.
+priv fn Cone.sees(c: Cone, p: Pos) -> Option<f32> {
+    let way = [(p.x * 16 + 8).to_f32() * 10.0 - c.from[0], (p.y * 16 + 8).to_f32() * 10.0 - c.from[1], (p.z * 16 + 8).to_f32() * 10.0 - c.from[2]]
+    let len_sq = dot(way, way)
+    let reach = c.range + RADIUS
+    if len_sq > reach * reach { return .None }
+    if len_sq <= RADIUS * RADIUS { return .Some(0.0) }
+    let along = dot(way, c.to)
+    let forward = along + c.back
+    if forward <= 0.0 { return .None }
+    let adjusted = len_sq + 2.0 * c.back * along + c.back * c.back
+    if forward * forward < c.cos_sq * adjusted { return .None }
+    .Some(std.num.max(0.0, std.f32.sqrt(len_sq) - RADIUS))
+}
+
+/// Distances grow when a player zooms in.
+priv fn zoomed(far: i32, angle: f32) -> i32 {
+    let threshold: f32 = 1.775 / 2.0
+    if angle < 0.001 || angle > threshold { return far }
+    std.f32.round(far.to_f32() * std.f32.cbrt((1.0 - std.f32.cos(threshold)) / (1.0 - std.f32.cos(angle / 2.0)))).to_i32()
+}
+
+/// The places at distance `d` around the middle, in Luanti's order.
+priv fn shell(d: i32) -> Vec<Pos> {
+    if d == 0 { return [Pos {}] }
+    let out: Vec<Pos> = []
+    if d == 1 {
+        for (x, y, z) in FIRST_SHELL { out.push(Pos.at(x, y, z)) }
+        return out
+    }
+    for y in 0..d {
+        for z in -d..=d {
+            out.push(Pos.at(d, y, z))
+            out.push(Pos.at(-d, y, z))
+            if y != 0 {
+                out.push(Pos.at(d, -y, z))
+                out.push(Pos.at(-d, -y, z))
+            }
+        }
+        for x in 1 - d..=d - 1 {
+            out.push(Pos.at(x, y, d))
+            out.push(Pos.at(x, y, -d))
+            if y != 0 {
+                out.push(Pos.at(x, -y, d))
+                out.push(Pos.at(x, -y, -d))
+            }
+        }
+    }
+    for x in -d..=d { for z in -d..=d {
+        out.push(Pos.at(x, -d, z))
+        out.push(Pos.at(x, d, z))
+    } }
+    out
+}
+priv const FIRST_SHELL: [(i32, i32, i32); 26] = [
+    (0, 1, 0), (0, 0, 1), (-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, -1, 0)
+    (-1, 0, 1), (1, 0, 1), (-1, 0, -1), (1, 0, -1), (-1, -1, 0), (1, -1, 0), (0, -1, 1), (0, -1, -1), (-1, 1, 0), (1, 1, 0), (0, 1, 1), (0, 1, -1)
+    (-1, 1, 1), (1, 1, 1), (-1, 1, -1), (1, 1, -1), (-1, -1, 1), (1, -1, 1), (-1, -1, -1), (1, -1, -1)
+]
+
+// What hides a block ---------------------------------------------------------------------------------------------------
+
+/// Beyond this distance the middle of the way to a block is not looked at when the map is dense.
+priv const DENSE: f32 = 2.0 * 16.0 * 1.732 * 10.0
+
+/// Looks at nodes one after the other and remembers the block of the last one.
+@derive(Copy)
+priv struct Probe { block: Pos, slot: u32, known: bool }
+
+/// Whether light passes at a place, and nothing when it is not in memory.
+priv fn Probe.passes(mut q: Probe, m: WorldMap, nodes: Nodes, p: Pos) -> Option<bool> {
+    let b = block_of(p)
+    if !q.known || b != q.block {
+        q.block = b
+        q.slot = m.find(b)
+        q.known = true
+    }
+    if q.slot == NOWHERE { return .None }
+    .Some(nodes.optics[m.blocks[q.slot.to_u64()].ids[within(p)].to_u64()] & CLEAR != 0)
+}
+
+/// Whether something is in the way from one node to another. The search ends `short` before the target.
+priv fn WorldMap.blocked(m: WorldMap, nodes: Nodes, from: Pos, to: Pos, short: f32, dense: bool, mut q: Probe) -> bool {
+    let way = [(to.x - from.x).to_f32() * 10.0, (to.y - from.y).to_f32() * 10.0, (to.z - from.z).to_f32() * 10.0]
+    let distance = length(way)
+    if distance > 0.0 { for i in 0..3u64 { way[i] = way[i] / distance } }
+    distance -= short
+    let start = [from.x.to_f32() * 10.0, from.y.to_f32() * 10.0, from.z.to_f32() * 10.0]
+    let solid: u32 = 0
+    let at: f32 = 10.0
+    let step: f32 = 12.0
+    let first = if dense { DENSE } else { distance }
+    while at < first {
+        let p = Pos.at(node_near(start[0] + way[0] * at), node_near(start[1] + way[1] * at), node_near(start[2] + way[2] * at))
+        if q.passes(m, nodes, p) is .Some(false) {
+            solid += 1
+            if solid == 2 { return true }
+        }
+        at += step
+        step *= 1.05
+    }
+    if dense && at < distance {
+        at = std.num.max(at, distance - DENSE)
+        step = 12.0
+        while at < distance {
+            let p = Pos.at(node_near(start[0] + way[0] * at), node_near(start[1] + way[1] * at), node_near(start[2] + way[2] * at))
+            if !(q.passes(m, nodes, p) ?? false) { return true }
+            at += step
+            step *= 1.05
+        }
+    }
+    false
+}
+
+/// The side of a block that faces the camera along one axis, or the camera's own place when it is beside the block.
+priv fn facing_side(camera: i32, lo: i32) -> (i32, bool) {
+    if camera >= lo && camera <= lo + 15 { (camera, true) } else if camera <= lo { (lo, false) } else { (lo + 15, false) }
+}
+
+/// Whether other nodes hide a whole block from a camera.
+fn WorldMap.hides(m: WorldMap, nodes: Nodes, block: Pos, camera: Pos, dense: bool) -> bool {
+    let lo = node_in(block, 0)
+    let q = Probe { block: Pos {}, slot: NOWHERE, known: false }
+    let (x, beside_x) = facing_side(camera.x, lo.x)
+    let (y, beside_y) = facing_side(camera.y, lo.y)
+    let (z, beside_z) = facing_side(camera.z, lo.z)
+    // The nearest node of the block, unless that is a corner or the camera is inside.
+    if (beside_x || beside_y || beside_z) && !(beside_x && beside_y && beside_z) {
+        if !m.blocked(nodes, camera, Pos.at(x, y, z), 1.0, dense, mut q) { return false }
+    }
+    let middle = Pos.at(lo.x + 8, lo.y + 8, lo.z + 8)
+    for d in CORNERS {
+        if !m.blocked(nodes, camera, middle.plus(d), 160.0 * 1.732, dense, mut q) { return false }
+    }
+    true
+}
+priv const CORNERS: [Pos; 9] = [
+    Pos { x: 0, y: 0, z: 0 }, Pos { x: 9, y: 9, z: 9 }, Pos { x: 9, y: 9, z: -9 }, Pos { x: 9, y: -9, z: 9 }, Pos { x: 9, y: -9, z: -9 }
+    Pos { x: -9, y: 9, z: 9 }, Pos { x: -9, y: 9, z: -9 }, Pos { x: -9, y: -9, z: 9 }, Pos { x: -9, y: -9, z: -9 }
+]
+
+// What a viewer has ----------------------------------------------------------------------------------------------------
+
+pub fn Audience.place(a: Audience, peer: u16) -> Option<u64> { a.viewers.find_index({ v => v.peer == peer }) }
+
+/// The client has the block now.
+pub fn Viewer.got(mut v: Viewer, p: Pos) {
+    let name = place_key(p)
+    // If it changed in the meantime, it is not on its way any more and has to be sent again.
+    if v.flying.remove(name) { let _ = v.sent.insert(name) }
+}
+
+pub fn Viewer.has(v: Viewer, p: Pos) -> bool { v.sent.contains(place_key(p)) }
+pub fn Viewer.awaits(v: Viewer, p: Pos) -> bool { v.flying.contains(place_key(p)) }
+
+/// The client does not have the block, or an old one. `dense` is the distance from which on this can wait, if it can.
+pub fn Viewer.lacks(mut v: Viewer, p: Pos, dense: Option<i32>) {
+    v.pause = 0.0
+    let name = place_key(p)
+    let flew = v.flying.remove(name)
+    if !v.sent.remove(name) && !flew { return }
+    let d = std.num.max((p.x - v.center.x).abs(), std.num.max((p.y - v.center.y).abs(), (p.z - v.center.z).abs()))
+    if dense is .Some(far) { if d >= far { return } }
+    v.nearest = std.num.min(v.nearest, d)
+}
+
+/// All clients need this block again.
+pub fn Live.outdate(mut w: Live, p: Pos, can_wait: bool) {
+    let dense: Option<i32> = if can_wait { .Some(w.audience.manners.far_dense) } else { .None }
+    for i in 0..w.audience.viewers.len() { w.audience.viewers[i].lacks(p, dense) }
+}
+
+/// Remembers a changed node until [[Live.tell_edits]]. The blocks it changed are added with [[Audience.edited_too]].
+pub fn Audience.edit(mut a: Audience, at: Pos, kind: i32, id: u16, param1: u8, param2: u8) {
+    if a.viewers.is_empty() { return }
+    let from = a.edited.len()
+    a.edited.push(block_of(at))
+    a.edits.push(Edit { at, kind, id, param1, param2, from, to: from + 1 })
+}
+pub fn Audience.edited_too(mut a: Audience, p: Pos) {
+    if a.viewers.is_empty() || a.edits.is_empty() { return }
+    a.edited.push(p)
+    a.edits[a.edits.len() - 1].to = a.edited.len()
+}
+
+/// Messages about changed nodes, each with the clients it is for.
+pub fn Live.tell_edits(mut w: Live, mut out: Vec<Letter>) {
+    let edits = std.mem.take(mut w.audience.edits)
+    let edited = std.mem.take(mut w.audience.edited)
+    // When much changes at once, clients that are not close get whole blocks.
+    let near: f32 = if edits.len() >= 4 { 50.0 } else { 300.0 }
+    for e in edits {
+        let at = [e.at.x.to_f32() * 10.0, e.at.y.to_f32() * 10.0, e.at.z.to_f32() * 10.0]
+        let to: Vec<u16> = []
+        for i in 0..w.audience.viewers.len() {
+            let v: view Viewer = w.audience.viewers[i]
+            let away = length([v.feet[0] - at[0], v.feet[1] - at[1], v.feet[2] - at[2]])
+            if v.has(block_of(e.at)) && away <= near {
+                to.push(v.peer)
+                continue
+            }
+            for k in e.from..e.to { w.audience.viewers[i].lacks(edited[k], .None) }
+        }
+        if to.is_empty() { continue }
+        let data: Vec<u8> = []
+        data.push_u16_be(if e.kind == NODE_REMOVED { 0x22 } else { 0x21 })
+        put_pos(mut data, e.at)
+        if e.kind != NODE_REMOVED {
+            data.push_u16_be(e.id)
+            data.push_byte(e.param1)
+            data.push_byte(e.param2)
+            data.push_byte(if e.kind == NODE_ADDED { 0 } else { 1 })
+        }
+        out.push(Letter { to, data })
+    }
+}
+
+/// Tells clients about changed metadata of nodes. Those that are far away or do not have the block get it anew.
+pub fn Live.tell_meta(mut w: Live, places: [Pos], mut out: Vec<Letter>) {
+    for i in 0..w.audience.viewers.len() {
+        let peer = w.audience.viewers[i].peer
+        let feet = w.audience.viewers[i].feet
+        let player = Pos.at(node_near(feet[0]), node_near(feet[1]), node_near(feet[2]))
+        let count: u16 = 0
+        let body: Vec<u8> = []
+        for p in places {
+            let slot = w.map.find(block_of(p))
+            if slot == NOWHERE { continue }
+            let at = within(p).to_u16()
+            let all: view Vec<NodeMeta> = w.map.blocks[slot.to_u64()].meta
+            let .Some(k) = all.find_index({ m => m.at == at }) else { continue }
+            let (dx, dy, dz) = ((player.x - p.x).to_f64(), (player.y - p.y).to_f64(), (player.z - p.z).to_f64())
+            if !w.audience.viewers[i].has(block_of(p)) || std.f64.sqrt(dx * dx + dy * dy + dz * dz) > 100.0 {
+                w.audience.viewers[i].lacks(block_of(p), .None)
+                continue
+            }
+            if count == 65535 { break }
+            count += 1
+            put_pos(mut body, p)
+            put_meta_body(mut body, all[k], false)
+        }
+        if count == 0 { continue }
+        let raw: Vec<u8> = [2]
+        raw.push_u16_be(count)
+        raw.push_bytes(body)
+        let data: Vec<u8> = []
+        data.push_u16_be(0x59)
+        put_long(mut data, std.compress.deflate.deflate_zlib_level(raw, 6))
+        out.push(Letter { to: [peer], data })
+    }
+}
+
+// Choosing blocks ------------------------------------------------------------------------------------------------------
+
+/// The number for blocks that viewers wait for. Lua's are positive.
+pub const FOR_VIEWERS: i32 = -1
+
+/// Whether the queue took the block.
+priv fn Live.queue(mut w: Live, i: u64, p: Pos, make: bool) -> bool {
+    let name = place_key(p)
+    let a: view Audience = w.audience
+    if w.wanted.len() - w.next_wanted >= a.manners.queue { return false }
+    if a.viewers[i].asked >= (if make { a.manners.queue_new } else { a.manners.queue_old }) { return false }
+    if a.queued.lookup(name) is .Some(q) {
+        if make && !q.make { w.audience.queued.insert(name, Queued { peer: q.peer, make }) }
+        return true
+    }
+    w.audience.queued.insert(name, Queued { peer: a.viewers[i].peer, make })
+    w.audience.viewers[i].asked += 1
+    w.wanted.push(Wanted { at: p, ticket: FOR_VIEWERS })
+    true
+}
+
+/// Whether a block that viewers wait for may be generated.
+pub fn Audience.may_make(a: Audience, p: Pos) -> bool { if a.queued.lookup(place_key(p)) is .Some(q) { q.make } else { false } }
+
+/// Takes a block off the queue.
+pub fn Audience.served(mut a: Audience, p: Pos) {
+    let .Some(q) = a.queued.remove(place_key(p)) else { return }
+    if a.place(q.peer) is .Some(i) { if a.viewers[i].asked > 0 { a.viewers[i].asked -= 1 } }
+}
+
+/// A block that a client should get.
+@derive(Copy)
+pub struct Choice { pub distance: f32, pub at: Pos, pub viewer: u64 }
+
+/// Chooses blocks for one viewer and asks for those that are missing.
+priv fn Live.choose(mut w: Live, i: u64, dtime: f32, mut out: Vec<Choice>) {
+    let manners: view Manners = w.audience.manners
+    w.audience.viewers[i].pause -= dtime
+    w.audience.viewers[i].lap += dtime
+    if w.audience.viewers[i].lap > manners.patience * 0.8 {
+        w.audience.viewers[i].lap = 0.0
+        w.audience.viewers[i].nearest = 0
+    }
+    if w.audience.viewers[i].pause >= 0.0 || w.audience.viewers[i].flying.len() >= manners.most_flying { return }
+    let speed = w.audience.viewers[i].speed
+    let fast = length(speed)
+    let ahead: [f32; 3] = [0.0, 0.0, 0.0]
+    if fast > 10.0 { ahead = [speed[0] / fast, speed[1] / fast, speed[2] / fast] }
+    let feet = w.audience.viewers[i].feet
+    let center = block_of(Pos.at(node_near(feet[0] + ahead[0] * 160.0), node_near(feet[1] + ahead[1] * 160.0), node_near(feet[2] + ahead[2] * 160.0)))
+    let eye = w.audience.viewers[i].eye
+    let facing = w.audience.viewers[i].facing
+    let most_far = manners.most_flying
+    w.audience.viewers[i].built += dtime
+    // Somebody who builds does not look around much.
+    if w.audience.viewers[i].built < manners.building_time { most_far = std.num.max(1, (most_far.to_f32() * 0.33).to_u64()) }
+    let selected = w.audience.viewers[i].flying.len()
+    let angle = w.audience.viewers[i].angle
+    let range = w.audience.viewers[i].range
+    if w.audience.viewers[i].center != center {
+        w.audience.viewers[i].nearest = 0
+        w.audience.viewers[i].center = center
+        w.audience.viewers[i].lap = 0.0
+    }
+    if dot(facing, w.audience.viewers[i].faced) < std.f32.cos(angle * 0.1) {
+        w.audience.viewers[i].nearest = 0
+        w.audience.viewers[i].faced = facing
+        w.audience.viewers[i].lap = 0.0
+    }
+    let start = w.audience.viewers[i].nearest
+    let zoom = w.audience.viewers[i].zoom
+    if zoom >= 0.001 { zoom = std.num.max(angle, zoom) } else { zoom = 0.0 }
+    let far = std.num.min(zoomed(manners.far, zoom), range)
+    let far_air = std.num.min(zoomed(manners.far_air, zoom), range)
+    let far_dense = std.num.min(zoomed(manners.far_dense, zoom), range)
+    let far_new = std.num.min(zoomed(manners.far_new, zoom), range)
+    let hides = manners.hides
+    let most_near = manners.most_flying
+    let last = std.num.min(far, start + if start < far_dense * 2 { 2 } else { 1 })
+    // Who moves forward sees less at the sides.
+    angle = angle / (1.0 + std.num.clamp(dot(facing, speed), 0.0, 300.0) / 300.0)
+    let camera = Pos.at(node_near(eye[0]), node_near(eye[1]), node_near(eye[2]))
+    let sight = Cone.new(eye, facing, angle, far.to_f32() * 160.0)
+    let path = Cone.new(eye, ahead, 0.1, far.to_f32() * 160.0)
+    while w.audience.shells.len() <= std.num.max(last, 0).to_u64() { w.audience.shells.push(shell(w.audience.shells.len().to_i32())) }
+
+    let nearest_asked: i32 = -1
+    let nearest_chosen: i32 = -1
+    let d = start
+    let full = false
+    while d <= last && !full {
+        let most = if d <= 1 { most_near } else { most_far }
+        let make = d <= far_new
+        for k in 0..w.audience.shells[d.to_u64()].len() {
+            let p = w.audience.shells[d.to_u64()][k].plus(center)
+            if beyond(p, WORLD_END / 16) { continue }
+            let distance: f32 = 0.0
+            if sight.sees(p) is .Some(away) { distance = away } else if !(fast > 10.0 && path.sees(p) is .Some(_)) { continue }
+            let slot = w.map.find(p)
+            if slot != NOWHERE { w.map.blocks[slot.to_u64()].idle = 0.0 }
+            if selected >= most {
+                full = true
+                break
+            }
+            let name = place_key(p)
+            if w.audience.viewers[i].flying.contains(name) || w.audience.viewers[i].sent.contains(name) { continue }
+            let there = slot != NOWHERE && w.map.blocks[slot.to_u64()].generated
+            if slot != NOWHERE {
+                if !there && !make { continue }
+                if d >= far_air && w.map.blocks[slot.to_u64()].is_air() { continue }
+            }
+            if there || !w.audience.queued.contains(name) {
+                if w.audience.viewers[i].hidden.contains(name) { continue }
+                if hides && w.map.hides(w.world.nodes, p, camera, d >= far_dense) {
+                    let _ = w.audience.viewers[i].hidden.insert(name)
+                    continue
+                }
+            }
+            if !there {
+                if nearest_asked == -1 { nearest_asked = d }
+                if w.queue(i, p, make) { continue }
+                full = true
+                break
+            }
+            if nearest_chosen == -1 { nearest_chosen = d }
+            out.push(Choice { distance, at: p, viewer: i })
+            selected += 1
+        }
+        if !full { d += 1 }
+    }
+    let next = nearest_asked
+    if next == -1 {
+        if d > far {
+            next = 0
+            w.audience.viewers[i].pause = 2.0
+            w.audience.viewers[i].lap = 0.0
+        } else { next = if nearest_chosen != -1 { nearest_chosen } else { d } }
+    }
+    if w.audience.viewers[i].nearest != next {
+        w.audience.viewers[i].nearest = next
+        w.audience.viewers[i].hidden.clear()
+    }
+}
+
+/// Chooses blocks for all viewers and packs them, the nearest first.
+pub fn Live.send_blocks(mut w: Live, dtime: f32, mut out: Vec<Letter>) {
+    let chosen: Vec<Choice> = []
+    let flying: u64 = 0
+    for i in 0..w.audience.viewers.len() {
+        flying += w.audience.viewers[i].flying.len()
+        w.choose(i, dtime, mut chosen)
+    }
+    if chosen.is_empty() { return }
+    std.Vec.sort_by_key(mut chosen, { c => c.distance })
+    let most = (w.audience.viewers.len() + w.audience.manners.users) * w.audience.manners.most_flying / 4 + 1
+    // Several clients can get the same block, which is packed only once.
+    let place: Map<u64, u64> = Map.new()
+    let parcels: Vec<(Pos, Vec<u16>)> = []
+    for c in chosen {
+        if flying >= most { break }
+        let name = place_key(c.at)
+        let _ = w.audience.viewers[c.viewer].flying.insert(name)
+        flying += 1
+        let peer = w.audience.viewers[c.viewer].peer
+        if place.lookup(name) is .Some(k) { parcels[k].1.push(peer) } else {
+            place.insert(name, parcels.len())
+            parcels.push((c.at, [peer]))
+        }
+    }
+    for (at, to) in parcels {
+        if w.parcel(at) is .Some(data) { out.push(Letter { to: to.clone(), data }) }
+    }
+}
+
+/// The message with a block, if it is in memory.
+pub fn Live.parcel(mut w: Live, p: Pos) -> Option<Vec<u8>> {
+    let slot = w.map.find(p)
+    if slot == NOWHERE { return .None }
+    let data: Vec<u8> = []
+    data.push_u16_be(0x20)
+    put_pos(mut data, p)
+    w.packer.pack_for_clients(w.map.blocks[slot.to_u64()], mut data)
+    .Some(data)
+}
+
+/// Sends a block that a mod wants a client to have. False when it is not in memory or the client has it already.
+pub fn Live.send_block(mut w: Live, peer: u16, p: Pos, mut out: Vec<Letter>) -> bool {
+    let .Some(i) = w.audience.place(peer) else { return false }
+    if w.audience.viewers[i].has(p) { return false }
+    let .Some(data) = w.parcel(p) else { return false }
+    out.push(Letter { to: [peer], data })
+    true
+}

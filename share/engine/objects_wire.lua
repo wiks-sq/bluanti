@@ -1,0 +1,423 @@
+-- What clients hear about objects: which ones are near them, how these look, and where they go.
+local E, core = ...
+local ffi, bit, f32 = E.ffi, bit, E.f32
+local W = E.write
+local u8, u16, u32, float, text, long, flag, vec = W.u8, W.u16, W.u32, W.f32, W.text, W.long, W.flag, W.vec
+local message, send, aside = E.message, E.send, W.aside
+local pairs, ipairs, type, tonumber, abs, sqrt = pairs, ipairs, type, tonumber, math.abs, math.sqrt
+local objects, clients = E.objects, E.clients
+
+-- Kinds of messages about objects. See ActiveObjectCommand in Luanti.
+local PROPERTIES, POSITION, TEXTURE_MOD, SPRITE, PUNCHED, ARMOR, ANIMATION, BONE, ATTACH, PHYSICS = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+local INFANT, ANIMATION_SPEED, ANIMATION_STOP = 11, 12, 13
+local GENERIC = 101
+local VISUALS_STEP = { legacy = 0, floaty = 1, rigid = 2 }
+local DEG = f32(f32(180) / f32(math.pi))
+
+-- Writing ------------------------------------------------------------------------------------------------------------
+
+local function write_properties(s)
+	local p = s.props
+	u8(PROPERTIES)
+	u8(4)
+	u16(p.hp_max)
+	flag(p.physical)
+	float(0)
+	for i = 1, 6 do float(p.collisionbox[i]) end
+	for i = 1, 6 do float(p.selectionbox[i]) end
+	u8(p.pointable == "blocking" and 2 or p.pointable and 1 or 0)
+	text(p.visual)
+	vec(p.size_x, p.size_y, p.size_z)
+	u16(#p.textures)
+	for _, name in ipairs(p.textures) do text(name) end
+	u16(p.div_x)
+	u16(p.div_y)
+	u16(p.base_x)
+	u16(p.base_y)
+	flag(p.is_visible or s.player)
+	flag(p.makes_footstep_sound)
+	float(p.automatic_rotate)
+	text(p.mesh)
+	u16(#p.colors)
+	for _, c in ipairs(p.colors) do W.argb(c) end
+	flag(p.collide_with_objects)
+	float(p.stepheight)
+	flag(p.face_dir)
+	float(p.face_offset)
+	flag(p.backface_culling)
+	text(p.nametag)
+	W.argb(p.nametag_color)
+	float(p.face_speed)
+	text(p.infotext)
+	text(p.wield_item)
+	u8(p.glow)
+	u16(p.breath_max)
+	float(p.eye_height)
+	float(p.zoom_fov)
+	flag(p.use_texture_alpha)
+	text(p.damage_texture_modifier)
+	flag(p.shaded)
+	flag(p.show_on_minimap)
+	-- One color stands for "none", another for everything that cannot be seen.
+	local back = p.nametag_bgcolor
+	if not back then u32(0x00010101) elseif back.a == 0 then u32(0) else W.argb(back) end
+	flag(p.rotate)
+	u16(p.node)
+	u8(p.node_param1)
+	u8(p.node_param2)
+	u32(p.nametag_fontsize or 0xffffffff)
+	flag(p.nametag_scale_z)
+	u8(VISUALS_STEP[p.step_up_mode])
+end
+local function write_armor(s)
+	local names = {}
+	for name in pairs(s.armor) do names[#names + 1] = name end
+	table.sort(names)
+	u8(ARMOR)
+	u16(#names)
+	for _, name in ipairs(names) do
+		text(name)
+		u16(s.armor[name])
+	end
+end
+local function write_track(track)
+	if type(track) == "string" then
+		u16(0)
+		text(track)
+	else
+		u16(track)
+	end
+end
+local function write_animation(track, t)
+	u8(ANIMATION)
+	float(t.min_frame)
+	float(t.max_frame)
+	float(t.speed)
+	float(t.blend)
+	flag(not t.loop)
+	write_track(track)
+	u32(t.priority)
+	float(t.start_frame)
+end
+local function write_bone(name, b)
+	u8(BONE)
+	text(name)
+	vec(b.position.vec[1], b.position.vec[2], b.position.vec[3])
+	local r = b.rotation.vec
+	vec(r[1] * DEG, r[2] * DEG, r[3] * DEG)
+	vec(b.scale.vec[1], b.scale.vec[2], b.scale.vec[3])
+	float(b.position.interpolation)
+	float(b.rotation.interpolation)
+	float(b.scale.interpolation)
+	u8((b.position.absolute and 1 or 0) + (b.rotation.absolute and 2 or 0) + (b.scale.absolute and 4 or 0))
+end
+local ZERO = { 0, 0, 0 }
+local function write_attachment(s)
+	local p, r = s.parent and s.attach_pos or ZERO, s.parent and s.attach_rot or ZERO
+	u8(ATTACH)
+	u16(s.parent and s.parent.id or 0)
+	text(s.parent and s.bone or "")
+	vec(p[1], p[2], p[3])
+	vec(r[1], r[2], r[3])
+	flag(s.parent and s.force_visible)
+end
+local PHYSICS_ORDER = { "speed_climb", "speed_crouch", "liquid_fluidity", "liquid_fluidity_smooth", "liquid_sink",
+	"acceleration_default", "acceleration_air", "speed_fast", "acceleration_fast", "speed_walk" }
+E.physics_order = PHYSICS_ORDER
+local function write_physics(s)
+	local p = s.physics
+	u8(PHYSICS)
+	float(p.speed)
+	float(p.jump)
+	float(p.gravity)
+	flag(not p.sneak)
+	flag(not p.sneak_glitch)
+	flag(not p.new_move)
+	for _, name in ipairs(PHYSICS_ORDER) do float(p[name]) end
+end
+local function write_texture_mod(s)
+	u8(TEXTURE_MOD)
+	text(s.texture_mod)
+end
+local function write_position(s, body, smooth, last)
+	u8(POSITION)
+	vec(body.pos[0], body.pos[1], body.pos[2])
+	if s.player then
+		for _ = 1, 6 do u32(0) end
+	else
+		vec(body.speed[0], body.speed[1], body.speed[2])
+		vec(body.pull[0], body.pull[1], body.pull[2])
+	end
+	vec(body.turned[0], body.turned[1], body.turned[2])
+	flag(smooth)
+	flag(last)
+	float(E.server_step())
+	flag(not s.jump_turn)
+end
+
+-- Everything about an object, for a client that has not heard of it.
+local count
+local function part(f, ...)
+	count = count + 1
+	long(aside(f, ...))
+end
+local function write_parts(s)
+	count = 0
+	part(write_properties, s)
+	part(write_armor, s)
+	for track, t in pairs(s.tracks) do part(write_animation, track, t) end
+	for name, b in pairs(s.bones) do part(write_bone, name, b) end
+	part(write_attachment, s)
+	if s.player then part(write_physics, s) end
+	for _, child in ipairs(s.children) do
+		part(function()
+			u8(INFANT)
+			u16(child.id)
+			u8(GENERIC)
+		end)
+	end
+	if not s.player then part(write_texture_mod, s) end
+end
+local function write_whole(s)
+	local body = E.body_of(s)
+	u8(1)
+	text(s.name)
+	flag(s.player)
+	u16(s.id)
+	vec(body.pos[0], body.pos[1], body.pos[2])
+	vec(body.turned[0], body.turned[1], body.turned[2])
+	u16(s.hp)
+	local parts = aside(write_parts, s)
+	u8(count)
+	W.raw(parts)
+end
+
+-- Changes ------------------------------------------------------------------------------------------------------------
+
+-- Objects with something to say in this step. Each has `news`, texts that must arrive, and `where`, its last position.
+local talking = {}
+local function speak(s)
+	if not s.talking then
+		s.talking, s.news = true, s.news or {}
+		talking[#talking + 1] = s
+	end
+end
+local function framed(s, f, ...)
+	u16(s.id)
+	text(aside(f, ...))
+end
+local function tell(s, f, ...)
+	speak(s)
+	s.news[#s.news + 1] = aside(framed, s, f, ...)
+end
+local function write_punched(s)
+	u8(PUNCHED)
+	u16(s.hp)
+end
+-- Clients that see the object flash it and learn its hit points.
+function E.tell_punched(s)
+	if s.watchers then tell(s, write_punched, s) end
+end
+function E.tell_sprite(s, sprite)
+	if not s.watchers then return end
+	tell(s, function()
+		u8(SPRITE)
+		u16(sprite.x)
+		u16(sprite.y)
+		u16(sprite.frames)
+		float(sprite.length)
+		flag(sprite.by_view)
+	end)
+end
+local function tell_rest(s, changed)
+	if changed.armor then tell(s, write_armor, s) end
+	if changed.tracks then
+		for track, how in pairs(changed.tracks) do
+			local t = s.tracks[track]
+			if not t then
+				tell(s, function()
+					u8(ANIMATION_STOP)
+					write_track(track)
+				end)
+			elseif how == "speed" then
+				tell(s, function()
+					u8(ANIMATION_SPEED)
+					float(t.speed)
+					write_track(track)
+				end)
+			else
+				tell(s, write_animation, track, t)
+			end
+		end
+	end
+	if changed.bones then for name, b in pairs(s.bones) do tell(s, write_bone, name, b) end end
+	if changed.attachment then tell(s, write_attachment, s) end
+end
+local function put_position(s, body, smooth, last)
+	speak(s)
+	s.where = aside(framed, s, write_position, s, body, smooth, last)
+	s.jump_turn = nil
+end
+
+local function distance(a, b)
+	local x, y, z = a[0] - b[0], a[1] - b[1], a[2] - b[2]
+	return sqrt(x * x + y * y + z * z)
+end
+local Sent = ffi.typeof("struct { float pos[3], speed[3], turned[3]; }")
+local function note_sent(s, body)
+	local sent = s.sent or Sent()
+	s.sent = sent
+	ffi.copy(sent.pos, body.pos, 12)
+	ffi.copy(sent.speed, body.speed, 12)
+	ffi.copy(sent.turned, body.turned, 12)
+end
+-- After the step of an object that somebody sees: what they should hear about it.
+function E.tell_object(s, dtime)
+	local changed, body = s.changed, E.body_of(s)
+	if next(changed) then
+		if changed.properties then tell(s, write_properties, s) end
+		if changed.texture_mod then tell(s, write_texture_mod, s) end
+		tell_rest(s, changed)
+		s.changed = {}
+	end
+	if s.player then
+		if changed.position then put_position(s, body, true, false) end
+		if changed.physics then tell(s, write_physics, s) end
+		return
+	end
+	s.since_sent = (s.since_sent or 0) + dtime
+	if s.parent then return end
+	if not s.sent then note_sent(s, body) end
+	local sent, smooth, last = s.sent, true, false
+	if changed.position then
+		smooth, last = changed.position == "smooth", true
+	else
+		-- Small movements wait until they add up or some time has passed.
+		local least = s.since_sent > 1 and 0.1 or s.since_sent > 0.2 and 0.5 or 2
+		if distance(body.pos, sent.pos) + (s.precision or 0) <= least and distance(body.speed, sent.speed) <= least
+			and abs(body.turned[0] - sent.turned[0]) <= 1 and abs(body.turned[1] - sent.turned[1]) <= 1
+			and abs(body.turned[2] - sent.turned[2]) <= 1 then return end
+	end
+	s.precision, s.since_sent = distance(body.pos, sent.pos), 0
+	note_sent(s, body)
+	put_position(s, body, smooth, last)
+end
+
+-- Who sees what ------------------------------------------------------------------------------------------------------
+
+local function may_see(s, name)
+	while s do
+		if s.observers and not s.observers[name] then return false end
+		s = s.parent
+	end
+	return true
+end
+function E.unwatch(c)
+	for id in pairs(c.known or {}) do
+		local s = objects[id]
+		if s and s.watchers then s.watchers = s.watchers > 1 and s.watchers - 1 or nil end
+	end
+	c.known = {}
+end
+
+local function setting_number(name) return tonumber(core.settings:get(name)) or 0 end
+-- Tells a client which objects have come near it and which have gone.
+local function look_around(c, me)
+	local known = c.known
+	local radius = setting_number("active_object_send_range_blocks") * 16
+	local own = math.min(radius, (me.wanted_range or 0) * 16)
+	local near = own > 0 and own or radius
+	local limited = core.settings:has("unlimited_player_transfer_distance") and not core.settings:get_bool("unlimited_player_transfer_distance")
+	local far = setting_number("player_transfer_distance") * 16
+	if far == 0 and limited then far = radius end
+	local place = E.body_of(me).pos
+	if not may_see(me, me.name) then error("Player does not observe itself", 0) end
+	local gone, came = nil, nil
+	for id in pairs(known) do
+		local s = objects[id]
+		local fine = s and not s.gone and s == known[id]
+		if fine then
+			local reach = s.player and far or near
+			fine = (s.player and far == 0 or distance(E.body_of(s).pos, place) <= reach * 10) and may_see(s, me.name)
+		end
+		if not fine then
+			gone = gone or {}
+			gone[#gone + 1] = id
+		end
+	end
+	for _, id in ipairs(gone or {}) do
+		local s = known[id]
+		known[id] = nil
+		if s.watchers then s.watchers = s.watchers > 1 and s.watchers - 1 or nil end
+	end
+	local function meet(s)
+		if s.gone or known[s.id] or not may_see(s, me.name) then return end
+		came = came or {}
+		came[#came + 1] = s
+		known[s.id] = s
+		s.watchers = (s.watchers or 0) + 1
+	end
+	E.each_object_near(place, near * 10, function(s) if not s.player then meet(s) end end)
+	for _, ref in pairs(E.players) do
+		local s = E.object_state(ref)
+		if s and (far == 0 or distance(E.body_of(s).pos, place) <= far * 10) then meet(s) end
+	end
+	if not gone and not came then return end
+	gone, came = gone or {}, came or {}
+	message(0x31)
+	u16(#gone)
+	for _, id in ipairs(gone) do u16(id) end
+	u16(#came)
+	for _, s in ipairs(came) do
+		u16(s.id)
+		u8(GENERIC)
+		long(aside(write_whole, s))
+	end
+	send(c.peer)
+end
+
+-- Sends everything about objects that this step brought.
+function E.send_objects()
+	for _, c in pairs(clients) do
+		if c.player and not c.denied then
+			local me = E.object_state(c.player)
+			if me then look_around(c, me) end
+		end
+	end
+	if #talking == 0 then return end
+	for _, s in ipairs(talking) do
+		s.said = s.news[1] and table.concat(s.news) or nil
+		for i = #s.news, 1, -1 do s.news[i] = nil end
+	end
+	for _, c in pairs(clients) do
+		if c.player and not c.denied then
+			local known, any = c.known, false
+			for _, s in ipairs(talking) do
+				if s.said and known[s.id] == s then
+					if not any then message(0x32) end
+					any = true
+					W.raw(s.said)
+				end
+			end
+			if any then send(c.peer) end
+			any = false
+			for _, s in ipairs(talking) do
+				if s.where and known[s.id] == s and s.ref ~= c.player and not (s.parent and known[s.parent.id]) then
+					if not any then message(0x32) end
+					any = true
+					W.raw(s.where)
+				end
+			end
+			if any then E.send_loose(c.peer, 1) end
+		end
+	end
+	for i, s in ipairs(talking) do talking[i], s.talking, s.said, s.where = nil, nil, nil, nil end
+end
+
+-- Right before a player is moved, their client must know that they are not attached any more.
+function E.tell_detached(s)
+	if not s.changed.attachment or s.parent then return end
+	message(0x32)
+	framed(s, write_attachment, s)
+	send(s.player.peer)
+end

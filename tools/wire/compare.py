@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Compares what two servers sent to the same client: compare.py REFERENCE.jsonl OWN.jsonl
+
+Both files come from client.py. Messages are taken apart, and every difference is named. What has to differ, like times and
+random numbers, is left out by name in `VARIES`. Exit code 1 when anything else differs.
+"""
+import json, struct, sys
+from compression import zstd
+
+
+class Reader:
+    def __init__(self, data): self.data, self.at = data, 0
+
+    def take(self, form):
+        v = struct.unpack_from(">" + form, self.data, self.at)
+        self.at += struct.calcsize(">" + form)
+        return v[0] if len(v) == 1 else list(v)
+
+    def raw(self, n):
+        self.at += n
+        if self.at > len(self.data): raise struct.error("text beyond the end")
+        return self.data[self.at - n:self.at]
+
+    def text(self): return self.raw(self.take("H")).decode("latin1")
+    def long(self): return self.raw(self.take("I"))
+    def wide(self): return self.raw(2 * self.take("H")).decode("utf-16-be")
+    def rest(self): return self.raw(len(self.data) - self.at)
+    def left(self): return len(self.data) - self.at
+
+
+def sound(r): return [r.text(), *r.take("3f")]
+def groups(r): return {r.text(): r.take("h") for _ in range(r.take("H"))}
+
+
+def animation(r):
+    kind = r.take("B")
+    return [kind, *(r.take("HHf") if kind == 1 else r.take("BBf") if kind == 2 else [])]
+
+
+def image(r): return [r.text(), animation(r)]
+
+
+def tile(r):
+    t = {"version": r.take("B"), "name": r.text(), "animation": animation(r), "flags": r.take("H")}
+    if t["flags"] & 8: t["color"] = r.take("3B")
+    if t["flags"] & 16: t["scale"] = r.take("B")
+    if t["flags"] & 32: t["align"] = r.take("B")
+    return t
+
+
+def boxes(r): return [[round(v, 4) for v in r.take("6f")] for _ in range(r.take("H"))]
+
+
+def node_box(r):
+    b = {"version": r.take("B"), "type": r.take("B")}
+    if b["type"] in (1, 3): b["fixed"] = boxes(r)
+    elif b["type"] == 2: b["walls"] = [[round(v, 4) for v in r.take("6f")] for _ in range(3)]
+    elif b["type"] == 4: b["connected"] = [boxes(r) for _ in range(15)]
+    return b
+
+
+def capabilities(data):
+    if not data: return None
+    r = Reader(data)
+    c = {"version": r.take("B"), "interval": r.take("f"), "drop": r.take("h"), "groups": {}, "damage": {}}
+    for _ in range(r.take("I")):
+        name = r.text()
+        c["groups"][name] = [r.take("hh"), {r.take("h"): r.take("f") for _ in range(r.take("I"))}]
+    for _ in range(r.take("I")):
+        name = r.text()
+        c["damage"][name] = r.take("h")
+    c["uses"] = r.take("H")
+    return c
+
+
+def item(data):
+    r = Reader(data)
+    d = {"version": r.take("B"), "type": r.take("B"), "name": r.text(), "description": r.text(), "inventory_image": image(r), "wield_image": image(r),
+         "wield_scale": r.take("3f"), "stack_max": r.take("h"), "usable": r.take("B"), "liquids_pointable": r.take("B"),
+         "tool_capabilities": capabilities(r.raw(r.take("H"))), "groups": groups(r), "prediction": r.text(), "sound_place": sound(r),
+         "sound_place_failed": sound(r), "range": r.take("f"), "palette": r.text(), "color": r.take("4B"), "inventory_overlay": image(r),
+         "wield_overlay": image(r), "short_description": r.text(), "sound_use": sound(r), "sound_use_air": sound(r)}
+    d["place_param2"] = r.take("B") if r.take("B") else None
+    d["rotate_vertical"], d["touch"], d["pointabilities"] = r.take("B"), r.take("3B"), r.text()
+    d["wear_bar"] = r.rest().hex()
+    return d
+
+
+def node(data):
+    r = Reader(data)
+    d = {"version": r.take("B"), "name": r.text(), "groups": groups(r), "param_types": r.take("BB"), "drawtype": r.take("B"), "mesh": r.text(),
+         "visual_scale": r.take("f")}
+    d["tiles"] = [tile(r) for _ in range(r.take("B"))]
+    d["overlay_tiles"] = [tile(r) for _ in range(6)]
+    d["special_tiles"] = [tile(r) for _ in range(r.take("B"))]
+    d["alpha_legacy"], d["color"], d["palette"], d["waving"], d["connect_sides"] = r.take("B"), r.take("3B"), r.text(), r.take("B"), r.take("B")
+    d["connects_to"] = sorted(r.take("H") for _ in range(r.take("H")))
+    for name in ("post_effect_color=4B leveled=B light_propagates=B sunlight_propagates=B light_source=B ground=B walkable=B pointable=B diggable=B "
+                 "climbable=B buildable_to=B rightclickable=B damage=i liquid=B").split():
+        name, form = name.split("=")
+        d[name] = r.take(form)
+    d["flowing"], d["source"] = r.text(), r.text()
+    d["viscosity"], d["renewable"], d["range"], d["drowning"], d["floodable"] = r.take("5B")
+    d["node_box"], d["selection_box"], d["collision_box"] = node_box(r), node_box(r), node_box(r)
+    d["footstep"], d["dig"], d["dug"] = sound(r), sound(r), sound(r)
+    d["legacy"], d["dig_prediction"] = r.take("BB"), r.text()
+    d["leveled_max"], d["alpha"], d["move_resistance"], d["liquid_physics"], d["shaded"] = r.take("5B")
+    d["more"] = r.rest().hex()
+    return d
+
+
+def item_definitions(r):
+    r = Reader(zstd.decompress(r.long()))
+    out = {"version": r.take("B")}
+    for _ in range(r.take("H")):
+        d = item(r.raw(r.take("H")))
+        out[d["name"]] = d
+    out["aliases"] = {r.text(): r.text() for _ in range(r.take("H"))}
+    return out
+
+
+def node_definitions(r):
+    r = Reader(zstd.decompress(r.long()))
+    out, n = {"version": r.take("B")}, r.take("H")
+    r = Reader(r.long())
+    for _ in range(n):
+        i, d = r.take("H"), node(r.raw(r.take("H")))
+        out[d["name"]] = {"id": i, **d}
+    return out
+
+
+def media(r):
+    names = Reader(zstd.decompress(r.long()))
+    sizes = [names.take("H") for _ in range(names.take("I"))]
+    out = {names.raw(n).decode(): None for n in sizes}
+    for name in list(out): out[name] = r.raw(20).hex()
+    out["remote"] = r.text()
+    return out
+
+
+def lists(data):
+    """An inventory by the names of its lists."""
+    out, name = {}, None
+    for line in data.decode("latin1").split("\n"):
+        if line.startswith(("List ", "KeepList ")):
+            name = line.split(" ")[1]
+            out[name] = []
+        if name: out[name].append(line)
+    return out
+
+
+def metadata(r):
+    if r.take("B") == 0: return {}
+    out = {}
+    for _ in range(r.take("H")):
+        at = r.take("H")
+        fields = {}
+        for _ in range(r.take("I")):
+            name = r.text()
+            fields[name] = [r.long().decode("latin1"), r.take("B")]
+        start = r.at
+        stop = r.data.index(b"EndInventory\n", start) + 13
+        out[at] = [fields, lists(r.raw(stop - start))]
+    return out
+
+
+def block(r):
+    where = tuple(r.take("3h"))
+    stream = zstd.ZstdDecompressor()
+    b = Reader(stream.decompress(r.rest()))
+    head = {"flags": b.take("B"), "light complete": b.take("H"), "widths": b.take("BB")}
+    return where, {**head, "ids": b.raw(8192), "param1": b.raw(4096), "param2": b.raw(4096), "metadata": metadata(b), "tail": stream.unused_data.hex()}
+
+
+def properties(r):
+    p = {"version": r.take("B"), "hp_max": r.take("H"), "physical": r.take("B"), "weight": r.take("I"), "collisionbox": r.take("6f"),
+         "selectionbox": r.take("6f"), "pointable": r.take("B"), "visual": r.text(), "visual_size": r.take("3f"),
+         "textures": [r.text() for _ in range(r.take("H"))]}
+    p["rest"] = r.rest().hex()
+    return p
+
+
+NAMES = {0x02: "HELLO", 0x03: "AUTH_ACCEPT", 0x20: "BLOCKDATA", 0x21: "ADDNODE", 0x22: "REMOVENODE", 0x27: "INVENTORY", 0x29: "TIME_OF_DAY",
+         0x2a: "CSM_RESTRICTION_FLAGS", 0x2f: "CHAT_MESSAGE", 0x31: "ACTIVE_OBJECT_REMOVE_ADD", 0x32: "ACTIVE_OBJECT_MESSAGES", 0x33: "HP",
+         0x34: "MOVE_PLAYER", 0x3a: "NODEDEF", 0x3c: "ANNOUNCE_MEDIA", 0x3d: "ITEMDEF", 0x3f: "PLAY_SOUND", 0x41: "PRIVILEGES",
+         0x42: "INVENTORY_FORMSPEC", 0x43: "DETACHED_INVENTORY", 0x44: "SHOW_FORMSPEC", 0x45: "MOVEMENT", 0x47: "ADD_PARTICLESPAWNER",
+         0x49: "HUDADD", 0x4a: "HUDRM", 0x4b: "HUDCHANGE", 0x4c: "HUD_SET_FLAGS", 0x4d: "HUD_SET_PARAM", 0x4e: "BREATH", 0x51: "LOCAL_PLAYER_ANIMATIONS",
+         0x54: "CLOUD_PARAMS", 0x56: "UPDATE_PLAYER_LIST", 0x59: "NODEMETA_CHANGED", 0x60: "SRP_BYTES_S_B", 0x61: "FORMSPEC_PREPEND",
+         0x62: "MINIMAP_MODES", 0x63: "SET_LIGHTING", 0x64: "SPAWN_PARTICLE_BATCH"}
+READERS = {
+    0x03: lambda r: {"position": r.take("3f"), "seed": r.take("Q"), "step": round(r.take("f"), 5), "ways": r.take("I")},
+    0x27: lambda r: lists(r.long()),
+    0x29: lambda r: {"time": r.take("H"), "speed": r.take("f")},
+    0x2f: lambda r: {"head": r.take("BB"), "sender": r.wide(), "text": r.wide(), "clock": r.take("Q")},
+    0x34: lambda r: {"position": r.take("3f"), "look": r.take("2f")},
+    0x3a: node_definitions, 0x3c: media, 0x3d: item_definitions,
+    0x41: lambda r: sorted(r.text() for _ in range(r.take("H"))),
+    0x43: lambda r: {"name": r.text(), "kept": r.take("B"), "size": r.take("H"), "lists": lists(r.rest())},
+    0x44: lambda r: {"form": r.long().decode("latin1"), "name": r.text()},
+}
+# Different from run to run also with the same server.
+VARIES = {(0x29, "time"), (0x2f, "clock"), (0x34, "position"), (0x34, "look")}
+
+
+def show(v):
+    s = repr(v)
+    return s if len(s) < 160 else s[:157] + "..."
+
+
+def differences(a, b, path=""):
+    if type(a) is dict and type(b) is dict:
+        for k in a:
+            if k not in b: yield f"{path}/{k}: only the reference has it: {show(a[k])}"
+            else: yield from differences(a[k], b[k], f"{path}/{k}")
+        for k in b:
+            if k not in a: yield f"{path}/{k}: the reference does not have it: {show(b[k])}"
+    elif type(a) is list and type(b) is list and len(a) == len(b):
+        for i, (x, y) in enumerate(zip(a, b)): yield from differences(x, y, f"{path}/{i}")
+    elif a != b:
+        if type(a) is bytes and len(a) == len(b):
+            n = sum(x != y for x, y in zip(a, b))
+            yield f"{path}: {n} of {len(a)} bytes differ"
+        else: yield f"{path}: {show(a)} is here {show(b)}"
+
+
+def load(path):
+    out = {}
+    with open(path) as f:
+        for line in f:
+            m = json.loads(line)
+            out.setdefault(m["cmd"], []).append((m["lane"], bytes.fromhex(m["data"])))
+    return out
+
+
+def understand(cmd, data):
+    if cmd not in READERS: return data
+    r = Reader(data)
+    v = READERS[cmd](r)
+    if r.left(): v = {"message": v, "more": r.rest().hex()}
+    if type(v) is dict: v = {k: x for k, x in v.items() if (cmd, k) not in VARIES}
+    return v
+
+
+def compare_blocks(a, b):
+    a, b = ({w: v for w, v in (block(Reader(d)) for _, d in side)} for side in (a, b))
+    both = sorted(set(a) & set(b))
+    bad = {}
+    for w in both:
+        for d in differences(a[w], b[w]): bad.setdefault(d.split(":")[0], []).append((w, d))
+    print(f"BLOCKDATA: {len(a)} blocks, here {len(b)}, {len(both)} in both")
+    for what, found in bad.items(): print(f"  {len(found)} blocks differ in {what}, first {found[0][0]}: {found[0][1]}")
+    return len(bad)
+
+
+def main():
+    a, b = load(sys.argv[1]), load(sys.argv[2])
+    failed = 0
+    for cmd in sorted(set(a) | set(b)):
+        name = NAMES.get(cmd, hex(cmd))
+        left, right = a.get(cmd, []), b.get(cmd, [])
+        if cmd == 0x20:
+            failed += compare_blocks(left, right)
+            continue
+        if cmd in (0x60, 0x31, 0x32): continue
+        if len(left) != len(right): print(f"{name}: {len(left)} messages, here {len(right)}")
+        for i, ((lane, x), (own_lane, y)) in enumerate(zip(left, right)):
+            found = list(differences(understand(cmd, x), understand(cmd, y)))
+            if lane != own_lane: found.append(f"lane {lane} is here {own_lane}")
+            if found:
+                failed += 1
+                print(f"{name} {i}: {len(found)} differences")
+                for d in found[:12]: print("  " + d)
+    print("wire: ok" if not failed else f"wire: {failed} messages differ")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__": sys.exit(main())

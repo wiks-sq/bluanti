@@ -17,8 +17,11 @@ local function due(timer, dtime, divider)
 end
 local blocks_timer, node_timer = every("active_block_mgmt_interval", 2), every("nodetimer_interval", 0.2)
 local sweep_timer = { left = 0, wanted = function() return 0.5 end }
--- Right after the start blocks are looked at more often, so that players do not wait.
+-- Right after the start and when somebody joins, blocks are looked at more often, so that players do not wait.
 local haste = 10
+function E.hurry_blocks() haste = 10 end
+function E.server_step() return f32(tonumber(core.settings:get("dedicated_server_step")) or 0.09) end
+local tell_timer = { left = 0, wanted = E.server_step }
 
 -- Calls `on_timer` for the timers in the mailbox and starts those anew that want it.
 local rung_type = ffi.typeof("const struct { int32_t x, y, z; float timeout, elapsed; } *")
@@ -113,8 +116,9 @@ function E.step_world(dtime, run)
 		end
 	end
 	run(dtime)
-	E.step_objects(dtime)
+	E.step_objects(dtime, due(tell_timer, dtime))
 	if due(sweep_timer, dtime) then E.sweep_objects() end
+	E.send_inventories()
 end
 
 function core.forceload_block(pos)

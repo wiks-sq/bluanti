@@ -3,7 +3,8 @@
 [Luanti](https://www.luanti.org) (formerly Minetest) rebuilt in [Blood](https://github.com/anomalyco/blood), for speed.
 The goal is a server that official Luanti 5.18 clients can join and that runs existing games, at ten times the speed.
 
-**Status: early.** The world generator is done, games load, and their Lua code runs. Nobody can join yet: there is no network code. See [PROGRESS.md](PROGRESS.md).
+**Status: early.** The world generator is done, games load, and their Lua code runs. The network code is new: a test client
+logs in and receives the world, but no official client has been tried yet. See [PROGRESS.md](PROGRESS.md).
 
 ## What works
 
@@ -20,7 +21,8 @@ The goal is a server that official Luanti 5.18 clients can join and that runs ex
   collisions, raycasts, path finding, VoxelManip, schematics, async jobs, scripts of the map generator and more.
 - **Mod security** is always on: mods reach files in their world and nothing else, no bytecode, no `ffi`. Mods that ask
   for an insecure environment or HTTP do not get it.
-- Functions that need players, sounds or particles are not there yet. Calling one is an error that says so.
+- **Network**: Luanti's reliable UDP protocol, SRP logins, definitions, media and blocks. The server listens on 127.0.0.1
+  unless `bind_address` says otherwise, and accepts protocol 54 only, which is that of 5.18.
 
 ## Speed
 
@@ -52,7 +54,9 @@ With many threads bluanti is limited by the speed of the memory, and still far f
 
 ## Not supported yet
 
-- Network and players, active block modifiers, flowing liquids.
+- Active block modifiers and flowing liquids.
+- Rollback recording. Functions about it answer as in a server that has it turned off.
+- Digging, placing, inventories, forms, sounds and particles are written but not yet compared with Luanti.
 - Floatlands and the other map generators (v5, v6, carpathian, valleys, flat, fractal, singlenode).
 - Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
   its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
@@ -74,6 +78,7 @@ Python 3.14.
 ./dev threads      # checks that several threads make the same world as one
 ./dev speed        # times the generators of both
 ./dev explore      # times both complete servers while they generate a large area
+./dev wire         # joins both servers with a test client and compares every message (still finds differences)
 ./dev gate         # everything that must pass before a commit
 ```
 

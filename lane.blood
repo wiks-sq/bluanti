@@ -1,0 +1,429 @@
+/// Luanti's way to send messages over UDP: three lanes for each client, in which messages can be split into datagrams and
+/// repeated until the other side confirms them. This file only thinks; `post.blood` has the socket.
+namespace bluanti
+
+pub const PROTOCOL: u32 = 0x4f45_7403
+/// Datagrams are never larger, so they pass every network whole.
+pub const DATAGRAM: u64 = 512
+/// Protocol number, sender and lane.
+pub const HEAD: u64 = 7
+/// The server's own number. 0 stands for someone who does not have one yet.
+pub const SERVER_ID: u16 = 1
+pub const LANES: u64 = 3
+
+priv const FIRST_SEQ: u16 = 65500
+priv const CONTROL: u8 = 0
+priv const ORIGINAL: u8 = 1
+priv const SPLIT: u8 = 2
+priv const RELIABLE: u8 = 3
+priv const SPLIT_HEAD: u64 = 7
+priv const RELIABLE_HEAD: u64 = 3
+
+/// Nanoseconds.
+pub const MS: u64 = 1_000_000
+priv const TIMEOUT: u64 = 30_000 * MS
+/// For a client that never answered. Its address could be made up.
+priv const HALF_OPEN_TIMEOUT: u64 = 7_500 * MS
+priv const PING_EVERY: u64 = 5_000 * MS
+
+/// How many datagrams may be on their way at once. Clients accept far more, but larger numbers only fill queues.
+priv const MOST_FLYING: f64 = 2048.0
+priv const LEAST_FLYING: f64 = 32.0
+/// How much a client may make the server remember: messages that arrive in pieces or too early.
+priv const MOST_HELD: u64 = 16 << 20
+priv const MOST_HELD_HALF_OPEN: u64 = 1 << 16
+/// Memory for a piece that is still missing.
+priv const LISTED: u64 = 24
+
+/// Datagrams one after another, and where each of them ends.
+pub struct Outbox { pub bytes: Vec<u8> = [], pub ends: Vec<u64> = [] }
+priv fn Outbox.add(mut o: Outbox, datagram: [u8]) {
+    o.bytes.push_bytes(datagram)
+    o.ends.push(o.bytes.len())
+}
+pub fn Outbox.clear(mut o: Outbox) {
+    o.bytes.clear()
+    o.ends.clear()
+}
+
+/// A datagram that the other side has to confirm.
+priv struct Flying { data: Vec<u8> = [], sent: u64 = 0, resends: u32 = 0, passed: u32 = 0, done: bool = true }
+
+/// A message that arrives in pieces.
+priv struct Pieces { parts: Vec<Vec<u8>>, left: u64, bytes: u64, since: u64, reliable: bool }
+
+priv struct Lane {
+    /// Number of the next reliable datagram to come, and those that came too early.
+    next_in: u16 = FIRST_SEQ
+    early: Map<u16, Vec<u8>> = Map.new()
+    pieces: Map<u16, Pieces> = Map.new()
+    /// Datagrams that wait for their turn. They get their number when they leave.
+    queue: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    split_out: u16 = FIRST_SEQ
+    /// Datagrams from `lowest` up to `next_out`, each at its number modulo the length, which is a power of two.
+    ring: Vec<Flying>
+    lowest: u16 = FIRST_SEQ
+    next_out: u16 = FIRST_SEQ
+    /// When the first of them has to be repeated, or earlier.
+    due: u64 = std.u64.MAX
+}
+
+/// One client as the transport sees it.
+pub struct Peer {
+    pub id: u16
+    priv lanes: Vec<Lane>
+    /// Whether it has used the number it was given, which shows that its address is real.
+    pub open: bool = false
+    priv heard: u64
+    priv pinged: u64
+    /// Smoothed round trip and how much it varies, in nanoseconds. 0 before the first answer.
+    pub round_trip: f64 = 0.0
+    priv jitter: f64 = 0.0
+    /// How many datagrams may be on their way, and up to where that number grows fast.
+    priv window: f64 = 64.0
+    priv knee: f64 = MOST_FLYING
+    priv flying: u64 = 0
+    /// Until then, losses are part of one that was noticed already.
+    priv calm: u64 = 0
+    priv held: u64 = 0
+    pub sent: u64 = 0
+    pub resent: u64 = 0
+}
+
+/// How things stand with a client after one of its datagrams.
+@derive(Copy, Eq)
+pub enum Standing { Fine, Left, Misbehaves }
+
+pub fn Peer.new(id: u16, now: u64) -> Peer {
+    let lanes: Vec<Lane> = []
+    for _ in 0..LANES { lanes.push(Lane { ring: Vec.filled(64, Flying {}) }) }
+    Peer { id, lanes, heard: now, pinged: now }
+}
+
+@overflow(wrap)
+priv fn Lane.count(l: Lane) -> u16 { l.next_out - l.lowest }
+@overflow(wrap)
+priv fn Lane.place(l: Lane, seq: u16) -> u64 { seq.to_u64() & l.ring.len() - 1 }
+
+/// Begins a datagram for a lane. The number of a reliable one follows later.
+priv fn begin(lane: u64, reliable: bool) -> Vec<u8> {
+    let d: Vec<u8> = Vec.with_capacity(DATAGRAM)
+    push_be32(mut d, PROTOCOL)
+    push_be16(mut d, SERVER_ID)
+    d.push_byte(lane.to_u8())
+    if reliable { for b in [RELIABLE, 0, 0] { d.push_byte(b) } }
+    d
+}
+priv fn push_be16(mut d: Vec<u8>, n: u16) {
+    d.push_byte((n >> 8).to_u8())
+    d.push_byte((n & 0xff).to_u8())
+}
+priv fn push_be32(mut d: Vec<u8>, n: u32) {
+    push_be16(mut d, (n >> 16).to_u16())
+    push_be16(mut d, (n & 0xffff).to_u16())
+}
+
+/// Tells a new client its number.
+pub fn Peer.greet(mut p: Peer) {
+    let d = begin(0, true)
+    d.push_byte(CONTROL)
+    d.push_byte(1)
+    push_be16(mut d, p.id)
+    p.lanes[0].queue.push_back(d)
+}
+
+/// The datagram that ends a connection.
+pub fn farewell() -> Vec<u8> {
+    let d = begin(0, false)
+    d.push_byte(CONTROL)
+    d.push_byte(3)
+    d
+}
+
+/// Takes a message to send. Reliable ones wait for [[Peer.pump]], others go to `out` right away.
+@overflow(wrap)
+pub fn Peer.send(mut p: Peer, lane: u64, reliable: bool, data: [u8], mut out: Outbox) {
+    let room = DATAGRAM - HEAD - if reliable { RELIABLE_HEAD } else { 0 }
+    let l = lane
+    if data.len() + 1 <= room {
+        let d = begin(l, reliable)
+        d.push_byte(ORIGINAL)
+        d.push_bytes(data)
+        if reliable { p.lanes[l].queue.push_back(d) } else { out.add(d) }
+        return
+    }
+    let step = room - SPLIT_HEAD
+    let count = (data.len() + step - 1) / step
+    let seq = p.lanes[l].split_out
+    p.lanes[l].split_out += 1
+    for i in 0..count {
+        let d = begin(l, reliable)
+        d.push_byte(SPLIT)
+        push_be16(mut d, seq)
+        push_be16(mut d, (count & 0xffff).to_u16())
+        push_be16(mut d, (i & 0xffff).to_u16())
+        d.push_bytes(data[i * step..std.num.min((i + 1) * step, data.len())])
+        if reliable { p.lanes[l].queue.push_back(d) } else { out.add(d) }
+    }
+}
+
+/// How many bytes of a message fit when it has to arrive in at most 65,535 pieces.
+pub const LARGEST_MESSAGE: u64 = 0xffff * (DATAGRAM - HEAD - RELIABLE_HEAD - SPLIT_HEAD)
+
+/// Handles a datagram without its head. Answers go to `out`, complete messages to `got`.
+pub fn Peer.receive(mut p: Peer, lane: u64, data: [u8], now: u64, mut out: Outbox, mut got: Vec<Vec<u8>>) -> Standing {
+    if p.open { p.heard = now }
+    if data.is_empty() { return .Fine }
+    if data[0] != RELIABLE { return p.open_up(lane, data, false, now, mut got) }
+    if data.len() < RELIABLE_HEAD { return .Fine }
+    let seq = std.bytes.load_u16_be(data, 1)
+    let ack = begin(lane, false)
+    ack.push_byte(CONTROL)
+    ack.push_byte(0)
+    push_be16(mut ack, seq)
+    out.add(ack)
+    let ahead = distance(p.lanes[lane].next_in, seq)
+    // An old one: the first confirmation got lost.
+    if ahead >= 0x8000 { return .Fine }
+    let inside = data[RELIABLE_HEAD..]
+    if ahead > 0 {
+        if !p.lanes[lane].early.contains(seq) {
+            p.held += inside.len()
+            p.lanes[lane].early.insert(seq, inside.to_vec())
+        }
+        return p.judge()
+    }
+    p.lanes[lane].next_in = after(seq)
+    let standing = p.open_up(lane, inside, true, now, mut got)
+    while standing == .Fine {
+        let next = p.lanes[lane].next_in
+        let .Some(waiting) = p.lanes[lane].early.lookup(next) else { break }
+        let _ = p.lanes[lane].early.remove(next) ?? waiting
+        p.held -= waiting.len()
+        p.lanes[lane].next_in = after(next)
+        standing = p.open_up(lane, waiting, true, now, mut got)
+    }
+    standing
+}
+
+@overflow(wrap)
+priv fn distance(from: u16, to: u16) -> u16 { to - from }
+@overflow(wrap)
+priv fn after(seq: u16) -> u16 { seq + 1 }
+
+priv fn Peer.most_held(p: Peer) -> u64 { if p.open { MOST_HELD } else { MOST_HELD_HALF_OPEN } }
+priv fn Peer.judge(p: Peer) -> Standing { if p.held > p.most_held() { .Misbehaves } else { .Fine } }
+
+/// Handles what is inside a datagram. Nonsense is ignored, as in Luanti.
+priv fn Peer.open_up(mut p: Peer, lane: u64, data: [u8], reliable: bool, now: u64, mut got: Vec<Vec<u8>>) -> Standing {
+    if data.len() < 2 { return .Fine }
+    match data[0] {
+        CONTROL => {
+            if data[1] == 0 && data.len() >= 4 { p.confirmed(lane, std.bytes.load_u16_be(data, 2), now) }
+            if data[1] == 3 { return .Left }
+        }
+        ORIGINAL => got.push(data[1..].to_vec())
+        SPLIT => {
+            if data.len() <= SPLIT_HEAD { return .Fine }
+            let seq = std.bytes.load_u16_be(data, 1)
+            let count = std.bytes.load_u16_be(data, 3).to_u64()
+            let i = std.bytes.load_u16_be(data, 5).to_u64()
+            if i >= count { return .Fine }
+            let part = data[SPLIT_HEAD..]
+            // The list of pieces takes memory before the first of them is there.
+            if !p.lanes[lane].pieces.contains(seq) {
+                if p.held + LISTED * count > p.most_held() { return .Misbehaves }
+                p.held += LISTED * count
+            }
+            let whole = p.lanes[lane].add_piece(seq, count, i, part, reliable, now)
+            match whole {
+                .Kept => {
+                    p.held += part.len()
+                    return p.judge()
+                }
+                .Ignored => {}
+                .Whole { message } => {
+                    p.held -= LISTED * count + message.len() - part.len()
+                    got.push(message)
+                }
+            }
+        }
+        _ => {}
+    }
+    .Fine
+}
+
+priv enum Added { Kept, Ignored, Whole { message: Vec<u8> } }
+
+priv fn Lane.add_piece(mut l: Lane, seq: u16, count: u64, i: u64, part: [u8], reliable: bool, now: u64) -> Added {
+    let k = l.pieces.ensure(seq, Pieces { parts: Vec.filled(count, []), left: count, bytes: 0, since: now, reliable })
+    let whole = false
+    let kept = false
+    l.pieces.with_value_mut(k, { mut q =>
+        if q.parts.len() == count && q.reliable == reliable && q.parts[i].is_empty() {
+            q.parts[i] = part.to_vec()
+            q.left -= 1
+            q.bytes += part.len()
+            kept = true
+            whole = q.left == 0
+        }
+    })
+    if !whole { return if kept { .Kept } else { .Ignored } }
+    let .Some(q) = l.pieces.remove(seq) else { return .Ignored }
+    let message: Vec<u8> = Vec.with_capacity(q.bytes)
+    for piece in q.parts { message.push_bytes(piece) }
+    .Whole { message }
+}
+
+/// The other side has a datagram.
+@overflow(wrap)
+priv fn Peer.confirmed(mut p: Peer, lane: u64, seq: u16, now: u64) {
+    let from = p.lanes[lane].lowest
+    if distance(from, seq) >= p.lanes[lane].count() { return }
+    let at = p.lanes[lane].place(seq)
+    if p.lanes[lane].ring[at].done { return }
+    p.lanes[lane].ring[at].done = true
+    p.lanes[lane].ring[at].data = []
+    if p.lanes[lane].ring[at].resends == 0 { p.measure((now - p.lanes[lane].ring[at].sent).to_f64()) }
+    // Only a window that is used shows that a larger one would work.
+    if 2.0 * p.flying.to_f64() >= p.window { p.window = std.num.min(p.window + if p.window < p.knee { 1.0 } else { 1.0 / p.window }, MOST_FLYING) }
+    p.flying -= 1
+    while p.lanes[lane].lowest != p.lanes[lane].next_out && p.lanes[lane].ring[p.lanes[lane].place(p.lanes[lane].lowest)].done { p.lanes[lane].lowest += 1 }
+    // When later ones arrive again and again, the first is lost: no need to wait for its time to run out.
+    let lowest = p.lanes[lane].lowest
+    if lowest == p.lanes[lane].next_out || distance(lowest, seq) >= p.lanes[lane].count() { return }
+    let first = p.lanes[lane].place(lowest)
+    p.lanes[lane].ring[first].passed += 1
+    if p.lanes[lane].ring[first].passed == 3 && p.lanes[lane].ring[first].resends == 0 {
+        p.lanes[lane].ring[first].sent = 0
+        p.lanes[lane].due = 0
+    }
+}
+
+priv fn Peer.measure(mut p: Peer, ns: f64) {
+    if p.round_trip == 0.0 {
+        p.round_trip = ns
+        p.jitter = ns / 2.0
+        return
+    }
+    p.jitter = 0.75 * p.jitter + 0.25 * (p.round_trip - ns).abs()
+    p.round_trip = 0.875 * p.round_trip + 0.125 * ns
+}
+
+/// How long to wait for a confirmation.
+priv fn Peer.patience(p: Peer, resends: u32) -> u64 {
+    let ns = if p.round_trip == 0.0 { 500.0 * MS.to_f64() } else { (p.round_trip + 4.0 * p.jitter).clamp(100.0 * MS.to_f64(), 2000.0 * MS.to_f64()) }
+    for _ in 0..std.num.min(resends, 8) { ns *= 1.5 }
+    ns.to_u64()
+}
+
+/// Something got lost, so send less for now.
+@overflow(wrap)
+priv fn Peer.slow_down(mut p: Peer, now: u64) {
+    if now < p.calm { return }
+    p.calm = now + p.round_trip.to_u64() + MS
+    p.knee = std.num.max(p.window * 0.7, LEAST_FLYING)
+    p.window = p.knee
+}
+
+/// Sends what may be sent now, and again what seems to be lost. False when the client has been silent for too long.
+@overflow(wrap)
+pub fn Peer.pump(mut p: Peer, now: u64, mut out: Outbox) -> bool {
+    if now > p.heard && now - p.heard > (if p.open { TIMEOUT } else { HALF_OPEN_TIMEOUT }) { return false }
+    if p.open && now > p.pinged && now - p.pinged >= PING_EVERY {
+        p.pinged = now
+        let d = begin(0, true)
+        d.push_byte(CONTROL)
+        d.push_byte(2)
+        p.lanes[0].queue.push_back(d)
+        for l in 0..LANES { p.held -= p.lanes[l].forget(now) }
+    }
+    // A stranger gets one answer to each of its datagrams, or the server could be used to flood somebody else.
+    for l in 0..LANES { if p.open && now >= p.lanes[l].due { p.repeat(l, now, mut out) } }
+    for l in 0..LANES { while p.flying.to_f64() < p.window && p.lanes[l].count() < 2048 {
+        let .Some(d) = p.lanes[l].queue.pop_front() else { break }
+        if p.lanes[l].count().to_u64() == p.lanes[l].ring.len() { p.lanes[l].widen() }
+        let seq = p.lanes[l].next_out
+        std.bytes.store_u16_be_slice(mut d, HEAD + 1, seq)
+        out.add(d)
+        let at = p.lanes[l].place(seq)
+        p.lanes[l].ring[at] = Flying { data: d, sent: now, done: false }
+        p.lanes[l].next_out += 1
+        p.lanes[l].due = std.num.min(p.lanes[l].due, now + p.patience(0))
+        p.flying += 1
+        p.sent += 1
+    } }
+    true
+}
+
+/// Sends the first confirmation again, for a client that still does not know its number.
+@overflow(wrap)
+pub fn Peer.remind(mut p: Peer, mut out: Outbox) {
+    if p.lanes[0].count() == 0 { return }
+    let at = p.lanes[0].place(p.lanes[0].lowest)
+    if p.lanes[0].ring[at].done || p.lanes[0].ring[at].resends > 6 { return }
+    p.lanes[0].ring[at].resends += 1
+    out.add(p.lanes[0].ring[at].data)
+}
+
+@overflow(wrap)
+priv fn Peer.repeat(mut p: Peer, l: u64, now: u64, mut out: Outbox) {
+    let due = std.u64.MAX
+    let lost = false
+    for i in 0..p.lanes[l].count() {
+        let at = p.lanes[l].place(p.lanes[l].lowest + i)
+        if p.lanes[l].ring[at].done { continue }
+        let wait = p.patience(p.lanes[l].ring[at].resends)
+        if now - p.lanes[l].ring[at].sent >= wait {
+            p.lanes[l].ring[at].sent = now
+            p.lanes[l].ring[at].resends += 1
+            out.add(p.lanes[l].ring[at].data)
+            p.resent += 1
+            lost = true
+            wait = p.patience(p.lanes[l].ring[at].resends)
+        }
+        due = std.num.min(due, p.lanes[l].ring[at].sent + wait)
+    }
+    p.lanes[l].due = due
+    if lost { p.slow_down(now) }
+}
+
+/// Doubles the room for datagrams that are on their way.
+@overflow(wrap)
+priv fn Lane.widen(mut l: Lane) {
+    let old = std.mem.take(mut l.ring)
+    l.ring = Vec.filled(2 * old.len(), Flying {})
+    for i in 0..l.count() {
+        let seq = l.lowest + i
+        let to = l.place(seq)
+        std.mem.swap(mut l.ring[to], mut old[seq.to_u64() & old.len() - 1])
+    }
+}
+
+/// Drops pieces of unreliable messages of which the rest never came. Returns how much memory they took.
+priv fn Lane.forget(mut l: Lane, now: u64) -> u64 {
+    let freed: u64 = 0
+    for seq in l.pieces.keys() {
+        let old = false
+        if l.pieces.get_view(seq) is .Some(q) { if !q.reliable && now - q.since > TIMEOUT {
+            old = true
+            freed += q.bytes + LISTED * q.parts.len()
+        } }
+        if old { let _ = l.pieces.take_or(seq, Pieces { parts: [], left: 0, bytes: 0, since: 0, reliable: false }) }
+    }
+    freed
+}
+
+/// When [[Peer.pump]] has something to do again, if nothing happens before.
+pub fn Peer.next_due(p: Peer) -> u64 {
+    let due = if p.open { std.num.min(p.pinged + PING_EVERY, p.heard + TIMEOUT) } else { p.heard + HALF_OPEN_TIMEOUT }
+    if p.open { for l in p.lanes { due = std.num.min(due, l.due) } }
+    due
+}
+
+/// Whether everything it was sent has arrived.
+pub fn Peer.is_done(p: Peer) -> bool {
+    if p.flying != 0 { return false }
+    for l in p.lanes { if !l.queue.is_empty() { return false } }
+    true
+}

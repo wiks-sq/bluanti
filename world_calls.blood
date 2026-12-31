@@ -73,12 +73,12 @@ pub fn bl_fetch(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32
     }
 }
 
-/// Replaces a node. Returns 1, or 0 where nothing is in memory.
+/// Replaces a node. `kind` is one of [[NODE_ADDED]] and so on. Returns 1, or 0 where nothing is in memory.
 @c_fn("bl_set_node")
-pub fn bl_set_node(world: u64, x: i32, y: i32, z: i32, id: u16, param1: u8, param2: u8) -> i32 {
+pub fn bl_set_node(world: u64, x: i32, y: i32, z: i32, id: u16, param1: u8, param2: u8, kind: i32) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
         std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
-            if w.set_node(Pos.at(x, y, z), id, param1, param2) { 1 } else { 0 }
+            if w.set_node(Pos.at(x, y, z), id, param1, param2, kind) { 1 } else { 0 }
         }) ?? 0
     }
 }

@@ -47,8 +47,10 @@ pub struct Block {
     pub stale: bool = false
     /// Listed among the blocks whose light changed.
     pub touched: bool = false
-    /// Goes up with every change clients must hear about.
+    /// Goes up with every change of its nodes or light.
     pub edition: u32 = 0
+    /// Seconds for which nobody needed the block.
+    pub idle: f32 = 0.0
 }
 
 pub fn Block.blank() -> Block { Block { ids: Vec.filled(BLOCK, IGNORE), light: Vec.filled(BLOCK, 0), param2: Vec.filled(BLOCK, 0) } }
@@ -261,13 +263,25 @@ pub fn put_meta_body(mut out: Vec<u8>, m: NodeMeta, disk: bool) {
     out.push_bytes(m.inventory)
 }
 
-/// The block as stored in `map.sqlite`, or as sent to clients when `names` is absent.
-pub fn Packer.pack(mut p: Packer, b: Block, names: Option<view Nodes>) -> Vec<u8> {
-    p.flatten(b, names)
+/// The block as stored in `map.sqlite`.
+pub fn Packer.pack(mut p: Packer, b: Block, names: view Nodes) -> Vec<u8> {
+    p.flatten(b, .Some(names))
     let out: Vec<u8> = [FORMAT]
-    let options = std.compress.zstd.EncodeOptions { window_log: 17, checksum: false, content_size: .Some(p.raw.len()) }
-    std.compress.zstd.compress_options_with_scratch_into(p.raw, options, mut p.zip, mut out)
+    p.press(mut out)
     out
+}
+
+/// Appends the block as clients get it, which do not learn hidden text.
+pub fn Packer.pack_for_clients(mut p: Packer, b: Block, mut out: Vec<u8>) {
+    p.flatten(b, .None)
+    p.press(mut out)
+    // The version of what is only for the network, of which there is nothing yet.
+    out.push_byte(2)
+}
+
+priv fn Packer.press(mut p: Packer, mut out: Vec<u8>) {
+    let options = std.compress.zstd.EncodeOptions { window_log: 17, checksum: false, content_size: .Some(p.raw.len()) }
+    let _ = std.compress.zstd.compress_options_with_scratch_into(p.raw, options, mut p.zip, mut out)
 }
 
 /// Like [[Packer.unpack]], but nodes that no loaded game defines get an id of their own and are kept.

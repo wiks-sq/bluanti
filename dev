@@ -12,7 +12,8 @@
 #   threads     generate with several threads and check that the result is what one thread makes
 #   speed       time the generator on the same chunks, both implementations
 #   explore     time complete servers while a mod has a large area generated
-#   gate        everything above but speed and explore: run before every commit
+#   wire        join both servers with the same client and compare every message they send
+#   gate        everything above but speed, explore and wire: run before every commit
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 export PATH="$HOME/.blood/bin:$PATH"
@@ -88,6 +89,7 @@ threads() {
   return $failed
 }
 explore() { LUANTI_REF=$cache ./tools/explore.sh 14; }
+wire() { ./tools/wire/wire.sh "$cache/wire" "$cache/minetest_game" 12 singer "chat hello"; }
 
 setup() { ./tools/setup.sh; }
 api() { ./tools/api.sh; }
@@ -109,7 +111,7 @@ together() {
 gate() { [[ -d vendor/luajit ]] || setup; together check tests build; together parity resave threads api defs; echo "gate: ok"; }
 
 case ${1:-} in
-  setup | check | build | reference | parity | api | defs | resave | threads | speed | explore | gate) "$1" ;;
+  setup | check | build | reference | parity | api | defs | resave | threads | speed | explore | wire | gate) "$1" ;;
   test) tests ;;
-  *) sed -n '2,16p' "$0"; exit 2 ;;
+  *) sed -n '2,17p' "$0"; exit 2 ;;
 esac

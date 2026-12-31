@@ -100,7 +100,7 @@ pub fn resave(dir: str, mut nodes: Nodes) -> Resaved needs { std.sys.Clock, std.
         let t1 = std.sys.Clock.now()
         let b = try { p.unpack_all(data, mut nodes)? } catch { _ => fail BadWorld { why: "${dir}: block (${at.x},${at.y},${at.z}) cannot be read" } }
         let t2 = std.sys.Clock.now()
-        done.push((at, p.pack(b, .Some(nodes))))
+        done.push((at, p.pack(b, nodes)))
         r.pack += std.sys.Clock.now() - t2
         r.load += t1 - t0
         r.unpack += t2 - t1
