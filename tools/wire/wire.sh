@@ -6,8 +6,8 @@
 # chunks are made. Afterwards the real Luanti opens the worlds that both have saved, and the client joins once more: what
 # bluanti writes to disk has to mean the same to Luanti as what Luanti writes. The mod `calm` takes away active block
 # modifiers, because they roll dice. EXTRA_SETTINGS adds lines to both configurations, EXTRA_MODS are more folders of
-# tools/wire to load as mods. PASSWORD_AFTER is the password that the script gives the player. The servers listen on PORT
-# and the one after it.
+# tools/wire to load as mods. COMPARE has more arguments for compare.py. PASSWORD_AFTER is the password that the script
+# gives the player. The servers listen on PORT and the one after it.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 [[ $# -ge 4 ]] || { sed -n '2,3p' "$0"; exit 2; }
@@ -83,7 +83,7 @@ different=0
 for recording in "$out"/luanti/wire*.jsonl; do
   who=$(basename "$recording" .jsonl)
   [[ $who == wire ]] || echo "what ${who#wire.} was told:"
-  python3 -I tools/wire/compare.py "$recording" "$out/bluanti/$who.jsonl" || different=1
+  python3 -I tools/wire/compare.py "$recording" "$out/bluanti/$who.jsonl" ${COMPARE:-} || different=1
 done
 
 echo "what both wrote down about players:"

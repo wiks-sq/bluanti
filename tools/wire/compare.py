@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Compares what two servers sent to the same client: compare.py REFERENCE.jsonl OWN.jsonl [--saved-apart]
+"""Compares what two servers sent to the same client: compare.py REFERENCE.jsonl OWN.jsonl [--saved-apart] [--acts]
 
 Both files come from client.py. Messages are taken apart, and every difference is named. What has to differ, like times and
 random numbers, is left out by name in `VARIES`. Exit code 1 when anything else differs. --saved-apart is for two worlds that were saved at
-different moments: how far furnaces are and the weather are left out too.
+different moments: how far furnaces are and the weather are left out too. --acts is for the mod `burst`, which says in the
+chat when something new begins: then messages about the map are also compared one by one, not only what the client knows in
+the end.
 """
 import itertools, json, re, struct, sys, zlib
 from compression import zstd
@@ -402,6 +404,46 @@ def bones_in_order(life):
     return out
 
 
+def acts_of(path):
+    """What the client was told about the map in each act, which lasts until the next act or scene: changes of nodes and of
+    metadata in the order they came, and the blocks that came again."""
+    out, act = [], None
+    with open(path) as f:
+        for line in f:
+            m = json.loads(line)
+            cmd, data = m["cmd"], bytes.fromhex(m["data"])
+            if cmd == 0x2f:
+                text = understand(cmd, data)["text"]
+                if text.startswith(("act ", "scene ")): act = {"name": text, "changes": [], "blocks": {}}
+                if text.startswith("act "): out.append(act)
+            elif act is None: continue
+            elif cmd in (0x21, 0x22): act["changes"].append([NAMES[cmd], *Reader(data).take("3h"), data[6:].hex()])
+            elif cmd == 0x59: act["changes"].append([NAMES[cmd], [[*at, meta] for at, meta in understand(cmd, data).items()]])
+            elif cmd == 0x20:
+                where, b = block(Reader(data))
+                act["blocks"].setdefault(str(where), []).append(b)
+    return out
+
+
+def compare_acts(a, b):
+    """The number of acts that differ."""
+    if [act["name"] for act in a] != [act["name"] for act in b]:
+        print("acts: not the same ones")
+        return 1
+    failed = 0
+    for i, (left, right) in enumerate(zip(a, b)):
+        found = [f"{where}: {len(left['blocks'].get(where, []))} times, here {len(right['blocks'].get(where, []))}"
+                 for where in sorted({*left["blocks"], *right["blocks"]}) if len(left["blocks"].get(where, [])) != len(right["blocks"].get(where, []))]
+        found += differences(left["changes"], right["changes"], "changes")
+        for where in left["blocks"]: found += differences(left["blocks"][where][-1:], right["blocks"].get(where, [])[-1:], where)
+        if not found: continue
+        failed += 1
+        print(f"act {i}, {left['name']}: {len(found)} differences")
+        for d in found[:6]: print("  " + d)
+    print(f"acts: {len(a)}, with {sum(len(act['changes']) for act in a)} messages about changes and {sum(len(v) for act in a for v in act['blocks'].values())} blocks, {failed} differ")
+    return failed
+
+
 def furnaces_apart(side):
     """Leaves out how far furnaces are and what the weather is, for worlds that were saved at different moments."""
     for cmd in (0x54, 0x63): side.pop(cmd, None)
@@ -440,7 +482,7 @@ def main():
         name_hud(side)
         unfold_inventories(side)
         sounds(side)
-    failed = 0
+    failed = compare_acts(acts_of(sys.argv[1]), acts_of(sys.argv[2])) if "--acts" in sys.argv else 0
     left, right = objects(a.pop("objects")), objects(b.pop("objects"))
     print("objects: " + (", ".join(f"{len(v)} {k}" for k, v in sorted(left.items())) or "none"))
     found = list(differences(left, right))

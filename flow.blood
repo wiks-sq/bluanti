@@ -73,6 +73,8 @@ pub struct Flow {
     /// Thick liquids that have not reached their level yet.
     priv again: Vec<Pos> = []
     pub washed: Vec<Washed> = []
+    /// Blocks that the round changed and that clients have not heard of.
+    priv changed: Vec<Pos> = []
     /// Places above which a node may fall.
     pub falling: Vec<Pos> = []
     /// A change that a mod has to agree to.
@@ -299,6 +301,7 @@ priv fn Live.wash(mut w: Live, a: Pour) {
 
 /// Ends the round: lights the nodes that changed and keeps what is left for the next one.
 pub fn Live.flow_end(mut w: Live) {
+    let chunk = !w.flow.joined
     w.flow.joined = false
     for p in std.mem.take(mut w.flow.again) {
         let slot = w.map.find(block_of(p))
@@ -311,11 +314,19 @@ pub fn Live.flow_end(mut w: Live) {
     }
     if !old.is_empty() {
         w.day.replaced_all(mut w.map, w.world.nodes, old)
-        w.note_changes(true)
+        let changed = w.note_light()
+        if chunk { for p in changed { w.arrived(p, true) } } else { w.flow.changed = changed }
     }
     let later = w.flow.waiting.take()
     std.mem.swap(mut w.flow.waiting, mut w.flow.now)
     for p in later { w.flow.waiting.push(p) }
+}
+
+/// Clients need the blocks that the last round changed, but not in a hurry. This comes after what mods do because of the
+/// round.
+pub fn Live.flow_tell(mut w: Live) {
+    for p in std.mem.take(mut w.flow.changed) { w.outdate(p, true) }
+    w.audience.count_blocks(false)
 }
 
 /// Gives up the oldest nodes when the queue has been growing for `patience` nanoseconds and holds more than `most`.

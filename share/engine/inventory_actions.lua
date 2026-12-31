@@ -398,7 +398,8 @@ E.on_message(0x31, function(c)
 		if place.kind == "player" and place.name == s.name and list then E.inventory_mispredicted(c.player, list) end
 	end
 	touch(a.from, a.from_list)
-	if moving then touch(a.to, a.to_list) end
+	-- The other inventory. Of a player each list is noted, because clients get those one by one.
+	if moving and (a.to.key ~= a.from.key or a.to.kind == "player") then touch(a.to, a.to_list) end
 
 	local interacts = c.privs.interact
 	local function may_use(place)

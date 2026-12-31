@@ -1,0 +1,142 @@
+# What happens in both servers for ./dev burst. The mod in tools/wire/burst has the acts.
+# An act is compared message by message, so it starts when the one before is over.
+join dancer
+wait 2
+chat /burst turn
+wait 2
+chat /burst stand
+wait 3
+chat /burst build
+wait 4
+# `/burst KIND N`: N times something that may count as a change, then one node. Three changes are few, four are many.
+chat /burst node 2
+chat /burst node 3
+chat /burst node_far 2
+chat /burst node_far 3
+chat /burst swap 2
+chat /burst swap 3
+chat /burst remove 2
+chat /burst remove 3
+chat /burst again 2
+chat /burst again 3
+chat /burst again_there 2
+chat /burst again_there 3
+chat /burst ignore 2
+chat /burst ignore 3
+chat /burst lamp 2
+chat /burst lamp 3
+chat /burst level 2
+chat /burst level 3
+chat /burst meta 2
+chat /burst meta 3
+chat /burst meta_there 2
+chat /burst meta_there 3
+chat /burst private 2
+chat /burst private 3
+chat /burst mark 2
+chat /burst mark 3
+chat /burst table 2
+chat /burst table 3
+chat /burst slot 2
+chat /burst slot 3
+chat /burst size 2
+chat /burst size 3
+chat /burst manip 2
+chat /burst manip 3
+chat /burst manip_unlit 2
+chat /burst manip_unlit 3
+chat /burst manip_empty 2
+chat /burst manip_empty 3
+chat /burst light 2
+chat /burst light 3
+chat /burst schematic 2
+chat /burst schematic 3
+chat /burst tree 2
+chat /burst tree 3
+chat /burst nowhere 2
+chat /burst nowhere 3
+chat /burst swap_nowhere 2
+chat /burst swap_nowhere 3
+chat /burst remove_nowhere 2
+chat /burst remove_nowhere 3
+chat /burst delete_nowhere 2
+chat /burst delete_nowhere 3
+# These do not count, however many there are.
+chat /burst timer 6
+chat /burst meta_nowhere 6
+chat /burst light_nowhere 6
+chat /burst meta_same 6
+chat /burst meta_none 6
+chat /burst table_none 6
+chat /burst slot_none 6
+chat /burst item_none 6
+# In one call, and very many.
+chat /burst bulk 3
+chat /burst bulk 4
+chat /burst many 3
+chat /burst many 200
+# Distances.
+chat /burst thirty
+chat /burst five
+chat /burst hundred
+chat /burst hundred_and_one
+chat /burst come
+chat /burst go
+# Metadata, and what comes together with it.
+chat /burst order
+chat /burst lost
+chat /burst kept
+chat /burst cleared
+chat /burst lists
+chat /burst no_lists
+chat /burst ask
+# Blocks that are asked for, and chunks that are generated.
+chat /burst emerged 2
+wait 1
+chat /burst emerged 3
+wait 1
+chat /burst generate_inside 3
+wait 2
+chat /burst generate_outside 1
+wait 2
+chat /burst generate_outside 3
+wait 2
+# Liquids flow once a second.
+chat /burst basin
+wait 2
+chat /burst sap
+wait 6
+chat /burst boat
+wait 2
+chat /burst dry
+wait 8
+# The singer watches from 15 nodes away what the dancer does.
+chat /burst closer
+wait 5
+chat /burst by_hand
+as dancer item 0
+as dancer place -3 55 150 -3 56 150
+chat /burst by_hand
+as dancer item 1
+as dancer place -3 55 148 -3 56 148
+chat /burst by_hand
+as dancer item 3
+as dancer place -3 55 152 -3 56 152
+chat /burst by_hand
+as dancer dig -3 56 148 -3 57 148
+# Into the box, inside it, to another one, and out again.
+chat /burst by_hand
+as dancer action Move 5 current_player main 2 nodemeta:2,56,149 main 0
+chat /burst by_hand
+as dancer action Move 2 nodemeta:2,56,149 main 0 nodemeta:2,56,149 main 1
+chat /burst by_hand
+as dancer action Move 2 nodemeta:2,56,149 main 0 nodemeta:3,56,149 main 1
+chat /burst by_hand
+as dancer action MoveSomewhere 2 nodemeta:2,56,149 main 1 current_player main
+chat /burst by_hand
+as dancer action Drop 1 nodemeta:3,56,149 main 1
+chat /burst by_hand
+as dancer action Move 1 nodemeta:3,56,149 nothing 1 current_player main 1
+wait 1
+chat /burst home
+wait 3

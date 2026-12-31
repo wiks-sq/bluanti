@@ -251,7 +251,7 @@ priv fn outing(slow: bool, far: i32, steps: u64) -> Vec<u64> {
         }
         // As at the end of every step of the server.
         let letters: Vec<Letter> = []
-        w.tell_edits(mut letters)
+        w.tell_changes([], 0, mut letters)
         let chosen: Vec<Choice> = []
         let changed = std.mem.take(mut w.map.changes)
         let openings = std.mem.take(mut w.map.openings)
@@ -280,32 +280,86 @@ priv fn outing(slow: bool, far: i32, steps: u64) -> Vec<u64> {
     log
 }
 
-test "clients hear of a changed node before its block changes as a whole" {
-    let world = Registry.new().finish(1, V7 {})
-    let w = Live.sketch(world, Pos.at(5, 5, 5), 31007)
+/// A world with one client who has the block at `block`, 13 nodes from the middle of its first layer.
+fn watched_world(block: Pos) -> Live {
+    let w = Live.sketch(Registry.new().finish(1, V7 {}), Pos.at(5, 5, 5), 31007)
     let r = Pcg.new(1)
     w.map = rough_world(mut r, w.world.nodes)
-    let block = Pos.at(0, 0, 0)
     if w.map.find(block) == NOWHERE { let _ = w.map.insert(block, made_up(block)) }
-    w.audience.viewers.push(Viewer { peer: 2, angle: 1.4, range: 50 })
+    w.audience.viewers.push(Viewer { peer: 2, angle: 1.4, range: 50, feet: [80.0, 0.0, 210.0] })
     w.audience.viewers[0].sent.insert(place_key(block))
+    w
+}
+
+test "clients hear of changes at the end of the step, in order" {
+    let block = Pos.at(0, 0, 0)
+    let w = watched_world(block)
     let letters: Vec<Letter> = []
 
     // The node first, then the block: one message, and the block is needed again.
     assert w.set_node(Pos.at(3, 4, 5), 200, 0, 0, NODE_ADDED)
     w.outdate(block, false)
     assert w.audience.viewers[0].has(block)
-    w.tell_edits(mut letters)
+    w.tell_changes([], 0, mut letters)
     assert letters.len() == 1
     assert !w.audience.viewers[0].has(block)
 
     // The block first: the client gets it anew, so there is nothing to say about the node.
     w.audience.viewers[0].sent.insert(place_key(block))
     w.outdate(block, false)
-    assert !w.audience.viewers[0].has(block)
+    assert w.audience.viewers[0].has(block)
     assert w.set_node(Pos.at(3, 4, 5), AIR, 0, 0, NODE_ADDED)
-    w.tell_edits(mut letters)
+    w.tell_changes([], 0, mut letters)
     assert letters.len() == 1
+    assert !w.audience.viewers[0].has(block)
+
+    // A block that was just loaded does not wait, or it would be sent twice.
+    w.audience.viewers[0].sent.insert(place_key(block))
+    w.arrived(block, false)
+    assert !w.audience.viewers[0].has(block)
+}
+
+/// Whether the client hears of the node that changes after `f` and not of its whole block.
+priv fn hears(f: |mut Live|, more: u64) -> bool {
+    let block = Pos.at(0, 0, 0)
+    let w = watched_world(block)
+    f(mut w)
+    assert w.set_node(Pos.at(8, 0, 8), 200, 0, 0, NODE_ADDED)
+    let letters: Vec<Letter> = []
+    w.tell_changes([], more, mut letters)
+    assert w.audience.news == 0
+    assert letters.is_empty() == !w.audience.viewers[0].has(block)
+    !letters.is_empty()
+}
+
+priv fn rewrite(mut w: Live, n: i32) {
+    for i in 0..n { w.outdate(Pos.at(40 + i, 0, 0), false) }
+    w.audience.count_blocks(true)
+}
+
+test "from four changes on, clients further than five nodes away get blocks" {
+    assert hears({ _ => }, 2) && !hears({ _ => }, 3)
+    // Several blocks that change together are one change, and there can be a change without blocks.
+    assert hears({ mut w => rewrite(mut w, 5) }, 1) && !hears({ mut w => rewrite(mut w, 5) }, 2)
+    assert hears({ mut w => rewrite(mut w, 0) }, 1) && !hears({ mut w => rewrite(mut w, 0) }, 2)
+    assert hears({ mut w => w.audience.count_blocks(false) }, 2)
+    // Nodes that are not in memory count.
+    assert !hears({ mut w => for i in 0..3i32 { assert !w.set_node(Pos.at(9000 + i, 0, 0), 200, 0, 0, NODE_ADDED) } }, 0)
+}
+
+/// Mods change some nodes of a chunk that was just generated, and blocks.
+priv fn furnish(mut w: Live, blocks: [Pos]) {
+    w.audience.hush = .Some((Pos.at(480, 0, 0), Pos.at(559, 79, 79)))
+    for i in 0..5i32 { let _ = w.set_node(Pos.at(480 + i, 79, 0), 200, 0, 0, NODE_ADDED) }
+    for p in blocks { w.outdate(p, false) }
+    w.audience.count_blocks(false)
+    w.audience.hush = .None
+}
+
+test "what mods change inside a new chunk does not count" {
+    assert hears({ mut w => furnish(mut w, []) }, 2)
+    assert hears({ mut w => furnish(mut w, [Pos.at(30, 0, 0), Pos.at(34, 4, 4)]) }, 2)
+    assert !hears({ mut w => furnish(mut w, [Pos.at(30, 0, 0), Pos.at(35, 4, 4)]) }, 2)
 }
 
 test "eight places are in sight when each of them is" {

@@ -8,6 +8,8 @@ pub struct Letter { pub to: Vec<u16>, pub data: Vec<u8> }
 /// A client that looks at the world. Distances are in tenths of a node, and those that count blocks are whole numbers.
 pub struct Viewer {
     pub peer: u16
+    /// The number of the player's body, or 0.
+    pub body: u32 = 0
     pub feet: [f32; 3] = [0.0, 0.0, 0.0]
     pub eye: [f32; 3] = [0.0, 0.0, 0.0]
     /// Where it looks, as a vector of length one.
@@ -71,6 +73,17 @@ pub struct Audience {
     priv edits: Vec<Edit> = []
     /// Blocks that those changed, one after the other.
     priv edited: Vec<Pos> = []
+    /// How many of `edits` are about nodes.
+    priv nodes_changed: u64 = 0
+    /// How many things changed in this step, the way Luanti counts them: each node, however often, and each call that
+    /// changes blocks as a whole, however many. See [[Audience.count_blocks]].
+    pub news: u64 = 0
+    /// Whether blocks were named since [[Audience.count_blocks]], and whether some of them are not in the chunk below.
+    priv named: bool = false
+    priv strayed: bool = false
+    /// First and last node of the chunk that mods are told about right now. What they change inside of it does not count,
+    /// and nobody has to hear of it, because nobody has got it yet.
+    pub hush: Option<(Pos, Pos)> = .None
     pub outlook: Outlook = Outlook {}
     /// The places at each distance from a block, in the order they are looked at.
     priv shells: Vec<Shell> = []
@@ -191,37 +204,91 @@ pub fn Viewer.lacks(mut v: Viewer, p: Pos, dense: Option<i32>) {
     v.nearest = std.num.min(v.nearest, d)
 }
 
-/// All clients need this block again. They still hear of the nodes that changed before it in this step, because they had
-/// the block then.
+/// All clients need this block again. That is so from the end of the step on, and until then they count as having it.
+/// Whoever calls this also calls [[Audience.count_blocks]] when all blocks of a change are named.
 pub fn Live.outdate(mut w: Live, p: Pos, can_wait: bool) {
-    if w.audience.edits.is_empty() { w.audience.all_lack(p, can_wait) } else {
-        w.audience.edits.push(Edit { at: p, kind: BLOCK_CHANGED, id: 0, param1: if can_wait { 1 } else { 0 }, param2: 0, from: 0, to: 0 })
+    if w.audience.viewers.is_empty() { return }
+    w.audience.named = true
+    if w.audience.hush is .Some((lo, hi)) {
+        if surrounds(lo, hi, node_in(p, 0)) { return }
+        // Next to the chunk, where the generator has just changed blocks as well.
+        w.audience.strayed = true
+        w.arrived(p, can_wait)
+        return
     }
+    w.audience.strayed = true
+    w.audience.postpone(p, can_wait)
 }
+priv fn Audience.postpone(mut a: Audience, p: Pos, can_wait: bool) {
+    a.edits.push(Edit { at: p, kind: BLOCK_CHANGED, id: 0, param1: if can_wait { 1 } else { 0 }, param2: 0, from: 0, to: 0 })
+}
+
+/// The same for a block that came from the disk or the generator, or whose light changed because of that. Luanti waits
+/// until the end of the step here as well. By then the block is on its way to those who asked for it, so most are sent
+/// twice. Here that is only so when nodes changed before in the same step, because clients who had the block hear of those.
+pub fn Live.arrived(mut w: Live, p: Pos, can_wait: bool) {
+    if w.audience.nodes_changed == 0 { w.audience.all_lack(p, can_wait) } else { w.audience.postpone(p, can_wait) }
+}
+
+/// Counts the blocks named since the last time as one change, unless all are in a chunk that is just being finished.
+/// `always` when it is one even without any blocks.
+pub fn Audience.count_blocks(mut a: Audience, always: bool) {
+    if a.strayed || always && !a.named { a.news += 1 }
+    a.named = false
+    a.strayed = false
+}
+priv fn surrounds(lo: Pos, hi: Pos, p: Pos) -> bool { p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z }
+
 priv fn Audience.all_lack(mut a: Audience, p: Pos, can_wait: bool) {
     let dense: Option<i32> = if can_wait { .Some(a.manners.far_dense) } else { .None }
     for i in 0..a.viewers.len() { a.viewers[i].lacks(p, dense) }
 }
 
-/// Remembers a changed node until [[Live.tell_edits]]. The blocks it changed are added with [[Audience.edited_too]].
-pub fn Audience.edit(mut a: Audience, at: Pos, kind: i32, id: u16, param1: u8, param2: u8) {
-    if a.viewers.is_empty() { return }
+/// Remembers a changed node until [[Live.tell_changes]]. `there` is false when its block is not in memory: clients who still
+/// have it are told even so. True when somebody will hear of it: then [[Audience.edited_too]] adds the other blocks that
+/// it changed.
+pub fn Audience.edit(mut a: Audience, at: Pos, kind: i32, id: u16, param1: u8, param2: u8, there: bool) -> bool {
+    if a.hush is .Some((lo, hi)) { if surrounds(lo, hi, at) { return false } }
+    a.news += 1
+    if a.viewers.is_empty() { return false }
     let from = a.edited.len()
-    a.edited.push(block_of(at))
-    a.edits.push(Edit { at, kind, id, param1, param2, from, to: from + 1 })
+    if there { a.edited.push(block_of(at)) }
+    a.edits.push(Edit { at, kind, id, param1, param2, from, to: a.edited.len() })
+    a.nodes_changed += 1
+    true
 }
 pub fn Audience.edited_too(mut a: Audience, p: Pos) {
-    if a.viewers.is_empty() || a.edits.is_empty() { return }
     a.edited.push(p)
     a.edits[a.edits.len() - 1].to = a.edited.len()
 }
 
+/// Players may have moved since blocks were chosen for them.
+priv fn Live.find_viewers(mut w: Live) {
+    for i in 0..w.audience.viewers.len() {
+        let body = w.audience.viewers[i].body
+        if w.bodies.has(body) { w.audience.viewers[i].feet = w.bodies.list[body.to_u64()].pos }
+    }
+}
+
+/// Tells clients what changed since the last time: first about nodes, then about metadata, at the `places` that Lua names.
+/// `more` is how many changes Lua has counted.
+pub fn Live.tell_changes(mut w: Live, move places: Vec<Noted>, more: u64, mut out: Vec<Letter>) {
+    w.audience.news += more
+    if !w.audience.edits.is_empty() || !places.is_empty() {
+        w.find_viewers()
+        w.tell_edits(mut out)
+        w.tell_meta(move places, mut out)
+    }
+    w.audience.news = 0
+}
+
 /// Messages about changed nodes, each with the clients it is for.
-pub fn Live.tell_edits(mut w: Live, mut out: Vec<Letter>) {
+priv fn Live.tell_edits(mut w: Live, mut out: Vec<Letter>) {
     let edits = std.mem.take(mut w.audience.edits)
     let edited = std.mem.take(mut w.audience.edited)
+    w.audience.nodes_changed = 0
     // When much changes at once, clients that are not close get whole blocks.
-    let near: f32 = if edits.count({ e => e.kind != BLOCK_CHANGED }) >= 4 { 50.0 } else { 300.0 }
+    let near: f32 = if w.audience.news >= 4 { 50.0 } else { 300.0 }
     for e in edits {
         if e.kind == BLOCK_CHANGED {
             w.audience.all_lack(e.at, e.param1 == 1)
@@ -232,7 +299,7 @@ pub fn Live.tell_edits(mut w: Live, mut out: Vec<Letter>) {
         for i in 0..w.audience.viewers.len() {
             let v: view Viewer = w.audience.viewers[i]
             let away = length([v.feet[0] - at[0], v.feet[1] - at[1], v.feet[2] - at[2]])
-            if v.has(block_of(e.at)) && away <= near {
+            if away <= near && v.has(block_of(e.at)) {
                 to.push(v.peer)
                 continue
             }
@@ -252,37 +319,62 @@ pub fn Live.tell_edits(mut w: Live, mut out: Vec<Letter>) {
     }
 }
 
+/// A node whose metadata changed. `blank` when it has metadata with nothing in it, which a block does not list.
+@derive(Copy)
+pub struct Noted { pub at: Pos, pub blank: bool }
+
 /// Tells clients about changed metadata of nodes. Those that are far away or do not have the block get it anew.
-pub fn Live.tell_meta(mut w: Live, places: [Pos], mut out: Vec<Letter>) {
+priv fn Live.tell_meta(mut w: Live, move places: Vec<Noted>, mut out: Vec<Letter>) {
+    if places.is_empty() || w.audience.viewers.is_empty() { return }
+    places.sort_by({ a, b => if a.at.x != b.at.x { a.at.x.cmp(b.at.x) } else if a.at.y != b.at.y { a.at.y.cmp(b.at.y) } else { a.at.z.cmp(b.at.z) } })
+    // What there is to say about each place. Nothing when the metadata is gone.
+    let words: Vec<Vec<u8>> = []
+    for p in places {
+        let body: Vec<u8> = []
+        let slot = w.map.find(block_of(p.at))
+        if slot != NOWHERE {
+            let at = within(p.at).to_u16()
+            let all: view Vec<NodeMeta> = w.map.blocks[slot.to_u64()].meta
+            if all.find_index({ m => m.at == at }) is .Some(k) {
+                put_pos(mut body, p.at)
+                put_meta_body(mut body, all[k], false)
+            } else if p.blank {
+                put_pos(mut body, p.at)
+                put_meta_body(mut body, NodeMeta { at, vars: [], inventory: b"EndInventory\n".to_vec() }, false)
+            }
+        }
+        words.push(body)
+    }
+    // Most clients hear the same, which is packed only once: which places, and the letter about them.
+    let written: Vec<(Vec<u64>, u64)> = []
     for i in 0..w.audience.viewers.len() {
-        let peer = w.audience.viewers[i].peer
         let feet = w.audience.viewers[i].feet
         let player = Pos.at(node_near(feet[0]), node_near(feet[1]), node_near(feet[2]))
-        let count: u16 = 0
-        let body: Vec<u8> = []
-        for p in places {
-            let slot = w.map.find(block_of(p))
-            if slot == NOWHERE { continue }
-            let at = within(p).to_u16()
-            let all: view Vec<NodeMeta> = w.map.blocks[slot.to_u64()].meta
-            let .Some(k) = all.find_index({ m => m.at == at }) else { continue }
-            let (dx, dy, dz) = ((player.x - p.x).to_f64(), (player.y - p.y).to_f64(), (player.z - p.z).to_f64())
-            if !w.audience.viewers[i].has(block_of(p)) || std.f64.sqrt(dx * dx + dy * dy + dz * dz) > 100.0 {
+        let told: Vec<u64> = []
+        for k in 0..places.len() {
+            if words[k].is_empty() { continue }
+            let p = places[k].at
+            let (dx, dy, dz) = ((player.x - p.x).to_i64(), (player.y - p.y).to_i64(), (player.z - p.z).to_i64())
+            // Luanti measures this in whole nodes, so 100.9 is 100.
+            if dx * dx + dy * dy + dz * dz >= 101 * 101 || !w.audience.viewers[i].has(block_of(p)) {
                 w.audience.viewers[i].lacks(block_of(p), .None)
                 continue
             }
-            if count == 65535 { break }
-            count += 1
-            put_pos(mut body, p)
-            put_meta_body(mut body, all[k], false)
+            if told.len() < 65535 { told.push(k) }
         }
-        if count == 0 { continue }
+        if told.is_empty() { continue }
+        let peer = w.audience.viewers[i].peer
+        if written.find_index({ l => l.0 == told }) is .Some(k) {
+            out[written[k].1].to.push(peer)
+            continue
+        }
         let raw: Vec<u8> = [2]
-        raw.push_u16_be(count)
-        raw.push_bytes(body)
+        raw.push_u16_be(told.len().to_u16())
+        for k in told { raw.push_bytes(words[k]) }
         let data: Vec<u8> = []
         data.push_u16_be(0x59)
         put_long(mut data, std.compress.deflate.deflate_zlib_level(raw, 6))
+        written.push((told, out.len()))
         out.push(Letter { to: [peer], data })
     }
 }
