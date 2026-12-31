@@ -68,8 +68,13 @@ local function whole_blocks(pos1, pos2)
 	return x1 * 16, y1 * 16, z1 * 16, x2 * 16 + 15, y2 * 16 + 15, z2 * 16 + 15
 end
 
+-- Scripts of the map generator have a chunk to work on, but no map.
+local function need_map(name)
+	if E.env == "emerge" then error("VoxelManip:" .. name .. " called in mapgen environment", 3) end
+end
 function methods.read_from_map(o, pos1, pos2)
 	local b = box_of(o)
+	need_map("read_from_map")
 	if not E.world_handle then return end
 	local x1, y1, z1, x2, y2, z2 = whole_blocks(pos1, pos2)
 	extend(b, x1, y1, z1, x2, y2, z2)
@@ -93,6 +98,7 @@ function methods.initialize(o, pos1, pos2, node)
 end
 function methods.write_to_map(o, light)
 	local b = box_of(o)
+	need_map("write_to_map")
 	if not E.world_handle or b.n == 0 then return end
 	local relight = not b.made and light ~= false
 	E.bl_copy_in(E.world_handle, b.x1 / 16, b.y1 / 16, b.z1 / 16, (b.x1 + b.nx) / 16 - 1, (b.y1 + b.ny) / 16 - 1, (b.z1 + b.nz) / 16 - 1, b.ids, b.n, b.light, b.n, b.param2, b.n, b.gone, b.n, relight and 1 or 0)
@@ -203,7 +209,7 @@ local function new()
 	return o, b
 end
 function core.get_voxel_manip(pos1, pos2)
-	if not E.world_handle then return end
+	if not E.world_handle or E.env ~= "game" then return end
 	local o = new()
 	if type(pos1) == "table" and type(pos2) == "table" then methods.read_from_map(o, pos1, pos2) end
 	return o
@@ -211,27 +217,82 @@ end
 E.globals_VoxelManip = core.get_voxel_manip
 E.new_voxel_manip, E.voxel_box = new, box_of
 
+E.packable("v", meta, function(o)
+	local b = boxes[o]
+	if b.made then error("nope", 0) end
+	local head = ("%d %d %d %d %d %d "):format(b.x1, b.y1, b.z1, b.nx, b.ny, b.nz)
+	if b.n == 0 then return head end
+	return head .. ffi.string(b.ids, b.n * 2) .. ffi.string(b.light, b.n) .. ffi.string(b.param2, b.n) .. ffi.string(b.gone, b.n)
+end, function(data)
+	local x, y, z, nx, ny, nz, at = data:match("^(%S+) (%S+) (%S+) (%S+) (%S+) (%S+) ()")
+	x, y, z, nx, ny, nz = tonumber(x), tonumber(y), tonumber(z), tonumber(nx), tonumber(ny), tonumber(nz)
+	local o, b = new()
+	if nx * ny * nz == 0 then return o end
+	allocate(b, x, y, z, x + nx - 1, y + ny - 1, z + nz - 1)
+	local from, n = ffi.cast("const uint8_t *", data) + at - 1, b.n
+	ffi.copy(b.ids, from, n * 2)
+	ffi.copy(b.light, from + n * 2, n)
+	ffi.copy(b.param2, from + n * 3, n)
+	ffi.copy(b.gone, from + n * 4, n)
+	return o
+end)
+
 -- What the generator made --------------------------------------------------------------------------------------------
 
--- The chunk that mods are being told about: its first and last node, and the size of the box with its surroundings.
+local view = ffi.cast([[struct {
+	void *pages, *keys, *slots;
+	uint32_t mask, version;
+	void *bodies;
+	uint16_t *ids;
+	uint8_t *light, *param2;
+} *]], E.view)
+
+-- The chunk that mods are being told about: its first and last node, and the objects that show its nodes.
 local made
-local cached
 local ints, words = ffi.typeof("const int32_t *"), ffi.typeof("const uint32_t *")
+-- Nothing in a chunk is unknown.
+local none_gone, none_size = nil, 0
+
+-- An object for the chunk with its surroundings. It works on the generator's own memory, which stays where it is until all
+-- mods were told.
+local function made_box()
+	if E.bl_made_show(E.world_handle) == 0 then error("the generated chunk is gone", 3) end
+	local o, b = new()
+	b.x1, b.y1, b.z1 = made.x1 - 16, made.y1 - 16, made.z1 - 16
+	b.nx, b.ny, b.nz = made.x2 - made.x1 + 33, made.y2 - made.y1 + 33, made.z2 - made.z1 + 33
+	b.n = b.nx * b.ny * b.nz
+	if b.n > none_size then none_gone, none_size = bytes_type(b.n), b.n end
+	b.ids, b.light, b.param2, b.gone, b.made = view.ids, view.light, view.param2, none_gone, true
+	made.boxes[#made.boxes + 1] = b
+	return o, b
+end
+local function tell(...)
+	core.run_callbacks(core.registered_on_generateds, 0, ...)
+end
 function E.chunk_made()
-	local data = E.answer(E.bl_made_chunk(E.world_handle, 0))
+	local data = E.answer(E.bl_made_chunk(E.world_handle))
 	local n = ffi.cast(ints, data)
 	local x1, y1, z1, x2, y2, z2, seed = n[0], n[1], n[2], n[3], n[4], n[5], ffi.cast(words, data)[6]
-	made, cached = { x1 = x1, y1 = y1, z1 = z1, x2 = x2, y2 = y2, z2 = z2 }, {}
+	made = { x1 = x1, y1 = y1, z1 = z1, x2 = x2, y2 = y2, z2 = z2, boxes = {} }
 	E.making = made
-	core.run_callbacks(core.registered_on_generateds, 0, E.push_vector(x1, y1, z1), E.push_vector(x2, y2, z2), seed)
+	if E.env == "emerge" then
+		local o, b = made_box()
+		core.vmanip = o
+		E.work_in(b)
+		tell(o, E.push_vector(x1, y1, z1), E.push_vector(x2, y2, z2), seed)
+		E.work_in(nil)
+		core.vmanip = nil
+	else
+		tell(E.push_vector(x1, y1, z1), E.push_vector(x2, y2, z2), seed)
+	end
 	-- Objects that mods kept stop working, like in Luanti.
-	if cached.voxelmanip then empty(cached.box) end
-	made, cached, E.making = nil, nil, nil
+	for _, b in ipairs(made.boxes) do empty(b) end
+	made, E.making = nil, nil
 end
 
 local KINDS = { [0] = "dungeon", "temple", "cave_begin", "cave_end", "large_cave_begin", "large_cave_end" }
 local function gen_notify_events()
-	local out, data = {}, E.answer(E.bl_made_notes(E.world_handle, 0))
+	local out, data = {}, E.answer(E.bl_made_notes(E.world_handle))
 	local n = ffi.cast(ints, data)
 	for i = 0, #data / 4 - 1, 4 do
 		local name = KINDS[n[i]] or "decoration#" .. n[i] - 8
@@ -241,7 +302,17 @@ local function gen_notify_events()
 		end
 	end
 	out.custom = {}
+	local customs = E.unpack(E.answer(E.bl_made_custom(E.world_handle, "", 0, "", 0)))
+	for name, value in pairs(customs) do out.custom[name] = core.deserialize(value, true) end
 	return out
+end
+-- Lets scripts of the generator leave a value for the mods in the main state.
+function core.save_gen_notify(name, value)
+	name = E.text(name, 1)
+	value = core.serialize(value)
+	if not E.gen_notify.flags.custom or not E.gen_notify.custom[name] then return false end
+	if made then E.answer(E.bl_made_custom(E.world_handle, name, #name, value, #value)) end
+	return true
 end
 
 local columns = { heightmap = 0, biomemap = 1, heatmap = 2, humiditymap = 3 }
@@ -250,21 +321,14 @@ function core.get_mapgen_object(name)
 	if name ~= "voxelmanip" and name ~= "gennotify" and not columns[name] then return end
 	if not made then error("Must only be called in a mapgen thread!", 2) end
 	if name == "voxelmanip" then
-		if not cached.voxelmanip then
-			local o, b = new()
-			allocate(b, made.x1 - 16, made.y1 - 16, made.z1 - 16, made.x2 + 16, made.y2 + 16, made.z2 + 16)
-			b.made = true
-			ffi.fill(b.gone, b.n, 0)
-			if E.bl_made_nodes(E.world_handle, 0, b.ids, b.n, b.light, b.n, b.param2, b.n) == 0 then error("the generated chunk is gone", 2) end
-			cached.voxelmanip, cached.box = o, b
-		end
-		return cached.voxelmanip, corners(cached.box)
+		local o, b = made_box()
+		return o, corners(b)
 	elseif name == "gennotify" then
 		return gen_notify_events()
 	end
 	local n = (made.x2 - made.x1 + 1) * (made.z2 - made.z1 + 1)
 	local from, out = ffi.new("float[?]", n), {}
-	if E.bl_made_columns(E.world_handle, 0, columns[name], from, n) == 0 then return end
+	if E.bl_made_columns(E.world_handle, columns[name], from, n) == 0 then return end
 	for i = 0, n - 1 do out[i + 1] = from[i] end
 	return out
 end

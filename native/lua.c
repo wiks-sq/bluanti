@@ -11,15 +11,20 @@
 #include "bridge.def"
 #undef BL
 
+/* Thread entries of crew.blood and jobs.blood. */
+extern void bl_toil(uint64_t);
+extern void bl_do_jobs(uint64_t);
+void lu_enter(int32_t what, uint64_t kit) { if (what) bl_do_jobs(kit); else bl_toil(kit); }
+
 /* Text on its way from Blood to Lua. Valid until the next call on the same thread. */
 static _Thread_local struct { const uint8_t *p; size_t n; } mail;
 void lu_mail(const uint8_t *p, size_t n) { mail.p = p; mail.n = n; }
 
 /* The blocks in memory, as Lua sees them: where the nodes of each slot are, and the table that finds a slot by position.
-   Lua reads it directly, so blocks must be shown here before any call that changed them returns to Lua. */
+   Each thread with a Lua state has its own. Lua reads it directly, so blocks must be shown here before any call that changed them returns to Lua. */
 struct page { const uint16_t *ids; const uint8_t *light; const uint8_t *param2; };
-static struct { struct page *pages; const uint64_t *keys; const uint32_t *slots; uint32_t mask, version; const void *bodies; } view;
-static size_t page_count;
+static _Thread_local struct { struct page *pages; const uint64_t *keys; const uint32_t *slots; uint32_t mask, version; const void *bodies; struct page made; } view;
+static _Thread_local size_t page_count;
 int32_t lu_show_block(uint32_t slot, const uint16_t *ids, size_t n1, const uint8_t *light, size_t n2, const uint8_t *param2, size_t n3) {
 	if (n1 != 4096 || n2 != 4096 || n3 != 4096) return 0;
 	if (slot >= page_count) {
@@ -38,6 +43,11 @@ void lu_show_table(const uint64_t *keys, size_t n, const uint32_t *slots, size_t
 	view.slots = slots;
 	view.mask = (uint32_t)(n < n2 ? n : n2) - 1;
 	view.version = version;
+}
+
+/* The chunk that mods are being told about. */
+void lu_show_made(const uint16_t *ids, size_t n1, const uint8_t *light, size_t n2, const uint8_t *param2, size_t n3) {
+	view.made = n1 == n2 && n2 == n3 ? (struct page){ ids, light, param2 } : (struct page){ 0 };
 }
 
 /* The objects, in the layout of the struct Body in bodies.blood. */
@@ -85,7 +95,12 @@ lua_State *lu_open(uint64_t engine) {
 	return L;
 }
 
-void lu_close(lua_State *L) { lua_close(L); }
+void lu_close(lua_State *L) {
+	lua_close(L);
+	free(view.pages);
+	view.pages = NULL;
+	page_count = 0;
+}
 
 /* Leaves the error on top of the stack in the mailbox. It stays valid until the next call into this state. */
 static int32_t report(lua_State *L) {

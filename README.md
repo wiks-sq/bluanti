@@ -3,7 +3,7 @@
 [Luanti](https://www.luanti.org) (formerly Minetest) rebuilt in [Blood](https://github.com/anomalyco/blood), for speed.
 The goal is a server that official Luanti 5.18 clients can join and that runs existing games, at ten times the speed.
 
-**Status: early.** The world generator is done, and games load. There is no playable server yet. See [PROGRESS.md](PROGRESS.md).
+**Status: early.** The world generator is done, games load, and their Lua code runs. Nobody can join yet: there is no network code. See [PROGRESS.md](PROGRESS.md).
 
 ## What works
 
@@ -13,13 +13,14 @@ The goal is a server that official Luanti 5.18 clients can join and that runs ex
   minetest_game and devtest. The only differences are chests that minetest_game's Lua code adds afterwards.
 - **World files**: reads and writes `map.sqlite` with block format 29. All 7,207 blocks of the four reference worlds
   hold the same bytes after bluanti rewrites them, read back with the standard SQLite and zstd libraries. Older block
-  formats are refused, and the program does not use this for playing yet.
+  formats are refused.
 - **Lua mods load.** Blood hosts LuaJIT, runs Luanti's own `builtin` and every mod of minetest_game and devtest. Their
   nodes, biomes, ores, decorations and aliases (43,589 values) come out the same as in Luanti. So do the results of
-  19,635 calls to item stacks, inventories, crafting, settings, schematics, JSON and other helpers, most of them random.
+  40,699 calls, most of them random: items, inventories, crafting, nodes and light, metadata, timers, entities and
+  collisions, raycasts, path finding, VoxelManip, schematics, async jobs, scripts of the map generator and more.
 - **Mod security** is always on: mods reach files in their world and nothing else, no bytecode, no `ffi`. Mods that ask
   for an insecure environment or HTTP do not get it.
-- Functions that touch the running world (nodes, players, entities) are not there yet. Calling one is an error that says so.
+- Functions that need players, sounds or particles are not there yet. Calling one is an error that says so.
 
 ## Speed
 
@@ -35,9 +36,23 @@ Both sides show the best of several runs. Luanti is 5.18.1 built with `-O3` and 
 
 These numbers cover the C++ part of map generation only: no Lua, no saving, no network. Repeat them with `./dev speed`.
 
+Complete servers with minetest_game, while a mod has 196 chunks next to each other generated, including Lua callbacks and
+saving. The first row has the default settings: Luanti then uses one thread for this generator, because with more its
+worlds can have [unfinished slices](https://github.com/luanti-org/luanti/issues/9357). In bluanti the threads never work on
+chunks that touch, and the result is checked to be exactly what one thread makes, so it uses 8 by default.
+
+| Time per chunk | Luanti | bluanti | Faster |
+|---|---|---|---|
+| Default settings | 86 ms | 3.9 ms | 22× |
+| 4 threads each | 22.8 ms | 4.8 ms | 4.7× |
+| 14 threads each | 16.3 ms | 4.1 ms | 4.0× |
+
+With many threads bluanti is limited by the speed of the memory, and still far from ten times Luanti. Repeat this with
+`./dev explore`. Luanti runs in Docker on the same computer.
+
 ## Not supported yet
 
-- Network, players, and everything that happens in a running world.
+- Network and players, active block modifiers, flowing liquids.
 - Floatlands and the other map generators (v5, v6, carpathian, valleys, flat, fractal, singlenode).
 - Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
   its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
@@ -56,7 +71,9 @@ Python 3.14.
 ./dev api          # compares the results of Lua calls
 ./dev defs         # compares the definitions of two loaded games
 ./dev resave       # rewrites the real server's worlds and checks that nothing changes
-./dev speed        # times both
+./dev threads      # checks that several threads make the same world as one
+./dev speed        # times the generators of both
+./dev explore      # times both complete servers while they generate a large area
 ./dev gate         # everything that must pass before a commit
 ```
 

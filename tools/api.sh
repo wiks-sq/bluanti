@@ -15,7 +15,7 @@ done
 luanti() {
   timeout 100 docker run --rm --pull never --user "$(id -u):$(id -g)" --network none -e HOME=/tmp \
     --tmpfs /luanti/mod_data:mode=1777 --tmpfs /luanti/cache:mode=1777 \
-    -v "$PWD/tools/reference/probe:/luanti/games/probe:ro" -v "$tmp/luanti:/out" luanti-ref:5.18.1 timeout 90 \
+    -v "$PWD/tools/reference/probe:/luanti/games/probe:ro" -v "$tmp/luanti:/out" luanti-ref:5.18.1 timeout -k 5 90 \
     ./bin/luantiserver --config /out/conf --world /out/world --gameid probe --logfile /out/server.log > "$tmp/luanti/log" 2>&1
 }
 bluanti() {

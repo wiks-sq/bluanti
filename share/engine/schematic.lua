@@ -389,6 +389,7 @@ function core.spawn_tree(pos, def)
 	if not E.world_handle then return end
 	local x, y, z = E.node_pos(pos)
 	if type(def) ~= "table" then return nil end
+	if E.env == "emerge" then return core.vmanip and grow(E.voxel_box(core.vmanip), x, y, z, def) end
 	local o, b = E.new_voxel_manip()
 	o:read_from_map(E.push_vector(x - 16, y - 16, z - 16), E.push_vector(x + 16, y + 48, z + 16))
 	grow(b, x, y, z, def)
@@ -454,3 +455,14 @@ function core.get_spawn_level(x, z)
 	local level = E.bl_spawn_level(E.world_handle, E.wrap(E.number(x, 1), 16, true), E.wrap(E.number(z, 2), 16, true))
 	if level ~= 31007 then return level + 1 end
 end
+
+E.add_part("schematics", function()
+	local list = {}
+	for i, s in ipairs(registered) do
+		list[i] = { kept = true, path = s.path, size = s.size, slices = s.slices, names = s.names, ids = s.ids, chance = s.chance, param2 = s.param2 }
+	end
+	return list
+end, function(list)
+	registered = list
+	for _, s in ipairs(list) do if s.path then by_path[s.path:lower()] = s end end
+end)

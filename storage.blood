@@ -65,9 +65,11 @@ priv fn bind_pos(mut st: bsqlite.Statement, p: Pos) fails { bsqlite.Error } {
     st.bind(3, .Int(p.z.to_i64()))?
 }
 
-/// The stored bytes of a block, if it was ever saved.
+/// The stored bytes of a block, if it was ever saved. Keeps the file locked for reading until [[MapFile.rest]], because
+/// locking it again for every block takes longer than finding the block.
 pub fn MapFile.load(mut m: MapFile, p: Pos) -> Option<Vec<u8>> needs { std.sys.Fs } fails { BadWorld } {
     try {
+        if !m.db.is_in_transaction() { let _ = m.db.exec("BEGIN")? }
         bind_pos(mut m.read, p)?
         let found: Option<Vec<u8>> = if m.read.step(mut m.db)? is .Row {
             if m.read.column(0)? is .Blob(data) { .Some(data.clone()) } else { .None }
@@ -77,8 +79,14 @@ pub fn MapFile.load(mut m: MapFile, p: Pos) -> Option<Vec<u8>> needs { std.sys.F
     } catch { e => fail trouble(m.path, "cannot read a block", e) }
 }
 
+/// Lets others write to the file until the next [[MapFile.load]].
+pub fn MapFile.rest(mut m: MapFile) needs { std.sys.Fs } fails { BadWorld } {
+    if m.db.is_in_transaction() { try { let _ = m.db.exec("COMMIT")? } catch { e => fail trouble(m.path, "cannot finish reading", e) } }
+}
+
 /// Saves blocks in one transaction: after a crash either all of them are there or none.
 pub fn MapFile.save(mut m: MapFile, blocks: [(Pos, Vec<u8>)]) needs { std.sys.Fs } fails { BadWorld } {
+    m.rest()?
     try {
         let _ = m.db.exec("BEGIN IMMEDIATE")?
         for (p, data) in blocks {
@@ -98,6 +106,7 @@ pub fn MapFile.save(mut m: MapFile, blocks: [(Pos, Vec<u8>)]) needs { std.sys.Fs
 
 /// Forgets a block.
 pub fn MapFile.delete(mut m: MapFile, p: Pos) needs { std.sys.Fs } fails { BadWorld } {
+    m.rest()?
     try { let _ = m.db.exec("DELETE FROM `blocks` WHERE `x` = ${p.x} AND `y` = ${p.y} AND `z` = ${p.z}")? } catch { e => fail trouble(m.path, "cannot delete a block", e) }
 }
 

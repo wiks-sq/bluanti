@@ -1,0 +1,291 @@
+/// Lua states on other threads: jobs that mods hand to them, and values that all states share.
+namespace bluanti
+
+/// What a Lua state on another thread starts with.
+pub struct Outfit {
+    pub config: Config
+    pub paths: Paths
+    pub game: Game
+    pub mods: Vec<Mod>
+    pub log_level: i32
+    /// What builtin calls this kind of state: `async_game` or `emerge`.
+    pub kind: str
+    /// Definitions of the game, packed by `pack.lua`.
+    pub luggage: Vec<u8>
+    /// Handle of the [[Commons]].
+    pub commons: u64
+}
+
+/// The engine for the new state. `live` is a world it may use, or 0.
+pub fn Outfit.engine(o: Outfit, live: u64) -> Engine {
+    Engine { config: o.config.clone(), paths: o.paths.clone(), game: o.game.clone(), mods: o.mods.clone(), log_level: o.log_level, kind: o.kind.clone(), luggage: o.luggage.clone(), commons: o.commons, live }
+}
+fn Engine.outfit(e: Engine, kind: str) -> Outfit {
+    Outfit { config: e.config.clone(), paths: e.paths.clone(), game: e.game.clone(), mods: e.mods.clone(), log_level: e.log_level, kind: kind.clone(), luggage: e.luggage.clone(), commons: e.commons }
+}
+
+/// What all Lua states share. Whoever needs it takes it for a moment.
+pub struct Commons {
+    /// Values under the names that mods gave them, packed.
+    values: Map<str, Vec<u8>> = Map.new()
+    /// Jobs that no thread has begun yet. One that is not in here was called off.
+    waiting: Map<i32, bool> = Map.new()
+}
+
+/// Runs `f` on what is shared, once no other thread uses it.
+fn with_commons<R>(handle: u64, f: |mut Commons| -> R from { f }) -> R needs { std.sys.Clock } {
+    loop {
+        if std.hot.try_with_box_mut<Commons, R>(handle, f) is .Some(r) { return r }
+        std.sys.Clock.sleep(std.time.nanos(5000))
+    }
+}
+
+priv struct Job { id: i32, data: Vec<u8> }
+/// The result of a job, or why the state that did it stopped.
+priv struct Finished { id: i32, data: Vec<u8>, problem: Option<str> }
+
+priv linear struct JobKit { outfit: Outfit, jobs: std.sync.Receiver<Job>, done: std.sync.Sink<Finished> }
+
+/// The threads that do jobs, as the thread of the map sees them.
+pub linear struct Office {
+    priv jobs: std.sync.Channel<Job>
+    priv done: std.sync.Channel<Finished>
+    priv threads: Vec<std.sys.Thread<()>>
+    priv next: i32
+    /// When jobs were first seen waiting. 0 when none are.
+    priv late_since: u64
+}
+
+/// How long jobs wait before another thread is started, in nanoseconds.
+priv const PATIENCE: u64 = 200_000_000
+
+priv fn most_workers() -> u64 needs { std.os.Libc } {
+    let cores = std.os.cpu_count()
+    if cores >= 2 { std.num.max(cores - 2, 1) } else { 1 }
+}
+
+priv fn Office.hire(mut o: Office, outfit: Outfit) needs { LuaGate, std.sys.Threads } fails { BadWorld } {
+    let kit = JobKit { outfit: outfit.clone(), jobs: o.jobs.with_receiver(|r| r.share()), done: o.done.sink() }
+    match std.sys.Thread.spawn(move kit, std.sys.Thread.Options { name: .Some("async-${o.threads.len_linear()}") }, { move kit => begin_jobs(move kit) }) {
+        .Ok(thread) => o.threads.push_linear(move thread)
+        .Err(problem) => {
+            let std.sys.Thread.SpawnError { arg, error } = move problem
+            JobKit.drop(move arg)
+            fail BadWorld { why: "cannot start a thread: ${error}" }
+        }
+    }
+}
+
+/// Whether jobs have been waiting for so long that another thread should help.
+priv fn Office.needs_help(mut o: Office) -> bool needs { std.os.Libc, std.sys.Clock } {
+    if o.jobs.len() == 0 || o.threads.len_linear() >= most_workers() {
+        o.late_since = 0
+        return false
+    }
+    let now = std.sys.Clock.now()
+    if o.late_since == 0 { o.late_since = now }
+    if now - o.late_since < PATIENCE { return false }
+    o.late_since = 0
+    true
+}
+
+pub fn Office.close(move o: Office) {
+    let Office { jobs, done, threads, next: _, late_since: _ } = move o
+    // Jobs that nobody began are given up.
+    while jobs.try_recv() is .Ok(_) {}
+    std.sync.Channel.close(jobs)
+    std.Vec.drain_with(move threads, { move t => std.sys.Thread.join(move t) })
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+priv fn begin_jobs(move kit: JobKit) needs { LuaGate } {
+    match std.hot.try_box_new_shared<JobKit>(move kit) {
+        .Ok(handle) => LuaGate.enter(1, handle)
+        .Err(back) => JobKit.drop(move back)
+    }
+}
+
+priv fn JobKit.drop(move kit: JobKit) {
+    let JobKit { outfit: _, jobs, done } = move kit
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move done)
+}
+
+/// The work of one thread: opens a Lua state and does jobs until there are no more to come.
+@c_fn("bl_do_jobs")
+pub fn bl_do_jobs(handle: u64) {
+    let JobKit { outfit, jobs, done } = std.hot.box_into_inner<JobKit>(handle)
+    provide { std.Unsafe, LuaVm, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemStdio } {
+        match try Lua.start(outfit.engine(0)) {
+            .Ok(lua) => {
+                while (try jobs.recv()) is .Ok(Job { id, data }) {
+                    if !with_commons(outfit.commons, |mut c: Commons| -> bool { c.waiting.remove(id) is .Some(_) }) { continue }
+                    let problem: Option<str> = .None
+                    let result: Vec<u8> = []
+                    match try lua.event(1, id.to_f64(), 0.0, data) {
+                        .Ok(_) => result = std.hot.try_with_box_mut<Engine, Vec<u8>>(lua.engine, |mut e: Engine| -> Vec<u8> { std.mem.take(mut e.result) }) ?? []
+                        .Err(LuaError { text }) => problem = .Some(text)
+                    }
+                    if done.send(Finished { id, data: result, problem }) is .Err(_) { break }
+                }
+                Lua.close(move lua)
+            }
+            .Err(LuaError { text }) => { let _ = done.send(Finished { id: 0, data: [], problem: .Some(text) }) }
+        }
+    }
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move done)
+}
+
+// What Lua calls -------------------------------------------------------------------------------------------------------
+
+/// Hands a job to the other threads and returns its number, or 0 when that is not possible.
+@c_fn("bl_job_add")
+pub fn bl_job_add(engine: u64, data: [u8]) -> i32 {
+    provide { std.sys.Clock.Live, LuaGate, std.sys.Threads.Live, std.os.Libc } {
+        std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+            if e.open_office(1) is .Some(why) {
+                e.trouble = .Some(why)
+                return 0
+            }
+            let o = std.hot.box_take<Office>(e.office)
+            let id = o.next
+            o.next += 1
+            with_commons(e.commons, |mut c: Commons| -> bool {
+                c.waiting.insert(id, true)
+                true
+            })
+            let sent = o.jobs.send(Job { id, data: data.to_vec() }) is .Ok(_)
+            std.hot.box_put<Office>(e.office, move o)
+            if sent { id } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// Makes sure that at least `threads` threads do jobs. Returns why that is impossible.
+fn Engine.open_office(mut e: Engine, threads: u64) -> Option<str> needs { LuaGate, std.sys.Threads } {
+    if e.office == 0 {
+        let o = Office { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), threads: Vec.new_linear(), next: 1, late_since: 0 }
+        match std.hot.try_box_new<Office>(move o) {
+            .Ok(handle) => e.office = handle
+            .Err(o) => {
+                Office.close(move o)
+                return .Some("too many threads")
+            }
+        }
+    }
+    let o = std.hot.box_take<Office>(e.office)
+    let problem: Option<str> = .None
+    while o.threads.len_linear() < threads && problem is .None { if (try o.hire(e.outfit("async_game"))) is .Err(BadWorld { why }) { problem = .Some(why.clone()) } }
+    std.hot.box_put<Office>(e.office, move o)
+    problem
+}
+
+/// Starts the first thread for jobs. Returns 0 when that is not possible.
+@c_fn("bl_job_ready")
+pub fn bl_job_ready(engine: u64) -> i32 {
+    provide { LuaGate, std.sys.Threads.Live } {
+        std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+            e.trouble = e.open_office(1)
+            if e.trouble is .None { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// Calls off a job. Returns 0 when a thread has begun it already.
+@c_fn("bl_job_cancel")
+pub fn bl_job_cancel(engine: u64, id: i32) -> i32 {
+    provide { std.sys.Clock.Live } {
+        std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+            if with_commons(e.commons, |mut c: Commons| -> bool { c.waiting.remove(id) is .Some(_) }) { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// How many jobs can be done at the same time.
+@c_fn("bl_job_threads")
+pub fn bl_job_threads(_engine: u64) -> i32 { provide { std.os.Libc } { most_workers().to_i32() } }
+
+/// Leaves the next finished job in the mailbox: its number with 32 bits, then what it returned. -1 when there is none.
+/// Also starts more threads when there is too much to do.
+@c_fn("bl_job_next")
+pub fn bl_job_next(engine: u64) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.Clock.Live, LuaGate, std.sys.Threads.Live, std.os.Libc } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            if e.office == 0 { return -1 }
+            let o = std.hot.box_take<Office>(e.office)
+            let got = o.done.try_recv()
+            if o.needs_help() { if (try o.hire(e.outfit("async_game"))) is .Err(BadWorld { why }) { e.trouble = .Some(why.clone()) } }
+            std.hot.box_put<Office>(e.office, move o)
+            let .Ok(Finished { id, data, problem }) = got else { return -1 }
+            if problem is .Some(why) {
+                e.trouble = .Some(why)
+                return -1
+            }
+            let out: Vec<u8> = []
+            push_number(mut out, id.cast_unsigned().to_u64())
+            out.push_bytes(data)
+            e.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Keeps the result of the job that this state is doing.
+@c_fn("bl_job_done")
+pub fn bl_job_done(engine: u64, data: [u8]) {
+    let _ = std.hot.try_with_box_mut<Engine, bool>(engine, |mut e: Engine| -> bool {
+        e.result = data.to_vec()
+        true
+    })
+}
+
+/// Leaves a shared value in the mailbox. -1 when nothing has that name.
+@c_fn("bl_shared_get")
+pub fn bl_shared_get(engine: u64, name: [u8]) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.Clock.Live } {
+        std.hot.try_with_box_mut<Engine, i64>(engine, |mut e: Engine| -> i64 {
+            let key = std.text.from_utf8_lossy(name)
+            let value = with_commons(e.commons, |mut c: Commons| -> Option<Vec<u8>> { if c.values.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None } })
+            if value is .Some(data) { e.answer(data) } else { -1 }
+        }) ?? -1
+    }
+}
+
+/// Shares a value, or removes it when it is empty. With `check` 1 only if the value was `old` until now. Returns whether
+/// it was done.
+@c_fn("bl_shared_put")
+pub fn bl_shared_put(engine: u64, name: [u8], value: [u8], check: i32, old: [u8]) -> i32 {
+    provide { std.sys.Clock.Live } {
+        std.hot.try_with_box_mut<Engine, i32>(engine, |mut e: Engine| -> i32 {
+            let key = std.text.from_utf8_lossy(name)
+            let done = with_commons(e.commons, |mut c: Commons| -> bool {
+                if check != 0 {
+                    let same = if c.values.get_view(key) is .Some(now) { std.bytes.eq(now.view_of(), old) } else { old.is_empty() }
+                    if !same { return false }
+                }
+                if value.is_empty() { let _ = c.values.remove(key) } else { c.values.insert(key.clone(), value.to_vec()) }
+                true
+            })
+            if done { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// Waits until a value has that name, but not longer than `ms` milliseconds. Returns whether it has.
+@c_fn("bl_shared_wait")
+pub fn bl_shared_wait(engine: u64, name: [u8], ms: i32) -> i32 {
+    provide { std.sys.Clock.Live } {
+        let commons = std.hot.try_with_box_mut<Engine, u64>(engine, |mut e: Engine| -> u64 { e.commons }) ?? 0
+        let key = std.text.from_utf8_lossy(name)
+        let until = std.sys.Clock.now() + std.num.max(ms, 0).to_u64() * 1_000_000
+        let pause: u64 = 20
+        while commons != 0 {
+            if with_commons(commons, |mut c: Commons| -> bool { c.values.contains(key) }) { return 1 }
+            if std.sys.Clock.now() >= until { return 0 }
+            std.sys.Clock.sleep(std.time.nanos(pause * 1000))
+            pause = std.num.min(2 * pause, 1000)
+        }
+        0
+    }
+}

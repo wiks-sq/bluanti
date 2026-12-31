@@ -93,6 +93,10 @@ pub struct Maker {
     priv flood: Flood
     /// Places where a liquid can start to flow.
     pub flowing: Vec<Pos>
+    /// Names and values that scripts of the generator leave for mods.
+    pub customs: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// The same nodes as in `vol` as blocks, for the way from and to the map.
+    pub cubes: Vec<Cube> = []
 }
 
 /// A maker for chunks of `cx` by `cy` by `cz` nodes.
@@ -140,7 +144,10 @@ priv fn block_seed(p: Pos, seed: i32) -> u32 {
 pub const STAGES: [str; 13] = ["terrain", "heights", "biomes", "tunnels", "caves", "ores", "dungeons", "decorations", "dust", "liquids", "sunlight", "daylight", "glow"]
 
 /// Generates the chunk in the volume.
-pub fn Maker.make(mut m: Maker, w: World) { for i in 0..STAGES.len() { m.stage(w, i) } }
+pub fn Maker.make(mut m: Maker, w: World) {
+    m.customs.clear()
+    for i in 0..STAGES.len() { m.stage(w, i) }
+}
 
 /// Runs one of [[STAGES]].
 pub fn Maker.stage(mut m: Maker, w: World, i: u64) {

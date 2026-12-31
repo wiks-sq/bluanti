@@ -16,6 +16,8 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `nodes.blood`, `value.blood`, `register.blood` | Node table, loose game data, and turning one into the other |
 | `volume.blood`, `map.blood` | The box of nodes being generated, and the blocks in memory |
 | `live.blood`, `world_calls.blood` | The running world: loading, generating, changing and saving blocks; the functions Lua calls on it |
+| `crew.blood` | Threads that generate chunks, and which chunk is next |
+| `jobs.blood` | Lua states on other threads: async jobs, scripts of the generator, values they share |
 | `relight.blood` | Light after changes, ported from `voxelalgorithms.cpp` |
 | `bodies.blood`, `shapes.blood`, `collide.blood` | Where objects are and how they move, boxes of nodes, collisions from `collision.cpp` |
 | `active.blood`, `object_calls.blood` | Awake blocks, node timers, objects saved in blocks; what Lua calls for all of these |
@@ -43,6 +45,8 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
   compared exactly.
 - A new API function: read its C++ source, write it, add calls to `tools/reference/probe`, run `./dev api`. The probe
   runs in the real Luanti too, so it says what the right result is.
+- Every Lua state runs the same files. `E.env` says which kind it is; `states.lua` has what differs. Definitions travel
+  as "parts" (`E.add_part`), other values through `pack.lua`. New engine objects that may travel need `E.packable`.
 - `missing.lua` turns functions that do not exist yet into errors that name them.
 
 - `world.lua` reads nodes straight from the engine's memory through `bridge.view`, so the hash in `find_slot` must stay the

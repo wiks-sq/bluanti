@@ -22,3 +22,66 @@ pub fn time_chunks(w: World, order: [Pos], rounds: u64) -> Vec<u64> needs { std.
     }
     best
 }
+
+/// Time that threads took for chunks next to each other, in nanoseconds, how much of it the server's own thread was busy,
+/// and how many nodes came out differently from what
+/// a single thread makes in the same order.
+@derive(Copy)
+pub struct Crowd { pub chunks: u64 = 0, pub ns: u64 = 0, pub busy: u64 = 0, pub wrong: u64 = 0 }
+
+/// Generates `side` times `side` chunks with `hands` threads, starting at the first chunk `lo`, like for a mod that asks for
+/// the whole area.
+pub fn time_crowd(world: World, lo: Pos, side: i32, hands: i64, check: bool) -> Crowd needs { LuaGate, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Threads } fails { BadWorld } {
+    let r = Crowd {}
+    let w = Live.sketch(world.clone(), Pos.at(5, 5, 5), 31007)
+    w.makers.push(Maker.new(80, 80, 80))
+    w.hands = hands
+    let first = Pos.at(lo.x >> 4, lo.y >> 4, lo.z >> 4)
+    for z in 0..side * 5 { for y in 0i32..5 { for x in 0..side * 5 { w.wanted.push(Wanted { at: first.plus(Pos.at(x, y, z)), ticket: 0 }) } } }
+    let order: Vec<Pos> = []
+    w.gather_crew()?
+    let start = std.sys.Clock.now()
+    loop {
+        let before = std.sys.Clock.now()
+        let progress = w.advance()
+        r.busy += std.sys.Clock.now() - before
+        match progress {
+            .Idle => break
+            .Busy => w.wait_for_crew(1_000_000_000)
+            .News { made, answer: _ } => if made { order.push(w.makers[0].lo) }
+        }
+    }
+    r.ns = std.sys.Clock.now() - start
+    r.chunks = order.len()
+    if check { r.wrong = replay(world, order, w.map) }
+    let trouble = w.trouble.clone()
+    Live.close(move w)
+    if trouble is .Some(why) { fail BadWorld { why } }
+    r
+}
+
+/// Generates the chunks one after another and counts the nodes that differ from `map`.
+priv fn replay(world: World, order: [Pos], map: WorldMap) -> u64 {
+    let alone = WorldMap.new()
+    let m = Maker.new(80, 80, 80)
+    for lo in order {
+        m.aim(lo)
+        alone.read(mut m.vol)
+        m.make(world)
+        alone.write(m.vol)
+    }
+    let wrong: u64 = 0
+    for lo in order { for x in -1i32..=5 { for y in -1i32..=5 { for z in -1i32..=5 {
+        let p = Pos.at(lo.x >> 4, lo.y >> 4, lo.z >> 4).plus(Pos.at(x, y, z))
+        let a = alone.find(p)
+        let b = map.find(p)
+        if a == NOWHERE || b == NOWHERE {
+            wrong += BLOCK
+            continue
+        }
+        let one: view Block = alone.blocks[a.to_u64()]
+        let two: view Block = map.blocks[b.to_u64()]
+        for i in 0..BLOCK { if one.ids[i] != two.ids[i] || one.light[i] != two.light[i] || one.param2[i] != two.param2[i] { wrong += 1 } }
+    } } } }
+    wrong
+}

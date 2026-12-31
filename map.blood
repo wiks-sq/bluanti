@@ -43,6 +43,18 @@ priv fn hash_of(p: Pos) -> u64 {
     (h ^ h >> 15).to_u64()
 }
 
+/// Remembers places without a block, as many as fit. It can forget one, but is never wrong about the others.
+pub struct Blanks { priv keys: Vec<u64> }
+
+pub fn Blanks.new() -> Blanks { Blanks { keys: Vec.filled(1 << 16, 0) } }
+@overflow(wrap)
+pub fn Blanks.has(b: Blanks, p: Pos) -> bool { b.keys[hash_of(p) & 0xffff] == key_of(p) }
+@overflow(wrap)
+pub fn Blanks.add(mut b: Blanks, p: Pos) { b.keys[hash_of(p) & 0xffff] = key_of(p) }
+/// Says that there is a block now.
+@overflow(wrap)
+pub fn Blanks.remove(mut b: Blanks, p: Pos) { if b.has(p) { b.keys[hash_of(p) & 0xffff] = 0 } }
+
 /// The slot of the block at `p`, or [[NOWHERE]].
 @inline
 @overflow(wrap)
@@ -153,21 +165,10 @@ pub fn WorldMap.read(m: WorldMap, mut vol: Volume) {
     for bz in 0..vol.nz / 16 { for by in 0..vol.ny / 16 { for bx in 0..vol.nx / 16 {
         let p = Pos.at((vol.min.x >> 4) + bx, (vol.min.y >> 4) + by, (vol.min.z >> 4) + bz)
         let slot = m.find(p)
-        let from: u64 = 0
-        for z in 0..16i32 { for y in 0..16i32 {
-            let at = vol.index(p.x * 16, p.y * 16 + y, p.z * 16 + z)
-            if slot != NOWHERE {
-                let b: view Block = m.blocks[slot.to_u64()]
-                std.slice.copy_from(mut vol.ids[at..at + 16], b.ids[from..from + 16])
-                std.slice.copy_from(mut vol.light[at..at + 16], b.light[from..from + 16])
-                std.slice.copy_from(mut vol.param2[at..at + 16], b.param2[from..from + 16])
-            } else {
-                std.simd.u16x16.store_slice(std.simd.u16x16.splat(IGNORE), mut vol.ids, at)
-                std.simd.u8x16.store_slice(std.simd.u8x16.splat(0), mut vol.light, at)
-                std.simd.u8x16.store_slice(std.simd.u8x16.splat(0), mut vol.param2, at)
-            }
-            from += 16
-        } }
+        if slot == NOWHERE { vol.wipe(p) } else {
+            let b: view Block = m.blocks[slot.to_u64()]
+            vol.put_block(p, b.ids, b.light, b.param2)
+        }
     } } }
 }
 
@@ -182,16 +183,74 @@ pub fn WorldMap.write(mut m: WorldMap, vol: Volume) {
         let slot = m.find(p)
         if slot == NOWHERE { slot = m.insert(p, Block.blank()) }
         let s = slot.to_u64()
-        let from: u64 = 0
-        for z in 0..16i32 { for y in 0..16i32 {
-            let at = vol.index(p.x * 16, p.y * 16 + y, p.z * 16 + z)
-            std.slice.copy_from(mut m.blocks[s].ids[from..from + 16], vol.ids[at..at + 16])
-            std.slice.copy_from(mut m.blocks[s].light[from..from + 16], vol.light[at..at + 16])
-            std.slice.copy_from(mut m.blocks[s].param2[from..from + 16], vol.param2[at..at + 16])
-            from += 16
-        } }
+        vol.take_block(p, mut m.blocks[s].ids, mut m.blocks[s].light, mut m.blocks[s].param2)
         m.blocks[s].dirty = true
         m.blocks[s].edition += 1
         if bx > 0 && by > 0 && bz > 0 && bx < ex - 1 && by < ey - 1 && bz < ez - 1 { m.blocks[s].generated = true }
     } } }
+}
+
+/// The nodes of one block on their way between the map and a thread that generates.
+pub struct Cube {
+    pub ids: Vec<u16> = []
+    pub light: Vec<u8> = []
+    pub param2: Vec<u8> = []
+    /// Whether the map had this block.
+    pub there: bool = false
+}
+
+/// Fills the box with its blocks, given in the order x, y, z.
+@overflow(wrap)
+pub fn Volume.unpack(mut v: Volume, cubes: [Cube]) {
+    let i: u64 = 0
+    for bz in 0..v.nz / 16 { for by in 0..v.ny / 16 { for bx in 0..v.nx / 16 {
+        let p = Pos.at((v.min.x >> 4) + bx, (v.min.y >> 4) + by, (v.min.z >> 4) + bz)
+        if cubes[i].there { v.put_block(p, cubes[i].ids, cubes[i].light, cubes[i].param2) } else { v.wipe(p) }
+        i += 1
+    } } }
+}
+
+/// The other way round.
+@overflow(wrap)
+pub fn Volume.pack(v: Volume, mut cubes: Vec<Cube>) {
+    let i: u64 = 0
+    for bz in 0..v.nz / 16 { for by in 0..v.ny / 16 { for bx in 0..v.nx / 16 {
+        let p = Pos.at((v.min.x >> 4) + bx, (v.min.y >> 4) + by, (v.min.z >> 4) + bz)
+        if cubes[i].ids.len() != BLOCK { cubes[i] = Cube { ids: Vec.filled(BLOCK, IGNORE), light: Vec.filled(BLOCK, 0), param2: Vec.filled(BLOCK, 0) } }
+        v.take_block(p, mut cubes[i].ids, mut cubes[i].light, mut cubes[i].param2)
+        i += 1
+    } } }
+}
+
+/// Copies one block into the box, a row at a time.
+@overflow(wrap)
+priv fn Volume.put_block(mut v: Volume, p: Pos, ids: [u16], light: [u8], param2: [u8]) {
+    let from: u64 = 0
+    for z in 0..16i32 { for y in 0..16i32 {
+        let at = v.index(p.x * 16, p.y * 16 + y, p.z * 16 + z)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(ids, from), mut v.ids, at)
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(light, from), mut v.light, at)
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(param2, from), mut v.param2, at)
+        from += 16
+    } }
+}
+@overflow(wrap)
+priv fn Volume.take_block(v: Volume, p: Pos, mut ids: [u16], mut light: [u8], mut param2: [u8]) {
+    let from: u64 = 0
+    for z in 0..16i32 { for y in 0..16i32 {
+        let at = v.index(p.x * 16, p.y * 16 + y, p.z * 16 + z)
+        std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(v.ids, at), mut ids, from)
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(v.light, at), mut light, from)
+        std.simd.u8x16.store_slice(std.simd.u8x16.load_slice(v.param2, at), mut param2, from)
+        from += 16
+    } }
+}
+@overflow(wrap)
+priv fn Volume.wipe(mut v: Volume, p: Pos) {
+    for z in 0..16i32 { for y in 0..16i32 {
+        let at = v.index(p.x * 16, p.y * 16 + y, p.z * 16 + z)
+        std.simd.u16x16.store_slice(std.simd.u16x16.splat(IGNORE), mut v.ids, at)
+        std.simd.u8x16.store_slice(std.simd.u8x16.splat(0), mut v.light, at)
+        std.simd.u8x16.store_slice(std.simd.u8x16.splat(0), mut v.param2, at)
+    } }
 }

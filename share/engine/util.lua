@@ -414,7 +414,7 @@ end
 -- Loading state ----------------------------------------------------------------------------------------------------
 
 function core.get_current_modname() return E.current_mod end
-function core.get_last_run_mod() return E.last_mod or "" end
+function core.get_last_run_mod() return E.current_mod or E.last_mod or "" end
 function core.set_last_run_mod(name) E.last_mod = name end
 function core.get_modnames(load_order)
 	local out = {}

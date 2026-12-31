@@ -24,7 +24,7 @@ local all = "add_entity add_item add_node add_node_level add_particle add_partic
 	.. "register_alias_raw register_async_dofile register_biome register_craft register_decoration register_item_raw "
 	.. "register_mapgen_script register_ore register_schematic remove_detached_inventory_raw remove_node remove_player "
 	.. "request_http_api request_insecure_environment request_shutdown rmdir rollback_get_node_actions "
-	.. "rollback_revert_actions_by safe_file_write serialize_roundtrip serialize_schematic set_gen_notify "
+	.. "rollback_revert_actions_by safe_file_write serialize_schematic set_gen_notify "
 	.. "set_last_run_mod set_mapgen_params set_mapgen_setting set_mapgen_setting_noiseparams set_node set_node_level "
 	.. "set_noiseparams set_timeofday sha1 sha256 show_formspec sound_fade sound_play sound_stop spawn_tree "
 	.. "spawn_tree_on_vmanip strip_escapes swap_node time_to_day_night_ratio transforming_liquid_add unban_player_or_ip "

@@ -45,7 +45,9 @@ end
 
 local core = {}
 E.core = core
-for _, file in ipairs({ "sandbox", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "translate", "players", "server", "properties", "object", "world", "environment", "meta", "voxel", "seek", "area", "random", "missing" }) do
+-- Which kind of Lua state this is. See states.lua.
+E.env = E.info(6)
+for _, file in ipairs({ "sandbox", "pack", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "translate", "players", "server", "properties", "object", "world", "environment", "meta", "voxel", "seek", "area", "random", "states", "missing" }) do
 	assert(loadfile(E.share .. "/engine/" .. file .. ".lua"))(E, core)
 end
 E.close_sandbox()
@@ -62,6 +64,8 @@ end
 local about = E.globals_settings(E.game_path .. "/game.conf")
 E.game_title, E.game_author = about:get("title") or about:get("name"), about:get("author")
 
+if E.env ~= "game" then return E.begin_state(run) end
+
 run(E.share .. "/builtin/init.lua", "*builtin*")
 for _, name in ipairs(E.mods) do
 	run(E.mod_paths[name] .. "/init.lua", name)
@@ -69,3 +73,4 @@ end
 E.finish_loading()
 E.loading = false
 E.open_world()
+E.prepare_jobs()

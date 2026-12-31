@@ -129,11 +129,18 @@ function core.set_gen_notify(flags, decorations, custom)
 		for flag, on in pairs(flags) do notify.flags[flag] = on or nil end
 	end
 	for _, id in ipairs(type(decorations) == "table" and decorations or {}) do notify.decorations[id] = true end
-	for _, id in ipairs(type(custom) == "table" and custom or {}) do notify.custom[id] = true end
+	for _, id in ipairs(type(custom) == "table" and custom or {}) do notify.custom[tostring(id)] = true end
 	if not notify.flags.decoration then notify.decorations = {} end
 	if not notify.flags.custom then notify.custom = {} end
 	if E.world_handle then E.apply_gen_notify() end
 end
+E.add_part("mapgen", function()
+	return { biomes = lists.biome, by_name = by_name, notify = notify }
+end, function(t)
+	lists.biome = t.biomes
+	for kind, names in pairs(t.by_name) do by_name[kind] = names end
+	for name, part in pairs(t.notify) do notify[name] = part end
+end)
 -- Tells the generator which decorations to write down.
 function E.apply_gen_notify()
 	for index = 0, #lists.decoration - 1 do E.bl_note_decoration(E.world_handle, index, notify.decorations[index] and 1 or 0) end

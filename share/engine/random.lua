@@ -314,3 +314,21 @@ function map.get_map_slice(o, offset, size, buffer)
 end
 for new, old in pairs({ get_2d_map = "get2dMap", get_2d_map_flat = "get2dMap_flat", get_3d_map = "get3dMap", get_3d_map_flat = "get3dMap_flat",
 	calc_2d_map = "calc2dMap", calc_3d_map = "calc3dMap", get_map_slice = "getMapSlice" }) do map[old] = map[new] end
+
+local noise_size = ffi.sizeof(Params)
+E.packable("p", noise_meta, function(o) return ffi.string(params[o], noise_size) end, function(data)
+	local p = Params()
+	ffi.copy(p, data, noise_size)
+	return noise_with(p)
+end)
+E.packable("q", map_meta, function(o)
+	local m = params[o]
+	return ffi.string(m.p, noise_size) .. ("%d %d %d"):format(m.nx, m.ny, m.nz)
+end, function(data)
+	local p, x, y, z = Params(), data:sub(noise_size + 1):match("(%d+) (%d+) (%d+)")
+	ffi.copy(p, data, noise_size)
+	x, y, z = tonumber(x), tonumber(y), tonumber(z)
+	local o = setmetatable({}, map_meta)
+	params[o] = { p = p, nx = x, ny = y, nz = z, n = x * y * z, out = ffi.new("float[?]", x * y * z) }
+	return o
+end)

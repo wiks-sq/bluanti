@@ -4,6 +4,10 @@
 /// survive; whatever needs a callback is arranged by the Lua files in `share/engine`.
 namespace bluanti
 
+/// The way into the functions that run a Lua state on a thread of its own: 0 for scripts of the map generator, 1 for jobs.
+/// It goes through C, because only a function called from there may talk to Lua.
+pub shareable extern service LuaGate { fn enter(what: i32, kit: u64) = "lu_enter" }
+
 pub extern service LuaVm {
     fn open(engine: u64) -> u64 = "lu_open"
     fn close(state: u64) = "lu_close"
@@ -12,6 +16,7 @@ pub extern service LuaVm {
     fn mail(text: [u8]) = "lu_mail"
     fn show_block(slot: u32, ids: [u16], light: [u8], param2: [u8]) -> i32 = "lu_show_block"
     fn show_table(keys: [u64], slots: [u32], version: u32) = "lu_show_table"
+    fn show_made(ids: [u16], light: [u8], param2: [u8]) = "lu_show_made"
     fn show_bodies(list: [Body]) = "lu_show_bodies"
     fn mail_length() -> u64 = "lu_mail_length"
     fn mail_copy(mut out: [u8]) = "lu_mail_copy"
@@ -32,6 +37,17 @@ pub struct Engine {
     pub registry: Option<Registry> = .None
     /// Handle of the running world, a [[Live]], once `bl_world_open` made it.
     pub live: u64 = 0
+    /// What builtin calls this Lua state: `game`, `async_game` or `emerge`.
+    pub kind: str = "game"
+    /// Definitions of the game for other Lua states, packed.
+    pub luggage: Vec<u8> = []
+    /// Handle of the [[Commons]] that all states share, and of the [[Office]] that does jobs. Only `game` has that one.
+    pub commons: u64 = 0
+    pub office: u64 = 0
+    /// What the job came to that this state is doing.
+    pub result: Vec<u8> = []
+    /// Why the server has to stop.
+    pub trouble: Option<str> = .None
     priv open: Vec<OpenSettings> = []
     /// Keeps the last text given to Lua alive while Lua reads it.
     priv reply: Vec<u8> = []
@@ -61,7 +77,7 @@ pub fn say_log(level: i32, text: str) needs { std.sys.Clock, std.sys.Stdio } {
     std.sys.Stdio.eprintln(if name == "" { "${stamp}: ${text}" } else { "${stamp}: ${name}[Server]: ${text}" })
 }
 
-priv fn Engine.answer(mut e: Engine, move text: Vec<u8>) -> i64 needs { LuaVm, std.Unsafe } {
+fn Engine.answer(mut e: Engine, move text: Vec<u8>) -> i64 needs { LuaVm, std.Unsafe } {
     e.reply = text
     LuaVm.mail(e.reply)
     e.reply.len().to_i64()
@@ -421,7 +437,8 @@ pub fn bl_text(engine: u64, what: i32, level: i32, text: [u8]) -> i64 {
 }
 
 /// Facts about the server: 0 folder of the shared files, 1 user folder, 2 world, 3 game folder, 4 game id, 5 the mods in
-/// loading order, each as name and folder with a zero byte after both.
+/// loading order, each as name and folder with a zero byte after both, 6 the kind of Lua state, 7 what it starts with,
+/// 8 why the server has to stop.
 @c_fn("bl_info")
 pub fn bl_info(engine: u64, what: i32) -> i64 {
     provide { std.Unsafe, LuaVm } {
@@ -439,11 +456,27 @@ pub fn bl_info(engine: u64, what: i32) -> i64 {
                     out.push_str(m.path)
                     out.push_byte(0)
                 }
+                6 => out.push_str(e.kind)
+                7 => out.push_bytes(e.luggage)
+                8 => if e.trouble is .Some(why) { out.push_str(why) } else { return -1 }
                 _ => return -1
             }
             e.answer(out)
         }) ?? -1
     }
+}
+
+/// The world that this Lua state may use, or 0.
+@c_fn("bl_live")
+pub fn bl_live(engine: u64) -> u64 { std.hot.try_with_box_mut<Engine, u64>(engine, |mut e: Engine| -> u64 { e.live }) ?? 0 }
+
+/// Keeps the definitions that other Lua states start with.
+@c_fn("bl_luggage")
+pub fn bl_luggage(engine: u64, data: [u8]) {
+    let _ = std.hot.try_with_box_mut<Engine, bool>(engine, |mut e: Engine| -> bool {
+        e.luggage = data.to_vec()
+        true
+    })
 }
 
 /// Receives the definitions of nodes, biomes, ores and decorations once the game has loaded, as JSON. Returns 1 when
@@ -508,5 +541,8 @@ pub fn Lua.close(move lua: Lua) needs { LuaVm, std.Unsafe, std.sys.Fs } {
     let Lua { state, engine } = move lua
     if state != 0 { LuaVm.close(state) }
     let e = std.hot.box_into_inner<Engine>(engine)
+    // Threads first, because they use the rest.
+    if e.office != 0 { Office.close(std.hot.box_into_inner<Office>(e.office)) }
     if e.live != 0 { Live.close(std.hot.box_into_inner<Live>(e.live)) }
+    if e.kind == "game" && e.commons != 0 { let _ = std.hot.box_into_inner<Commons>(e.commons) }
 }

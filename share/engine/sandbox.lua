@@ -108,7 +108,7 @@ local function build()
 	local G = copy(_G, "assert collectgarbage error getfenv ipairs next pairs pcall rawequal rawget rawset select setfenv "
 		.. "setmetatable tonumber tostring unpack _VERSION xpcall")
 	G._G, G.core, G.type, G.getmetatable = G, core, sandbox_type, sandbox_getmetatable
-	G.DIR_DELIM, G.PLATFORM, G.INIT = "/", "Linux", "game"
+	G.DIR_DELIM, G.PLATFORM, G.INIT = "/", "Linux", E.env
 	for _, lib in ipairs({ "coroutine", "string", "table", "math", "bit" }) do
 		local new = {}
 		for k, v in pairs(_G[lib]) do new[k] = v end
@@ -174,15 +174,15 @@ local function build()
 	end
 
 	G.debug = copy(debug, "gethook traceback upvalueid sethook debug")
-	-- Shows no functions, because those of the engine lead to its upvalues' environment.
+	-- Shows no functions of the call stack, only one that the mod has anyway.
 	function G.debug.getinfo(thread, f, what)
 		if type(thread) ~= "thread" then thread, f, what = nil, thread, f end
 		if type(f) == "number" and not thread and f > 0 then f = f + 1 end
 		if what and find(what, "[^>SlnufL]") then error("bad argument to 'getinfo' (invalid option)", 2) end
-		what = gsub(what or "Slnu", "f", "")
+		if type(f) ~= "function" then what = gsub(what or "Slnu", "f", "") end
 		-- Not a tail call: the level counted this function in.
 		local info
-		if thread then info = getinfo(thread, f, what) else info = getinfo(f, what) end
+		if thread then info = getinfo(thread, f, what or "Slnuf") else info = getinfo(f, what or "Slnuf") end
 		return info
 	end
 	G.package = copy(package, "config cpath path")

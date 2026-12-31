@@ -419,6 +419,7 @@ end
 
 -- Makes the class of a metadata object. `load(o, create)` returns its table of fields, `changed(o, name)` is told about
 -- changes, `clean` prepares names and values.
+local field_readers = {}
 function E.metadata_class(name, load, changed, clean)
 	local m = {}
 	local meta = E.class(name, m, { __eq = function(a, b) return m.equals(a, b) end })
@@ -482,8 +483,13 @@ function E.metadata_class(name, load, changed, clean)
 		changed(o, nil)
 		return true
 	end
+	-- Any two kinds can be compared. Only nodes can have no metadata at all, which is not the same as having none in it.
+	field_readers[m] = function(o) return load(own(o), false) or name ~= "NodeMetaRef" and {} or nil end
 	function m.equals(a, b)
-		local x, y = load(own(a), false), load(own(b), false)
+		local other = type(b) == "table" and field_readers[getmetatable(b)]
+		if not other then error("bad argument #1 to 'equals' (MetaDataRef expected)", 2) end
+		local x, y = field_readers[m](a), other(b)
+		if x == nil or y == nil then return x == y end
 		return same_fields(x, y)
 	end
 	return meta, m
@@ -523,3 +529,28 @@ function E.globals_item_stack(...)
 	if select("#", ...) == 0 then return Stack() end
 	return read((...))
 end
+
+-- For other Lua states ------------------------------------------------------------------------------------------------
+
+E.packable("i", Stack, function(s)
+	return (E.pack({ names[s._item], s._count, s._wear, fields(s) }))
+end, function(data)
+	local t = E.unpack(data)
+	local s = Stack(id_of(t[1]), t[2], t[3], false)
+	set_fields(s, t[4])
+	return s
+end)
+
+E.add_part("items", function()
+	local entries = {}
+	for id, d in pairs(defs) do entries[id] = { tool = d.tool, node = d.node, stack_max = d.stack_max, caps = d.caps, wear_bar = d.wear_bar } end
+	return { names = names, entries = entries, aliases = aliases, node_ids = node_ids }
+end, function(t, luggage)
+	for id, name in pairs(t.names) do ids[name], names[id] = id, name end
+	for name, to in pairs(t.aliases) do aliases[name] = to end
+	for name, id in pairs(t.node_ids) do node_ids[name], node_names[id] = id, name end
+	for id, d in pairs(t.entries) do
+		d.def = luggage.globals.registered_items[names[id]] or {}
+		defs[id] = d
+	end
+end)

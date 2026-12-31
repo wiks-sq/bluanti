@@ -98,14 +98,30 @@ end
 
 local function index_in(x, y, z) return band(z, 15) * 256 + band(y, 15) * 16 + band(x, 15) end
 
+-- Scripts of the map generator work on the nodes of one chunk, a box as in voxel.lua, instead of the map.
+local in_box = E.env == "emerge"
+local box
+function E.work_in(b) box, world = b, b and E.world_handle end
+local function box_index(x, y, z)
+	x, y, z = x - box.x1, y - box.y1, z - box.z1
+	if x < 0 or y < 0 or z < 0 or x >= box.nx or y >= box.ny or z >= box.nz then return end
+	return (z * box.ny + y) * box.nx + x
+end
+local function box_node_at(x, y, z)
+	local i = box_index(x, y, z)
+	if not i then return IGNORE, 0, 0, false end
+	return box.ids[i], box.light[i], box.param2[i], true
+end
+
 -- Node, light, param2 and whether the place is in memory.
-local function node_at(x, y, z)
+local function map_node_at(x, y, z)
 	if not world then return IGNORE, 0, 0, false end
 	local slot = find_slot(arshift(x, 4), arshift(y, 4), arshift(z, 4))
 	if slot < 0 then return IGNORE, 0, 0, false end
 	local i = index_in(x, y, z)
 	return view.pages[slot].ids[i], view.pages[slot].light[i], view.pages[slot].param2[i], true
 end
+local node_at = in_box and box_node_at or map_node_at
 E.node_at, E.find_slot = node_at, find_slot
 
 function core.get_node_raw(x, y, z)
@@ -159,6 +175,16 @@ local function read_definitions()
 	end
 	-- These two are the engine's own.
 	optics[AIR] = 32
+end
+
+-- The node at a place, for scripts of the map generator. In the main state builtin has its own.
+if in_box then
+	function core.get_node_or_nil(pos)
+		if not world then return end
+		local id, param1, param2, there = node_at(node_pos(pos))
+		if there then return E.push_node(id, param1, param2) end
+		return nil
+	end
 end
 
 -- Changing nodes -----------------------------------------------------------------------------------------------------
@@ -334,7 +360,12 @@ local function set_level(x, y, z, level)
 		end
 		param2 = band(level, 127) + band(param2, 128)
 	end
-	swap_node(x, y, z, id, param1, param2)
+	if in_box then
+		local i = box_index(x, y, z)
+		if i then box.ids[i], box.light[i], box.param2[i] = id, param1, param2 end
+	else
+		swap_node(x, y, z, id, param1, param2)
+	end
 	return arshift(lshift(rest, 24), 24)
 end
 local function truncated(v) return v < 0 and ceil(v) or floor(v) end
@@ -535,7 +566,7 @@ function core.find_node_near(pos, radius, names, search_center)
 	for _, id in ipairs(list) do wanted[id] = 1 end
 	for d = search_center == true and 0 or 1, radius do
 		-- Beyond the nearest nodes, ask the engine first whether there is anything at all.
-		if (d == 2 or d == 5 or d == 12) and x - radius > -32768 and x + radius < 32767 and y - radius > -32768 and y + radius < 32767
+		if (d == 2 or d == 5 or d == 12) and not in_box and x - radius > -32768 and x + radius < 32767 and y - radius > -32768 and y + radius < 32767
 			and z - radius > -32768 and z + radius < 32767
 			and E.bl_any_node(world, x - radius, y - radius, z - radius, x + radius, y + radius, z + radius, array, #list) == 0 then
 			break
@@ -567,13 +598,44 @@ local function area_of(a, b, level)
 end
 E.area_of = area_of
 
-local found_mail = ffi.typeof("const struct { int16_t x, y, z; uint16_t which; } *")
+ffi.cdef("typedef struct { int16_t x, y, z; uint16_t which; } bl_hit;")
+local found_mail, found_list = ffi.typeof("const bl_hit *"), ffi.typeof("bl_hit[?]")
+local which_of = ffi.new("uint16_t[65536]")
+-- Finds nodes in the box: how many, and where.
+local function search_box(x1, y1, z1, x2, y2, z2, list)
+	x1, y1, z1 = math.max(x1, box.x1), math.max(y1, box.y1), math.max(z1, box.z1)
+	x2, y2, z2 = math.min(x2, box.x1 + box.nx - 1), math.min(y2, box.y1 + box.ny - 1), math.min(z2, box.z1 + box.nz - 1)
+	for i = #list, 1, -1 do which_of[list[i]] = i end
+	local n, size, hits = 0, 256, found_list(256)
+	for z = z1, z2 do for y = y1, y2 do
+		local row = ((z - box.z1) * box.ny + y - box.y1) * box.nx - box.x1
+		for x = x1, x2 do
+			local which = which_of[box.ids[row + x]]
+			if which ~= 0 then
+				if n == size then
+					local more = found_list(size * 4)
+					ffi.copy(more, hits, size * 8)
+					size, hits = size * 4, more
+				end
+				hits[n].x, hits[n].y, hits[n].z, hits[n].which = x, y, z, which - 1
+				n = n + 1
+			end
+		end
+	end end
+	for _, id in ipairs(list) do which_of[id] = 0 end
+	return n, hits
+end
 function core.find_nodes_in_area(pos1, pos2, names, grouped)
 	if not world then return end
 	local x1, y1, z1, x2, y2, z2 = area_of(pos1, pos2)
 	local list, array = filter_of(names)
-	local n = #list == 0 and 0 or tonumber(E.bl_find_nodes(world, x1, y1, z1, x2, y2, z2, array, #list)) / 8
-	local hits = ffi.cast(found_mail, E.mail.p)
+	local n, hits = 0, nil
+	if #list > 0 and in_box then
+		n, hits = search_box(x1, y1, z1, x2, y2, z2, list)
+	elseif #list > 0 then
+		n = tonumber(E.bl_find_nodes(world, x1, y1, z1, x2, y2, z2, array, #list)) / 8
+		hits = ffi.cast(found_mail, E.mail.p)
+	end
 	-- Making positions runs builtin's code, which cannot reach the mailbox.
 	local push = E.push_vector
 	if grouped == true then
@@ -694,7 +756,7 @@ function core.emerge_area(pos1, pos2, f, param)
 	local ticket = 0
 	if type(f) == "function" then
 		ticket, next_ticket = next_ticket, next_ticket + 1
-		requests[ticket] = { f = f, param = param, left = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1) }
+		requests[ticket] = { f = f, param = param, mod = core.get_last_run_mod(), left = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1) }
 	end
 	for z = z1, z2 do for y = y1, y2 do for x = x1, x2 do E.bl_emerge(world, x, y, z, ticket) end end end
 end
@@ -703,6 +765,7 @@ function E.emerged(ticket, how, x, y, z)
 	if not request then return end
 	request.left = request.left - 1
 	if request.left == 0 then requests[ticket] = nil end
+	core.set_last_run_mod(request.mod)
 	request.f(E.push_vector(x, y, z), how, request.left, request.param)
 end
 
@@ -796,11 +859,19 @@ function E.save_world(all)
 	return E.bl_save(world, all and 1 or 0) == 1
 end
 
+-- For Lua states on other threads. Those that work for the map generator have the definitions of the world, but no map.
+function E.enter_world(handle)
+	groups = {}
+	read_definitions()
+	if handle == 0 then return end
+	E.world_handle, E.seed_number = handle, E.bl_world_seed(handle)
+end
+
 function E.open_world()
 	-- Nodes can be added until now.
 	groups = {}
 	read_definitions()
-	world = E.bl_world_open(engine)
+	world = E.bl_world_open(engine, #E.scripts.emerge > 0 and 1 or 0)
 	if world == 0 then
 		world = nil
 		error(E.answer(0) or "the world cannot be opened", 0)

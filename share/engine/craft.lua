@@ -368,3 +368,7 @@ function core.clear_craft(def)
 	forget(gone)
 	return true
 end
+
+E.add_part("crafts", function()
+	return { names = by_names, count = by_count, output = by_output }
+end, function(t) by_names, by_count, by_output = t.names, t.count, t.output end)

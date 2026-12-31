@@ -9,8 +9,10 @@
 #   api         run the same Lua calls in the real Luanti and here, and compare every result
 #   defs        load two games and compare every definition with the real Luanti's
 #   resave      let bluanti rewrite the real server's worlds and check that nothing changes
+#   threads     generate with several threads and check that the result is what one thread makes
 #   speed       time the generator on the same chunks, both implementations
-#   gate        everything above but speed: run before every commit
+#   explore     time complete servers while a mod has a large area generated
+#   gate        everything above but speed and explore: run before every commit
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 export PATH="$HOME/.blood/bin:$PATH"
@@ -80,6 +82,13 @@ PY
 
 resave() { LUANTI_REF=$cache ./tools/resave.sh; }
 
+threads() {
+  local w failed=0
+  for w in mtg-surface mtg-deep dev-surface; do echo "$w:"; ./bin/bluanti crowd "$cache/out/$w/world" "$seed" 6 3 8 || failed=1; done
+  return $failed
+}
+explore() { LUANTI_REF=$cache ./tools/explore.sh 14; }
+
 setup() { ./tools/setup.sh; }
 api() { ./tools/api.sh; }
 defs() { LUANTI_REF=$cache ./tools/defs.sh; }
@@ -97,10 +106,10 @@ together() {
   return $failed
 }
 
-gate() { [[ -d vendor/luajit ]] || setup; together check tests build; together parity resave api defs; echo "gate: ok"; }
+gate() { [[ -d vendor/luajit ]] || setup; together check tests build; together parity resave threads api defs; echo "gate: ok"; }
 
 case ${1:-} in
-  setup | check | build | reference | parity | api | defs | resave | speed | gate) "$1" ;;
+  setup | check | build | reference | parity | api | defs | resave | threads | speed | explore | gate) "$1" ;;
   test) tests ;;
-  *) sed -n '2,13p' "$0"; exit 2 ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
 esac

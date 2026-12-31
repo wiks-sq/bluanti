@@ -19,6 +19,19 @@ BL(int64_t, bl_text, (uint64_t, int32_t, int32_t, const char *, size_t))
 BL(int64_t, bl_info, (uint64_t, int32_t))
 BL(int64_t, bl_random_bytes, (uint64_t, int32_t))
 BL(int32_t, bl_define, (uint64_t, const char *, size_t))
+BL(uint64_t, bl_live, (uint64_t))
+BL(void, bl_luggage, (uint64_t, const char *, size_t))
+
+/* Jobs for Lua states on other threads, and values that all states share. */
+BL(int32_t, bl_job_add, (uint64_t, const char *, size_t))
+BL(int32_t, bl_job_ready, (uint64_t))
+BL(int32_t, bl_job_cancel, (uint64_t, int32_t))
+BL(int32_t, bl_job_threads, (uint64_t))
+BL(int64_t, bl_job_next, (uint64_t))
+BL(void, bl_job_done, (uint64_t, const char *, size_t))
+BL(int64_t, bl_shared_get, (uint64_t, const char *, size_t))
+BL(int32_t, bl_shared_put, (uint64_t, const char *, size_t, const char *, size_t, int32_t, const char *, size_t))
+BL(int32_t, bl_shared_wait, (uint64_t, const char *, size_t, int32_t))
 
 /* Noise: the seven floats of the parameters, seed, octaves, flags. */
 BL(double, bl_noise_at, (const float *, size_t, int32_t, int32_t, int32_t, int32_t, float, float, float))
@@ -26,7 +39,7 @@ BL(int32_t, bl_noise_check, (const float *, size_t, int32_t, int32_t, int32_t, i
 BL(int32_t, bl_noise_map, (const float *, size_t, int32_t, int32_t, int32_t, int32_t, float, float, float, int32_t, int32_t, int32_t, float *, size_t))
 
 /* The rest works on the running world, so its first parameter is the handle that bl_world_open returns. */
-BL(uint64_t, bl_world_open, (uint64_t))
+BL(uint64_t, bl_world_open, (uint64_t, int32_t))
 BL(int32_t, bl_world_seed, (uint64_t))
 BL(int32_t, bl_fetch, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t))
 BL(int32_t, bl_set_node, (uint64_t, int32_t, int32_t, int32_t, uint16_t, uint8_t, uint8_t))
@@ -46,12 +59,13 @@ BL(int64_t, bl_blocks, (uint64_t, int32_t))
 BL(int32_t, bl_delete_block, (uint64_t, int32_t, int32_t, int32_t))
 BL(void, bl_flow, (uint64_t, int32_t, int32_t, int32_t))
 BL(void, bl_emerge, (uint64_t, int32_t, int32_t, int32_t, int32_t))
-BL(int32_t, bl_made_nodes, (uint64_t, int32_t, uint16_t *, size_t, uint8_t *, size_t, uint8_t *, size_t))
-BL(int64_t, bl_made_notes, (uint64_t, int32_t))
+BL(int32_t, bl_made_show, (uint64_t))
+BL(int64_t, bl_made_notes, (uint64_t))
+BL(int64_t, bl_made_custom, (uint64_t, const char *, size_t, const char *, size_t))
 BL(void, bl_note_decoration, (uint64_t, int32_t, int32_t))
-BL(int64_t, bl_made_chunk, (uint64_t, int32_t))
+BL(int64_t, bl_made_chunk, (uint64_t))
 BL(int32_t, bl_save, (uint64_t, int32_t))
-BL(int32_t, bl_made_columns, (uint64_t, int32_t, int32_t, float *, size_t))
+BL(int32_t, bl_made_columns, (uint64_t, int32_t, float *, size_t))
 
 /* Objects. Numbers are the ones Lua gave them; positions are in tenths of a node. */
 BL(void, bl_body_add, (uint64_t, uint32_t, float, float, float))

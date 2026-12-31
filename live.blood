@@ -8,7 +8,10 @@ pub struct Wanted { pub at: Pos, pub ticket: i32 }
 pub struct Live {
     pub map: WorldMap
     /// The open [[MapFile]], which has to be closed and so cannot be a part of this struct.
-    priv file: u64
+    priv file: u64 = 0
+    /// Places that are known to have no block on disk, because asking for each one takes longer than anything else about
+    /// a chunk that nobody has been to.
+    priv blanks: Blanks
     priv packer: Packer
     pub world: World
     pub makers: Vec<Maker>
@@ -19,6 +22,17 @@ pub struct Live {
     /// Blocks to load or generate, first come first served.
     pub wanted: Vec<Wanted> = []
     pub next_wanted: u64 = 0
+    /// How far down that list chunks were planned.
+    pub planned: u64 = 0
+    /// The [[Crew]] that generates chunks, once there is one, how many threads it should have, and what those start with
+    /// when mods have scripts for them.
+    pub crew: u64 = 0
+    pub hands: i64 = 0
+    /// Whether chunks have to be finished in the order they were asked for.
+    pub in_order: bool = false
+    pub outfit: Option<Outfit> = .None
+    /// Counts what mods changed about the generator while the world runs.
+    pub changes: u64 = 0
     pub game_time: u32 = 0
     /// Size of a chunk in blocks.
     pub chunk: Pos
@@ -53,12 +67,26 @@ pub fn Live.open(dir: str, move world: World, chunk: Pos, limit: i32) -> Live ne
             fail BadWorld { why: "too many open worlds" }
         }
     }
-    let world_seed = world.seed
-    let maker = Maker.new(chunk.x * 16, chunk.y * 16, chunk.z * 16)
-    Live { map: WorldMap.new(), file, packer: Packer.new(), world, makers: [move maker], day: Relight.new(), night: Relight.new(), flowing: [], bodies: Bodies.new(), luck: Pcg.new(world_seed.to_i64().cast_unsigned()), chunk, limit }
+    let w = Live.sketch(world, chunk, limit)
+    w.file = file
+    w.makers.push(Maker.new(chunk.x * 16, chunk.y * 16, chunk.z * 16))
+    w
 }
 
-pub fn Live.close(move w: Live) needs { std.sys.Fs } { MapFile.close(std.hot.box_into_inner<MapFile>(w.file)) }
+/// A world that is only in memory.
+pub fn Live.sketch(move world: World, chunk: Pos, limit: i32) -> Live {
+    let luck = Pcg.new(world.seed.to_i64().cast_unsigned())
+    Live { map: WorldMap.new(), blanks: Blanks.new(), packer: Packer.new(), world, makers: [], day: Relight.new(), night: Relight.new(), flowing: [], bodies: Bodies.new(), luck, chunk, limit }
+}
+
+pub fn Live.close(move w: Live) needs { std.sys.Fs } {
+    w.dismiss_crew()
+    if w.file != 0 { MapFile.close(std.hot.box_into_inner<MapFile>(w.file)) }
+}
+
+/// A number that changes with the definitions the generator uses: mods can ask for notes on decorations, and nodes that no
+/// mod defines turn up when old blocks are loaded.
+pub fn Live.definitions(w: Live) -> u64 { w.changes << 32 | w.world.nodes.ids.len() }
 
 /// The slot of the block at `p`, read from disk when needed. [[NOWHERE]] when it never existed.
 pub fn Live.fetch(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
@@ -68,12 +96,16 @@ pub fn Live.fetch(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
 
 @cold
 fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
+    if w.file == 0 || w.blanks.has(p) { return NOWHERE }
     let file = std.hot.box_take<MapFile>(w.file)
     let found = try file.load(p)
     std.hot.box_put<MapFile>(w.file, move file)
     let data = match found {
         .Ok(.Some(data)) => data
-        .Ok(.None) => return NOWHERE
+        .Ok(.None) => {
+            w.blanks.add(p)
+            return NOWHERE
+        }
         .Err(BadWorld { why }) => {
             w.trouble = .Some(why)
             return NOWHERE
@@ -149,39 +181,6 @@ priv fn chunk_start(at: i32, size: i32) -> i32 {
     let shift = -size / 2
     let n = at - shift
     (if n >= 0 { n / size } else { (n + 1) / size - 1 }) * size + shift
-}
-
-/// Generates the chunk whose first block is `lo` with the given maker. False at the end of the world.
-pub fn Live.generate(mut w: Live, lo: Pos, maker: u64) -> bool needs { std.sys.Fs } {
-    let first = Pos.at(lo.x - 1, lo.y - 1, lo.z - 1)
-    let last = lo.plus(w.chunk)
-    if beyond(first, w.limit / 16) || beyond(last, w.limit / 16) { return false }
-    for x in first.x..last.x + 1 { for z in first.z..last.z + 1 { for y in first.y..last.y + 1 {
-        let p = Pos.at(x, y, z)
-        if w.fetch(p) != NOWHERE { continue }
-        let b = Block.blank()
-        // Luanti's rule of thumb for which blocks get no sunlight from above.
-        b.underground = y * 17 <= w.world.v7.water_level
-        let _ = w.map.insert(p, move b)
-    } } }
-    if w.trouble is .Some(_) { return false }
-    w.makers[maker].aim(Pos.at(lo.x * 16, lo.y * 16, lo.z * 16))
-    w.map.read(mut w.makers[maker].vol)
-    w.makers[maker].make(w.world)
-    w.map.write(w.makers[maker].vol)
-    for x in lo.x..last.x { for y in lo.y..last.y { for z in lo.z..last.z { w.map.blocks[w.map.find(Pos.at(x, y, z)).to_u64()].stamp = w.game_time } } }
-    for p in w.makers[maker].flowing { w.flowing.push(p) }
-    true
-}
-
-/// Brings a block into memory, generating its chunk when nobody has been there. Returns how, as Lua numbers it.
-pub fn Live.provide_block(mut w: Live, p: Pos) -> i32 needs { std.sys.Fs } {
-    if beyond(p, WORLD_END / 16) { return EMERGE_CANCELLED }
-    let there = w.map.find(p)
-    if there != NOWHERE && w.map.blocks[there.to_u64()].generated { return EMERGE_FROM_MEMORY }
-    let slot = w.fetch(p)
-    if slot != NOWHERE && w.map.blocks[slot.to_u64()].generated { return EMERGE_FROM_DISK }
-    if w.generate(w.chunk_of(p), 0) { EMERGE_GENERATED } else { EMERGE_CANCELLED }
 }
 
 /// Works out the light of the blocks from `lo` to `hi` anew. False when some of them do not exist yet.
@@ -268,33 +267,62 @@ pub fn Live.copy_in(mut w: Live, area: Box3, ids: [u16], mut light: [u8], param2
     }
 }
 
+/// Unlocks the file of the map. Something calls this after every step.
+pub fn Live.rest(mut w: Live) needs { std.sys.Fs } {
+    if w.file == 0 { return }
+    let file = std.hot.box_take<MapFile>(w.file)
+    if (try file.rest()) is .Err(BadWorld { why }) { w.trouble = .Some(why.clone()) }
+    std.hot.box_put<MapFile>(w.file, move file)
+}
+
 /// Saves every changed block, and with `all` also those where only the time changed.
-pub fn Live.save(mut w: Live, all: bool) needs { std.sys.Fs } fails { BadWorld } {
-    let out: Vec<(Pos, Vec<u8>)> = []
+pub fn Live.save(mut w: Live, all: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { BadWorld } {
+    if w.file == 0 { return }
     let slots = w.map.all()
-    for slot in slots {
-        let s = slot.to_u64()
-        if w.map.blocks[s].dirty || all && w.map.blocks[s].stale { out.push((w.map.places[s], w.packer.pack(w.map.blocks[s], .Some(w.world.nodes)))) }
-    }
-    if out.is_empty() { return }
+    slots.retain { slot => w.map.blocks[slot.to_u64()].dirty || all && w.map.blocks[slot.to_u64()].stale }
+    if slots.is_empty() { return }
+    let out = w.pack_all(slots)
+    for (p, _) in out { w.blanks.remove(p) }
     let file = std.hot.box_take<MapFile>(w.file)
     let saved = try file.save(out)
     std.hot.box_put<MapFile>(w.file, move file)
     match saved {
         .Ok(_) => for slot in slots {
             let s = slot.to_u64()
-            if w.map.blocks[s].dirty || all && w.map.blocks[s].stale {
-                w.map.blocks[s].dirty = false
-                w.map.blocks[s].stale = false
-                w.map.blocks[s].saved_stamp = w.map.blocks[s].stamp
-            }
+            w.map.blocks[s].dirty = false
+            w.map.blocks[s].stale = false
+            w.map.blocks[s].saved_stamp = w.map.blocks[s].stamp
         }
         .Err(problem) => fail problem
     }
 }
 
+/// The blocks in `slots` as they go to disk, packed by all processors at once when there are many.
+priv fn Live.pack_all(mut w: Live, slots: [u32]) -> Vec<(Pos, Vec<u8>)> needs { std.tasks.Tasks } {
+    let out: Vec<(Pos, Vec<u8>)> = []
+    if slots.len() <= 2 * PORTION {
+        for slot in slots { out.push((w.map.places[slot.to_u64()], w.packer.pack(w.map.blocks[slot.to_u64()], .Some(w.world.nodes)))) }
+        return out
+    }
+    let portions: Vec<u64> = []
+    for i in 0..(slots.len() + PORTION - 1) / PORTION { portions.push(i * PORTION) }
+    let map: view WorldMap = w.map
+    let nodes: view Nodes = w.world.nodes
+    let packed = std.tasks.par_map_dynamic(portions, 1, { from =>
+        let p = Packer.new()
+        let part: Vec<(Pos, Vec<u8>)> = []
+        for i in from..std.num.min(from + PORTION, slots.len()) { part.push((map.places[slots[i].to_u64()], p.pack(map.blocks[slots[i].to_u64()], .Some(nodes)))) }
+        part
+    })
+    std.Vec.drain_with(packed, { move part => out.append_move(part) })
+    out
+}
+/// How many blocks a thread packs in one go.
+priv const PORTION: u64 = 64
+
 /// Where the blocks on disk are.
 pub fn Live.saved(mut w: Live) -> Vec<Pos> needs { std.sys.Fs } {
+    if w.file == 0 { return [] }
     let file = std.hot.box_take<MapFile>(w.file)
     let list = try file.list()
     std.hot.box_put<MapFile>(w.file, move file)
@@ -309,6 +337,7 @@ pub fn Live.saved(mut w: Live) -> Vec<Pos> needs { std.sys.Fs } {
 
 /// Removes a block from memory and from disk.
 pub fn Live.delete(mut w: Live, p: Pos) -> bool needs { std.sys.Fs } {
+    if w.file == 0 { return false }
     let file = std.hot.box_take<MapFile>(w.file)
     let done = try file.delete(p)
     std.hot.box_put<MapFile>(w.file, move file)
