@@ -38,25 +38,27 @@ hours yet. See [PROGRESS.md](PROGRESS.md).
 ## Speed
 
 Time per map chunk (80×80×80 nodes) in the generator itself, one thread each, same chunks, on a Ryzen 7 2700.
-Both sides show the best of several runs. Luanti is 5.18.1 built with `-O3` and LTO, timed around `makeChunk`.
+Both sides show the best of several runs. Luanti is 5.18.1 built with `-O3` and LTO, timed around `makeChunk`. All numbers
+on this page are from the build that `./dev tuned` makes, unless they say otherwise. It is built with what was counted in a
+trial run, and Luanti is not. `./dev build` is 3 to 14% slower.
 
 | Region | Luanti | bluanti | Faster |
 |---|---|---|---|
-| minetest_game, surface | 68.7 ms | 7.6 ms | 9.0× |
-| minetest_game, far from the centre | 55.0 ms | 4.6 ms | 11.9× |
-| minetest_game, 1000 nodes down | 54.2 ms | 6.0 ms | 9.0× |
-| devtest | 47.0 ms | 3.5 ms | 13.5× |
-| flat, with hills and lakes | 36.5 ms | 3.3 ms | 11.1× |
-| v5 | 44.8 ms | 3.4 ms | 13.2× |
-| carpathian, with rivers | 52.6 ms | 4.8 ms | 11.0× |
-| valleys | 50.1 ms | 4.0 ms | 12.4× |
-| fractal | 47.2 ms | 5.7 ms | 8.3× |
-| v7 with floatlands | 58.0 ms | 5.7 ms | 10.2× |
-| v6, meadows and taiga | 24.3 ms | 3.5 ms | 6.9× |
-| v6, jungle and desert | 24.4 ms | 3.4 ms | 7.1× |
-| v6, tundra and taiga | 24.2 ms | 3.6 ms | 6.6× |
-| v6, flat, without flowing mud | 14.6 ms | 2.8 ms | 5.3× |
-| v6 with devtest | 30.1 ms | 3.1 ms | 9.7× |
+| minetest_game, surface | 70.3 ms | 6.3 ms | 11.2× |
+| minetest_game, far from the centre | 55.5 ms | 4.0 ms | 13.7× |
+| minetest_game, 1000 nodes down | 55.2 ms | 5.7 ms | 9.6× |
+| devtest | 49.4 ms | 3.0 ms | 16.4× |
+| flat, with hills and lakes | 37.1 ms | 2.8 ms | 13.0× |
+| v5 | 45.0 ms | 2.9 ms | 15.5× |
+| carpathian, with rivers | 53.4 ms | 4.1 ms | 12.9× |
+| valleys | 51.4 ms | 3.5 ms | 14.6× |
+| fractal | 48.5 ms | 4.8 ms | 10.1× |
+| v7 with floatlands | 58.6 ms | 4.8 ms | 12.2× |
+| v6, meadows and taiga | 25.2 ms | 3.6 ms | 7.1× |
+| v6, jungle and desert | 25.2 ms | 3.3 ms | 7.6× |
+| v6, tundra and taiga | 25.1 ms | 3.8 ms | 6.7× |
+| v6, flat, without flowing mud | 15.8 ms | 3.0 ms | 5.3× |
+| v6 with devtest | 31.4 ms | 3.0 ms | 10.5× |
 
 v6 gains less than most: Luanti itself needs only about half as long for it as for the others.
 
@@ -69,36 +71,40 @@ chunks that touch, and the result is checked to be exactly what one thread makes
 
 | | Luanti, per chunk | bluanti, per chunk | Faster | Luanti, until all is saved | bluanti | Faster |
 |---|---|---|---|---|---|---|
-| Default settings | 85.5 ms | 3.2 ms | 27× | 35.5 s | 2.7 s | 13× |
-| 4 threads each | 26.0 ms | 4.2 ms | 6.3× | 12.1 s | 3.0 s | 4.0× |
-| 14 threads each | 19.5 ms | 2.8 ms | 7.0× | 9.0 s | 2.6 s | 3.4× |
+| Default settings | 88.6 ms | 3.5 ms | 25× | 36.5 s | 2.8 s | 13× |
+| 4 threads each | 30.0 ms | 4.5 ms | 6.7× | 13.0 s | 3.0 s | 4.3× |
+| 14 threads each | 20.9 ms | 2.8 ms | 7.5× | 10.0 s | 2.4 s | 4.1× |
 
 The times until all is saved include starting and stopping the server. bluanti generates faster than it saves, so in a
-large area saving sets the pace: 1600 chunks with 14 threads each took 5.0 ms per chunk in bluanti and 19.6 ms in Luanti.
-The longest that players would have had to wait was 0.12 s in bluanti and 1.2 to 1.7 s in Luanti. A thread writes the
+large area saving sets the pace: 1600 chunks with 14 threads each took 5.0 ms per chunk in bluanti and 19.6 ms in Luanti,
+measured with an earlier build. The longest that players would have had to wait was 0.13 s in bluanti and 0.4 to 1.5 s in
+Luanti. A thread writes the
 world to disk while the server goes on, and blocks that nobody needs leave memory as in Luanti, or earlier when there are
 more than 65,000. From 131,000 on, which take two gigabytes, generating waits for saving.
 
 With many threads bluanti is limited by the speed of the memory and of SQLite, and still not ten times as fast as Luanti. Repeat this with
 `./dev explore`. Luanti runs in Docker on the same computer.
 
-Loading those 400 chunks from disk again takes Luanti 80.9 us per block and bluanti 13.4 us (6.0×). Several threads read
+Loading those 400 chunks from disk again takes Luanti 85.5 us per block and bluanti 9.0 us (9.5×). Several threads read
 and unpack blocks that are wanted soon. When a mod then changes a node in each of the 50,000 blocks, Luanti stands still
-for 1.8 s while it saves them, and bluanti goes on. Repeat this with `./dev reload`.
+for 1.9 s while it saves them, and bluanti goes on. Repeat this with `./dev reload`.
 
 Players who walk away from each other through a finished world and look around, in processor cores used:
 
 | Players | Luanti | bluanti | Less |
 |---|---|---|---|
-| 10 | 0.34 | 0.07 | 4.7× |
-| 40 | 0.80 | 0.17 | 4.6× |
-| 80 | 1.49 | 0.32 | 4.7× |
+| 10 | 0.36 | 0.08 | 4.5× |
+| 40 | 0.82 | 0.18 | 4.6× |
+| 80 | 1.49 | 0.31 | 4.9× |
 
-With 80 players the longest step took 0.11 s in bluanti and 0.52 s in Luanti, and the slowest join 0.11 s and 2.6 s.
-bluanti sent up to 7% fewer new blocks (with 80 players 1771 a second against 1912), which is a small part of the
-difference. bluanti needs more memory here, 298 MB against 120 MB. Repeat this with `./dev load`.
+With 80 players the longest step took 0.11 s in bluanti and 0.53 s in Luanti, and the slowest join 0.18 s and 2.4 s.
+bluanti sent up to 8% fewer new blocks (with 80 players 1769 a second against 1915), which is a small part of the
+difference. bluanti needs more memory here, 328 MB against 119 MB. Repeat this with `./dev load`.
 
-Both servers want a step every 90 ms. Luanti needs 99 ms with 80 players, 104 ms with 120 and 116 ms with 160, where the
+This is not ten times less, and cannot easily be: with 80 players the system alone needs about 0.1 cores to send
+bluanti's messages, two thirds of what ten times less would leave for everything.
+
+Both servers want a step every 90 ms. With an earlier build, Luanti needs 99 ms with 80 players, 104 ms with 120 and 116 ms with 160, where the
 longest step takes 1.1 s. bluanti needs 90 ms with 160 players, 92 ms with 480 and 98 ms with 640, where the longest takes
 0.3 s. So it holds about six to eight times as many. By then it sends more than 120 MB a second, because everybody hears
 where everybody is, and most networks end before that.

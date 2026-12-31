@@ -3,13 +3,13 @@
 The order is by what a playable, compatible server needs next. "Done" means checked against Luanti 5.18.1.
 
 - [x] Noise, random generators: bit-identical, unit tests with values from the original code
-- [x] v7 map generator: identical in four test regions, 9–13.5 times faster per thread
+- [x] v7 map generator: identical in four test regions, 9.6–16 times faster per thread
 - [x] Generators flat, v5, carpathian, valleys, fractal, and floatlands of v7: identical in a world each, heights where
-  players start included, 8–13 times faster per thread
+  players start included, 10–15.5 times faster per thread
 - [x] Generator v6, which has its own caves, mud, grass and trees: identical in six worlds with different flags, places and
   games. In the original its trees come from a generator seeded with the time, so they are compared with a build that seeds
   it per chunk. minetest_game registers other ores and decorations for v6; those definitions are the same too.
-  5.3 to 9.7 times faster per thread
+  5.3 to 10.5 times faster per thread
   - [ ] Make it 10 times faster. A quarter of its time goes to laying the ground and noting where mud is, a sixth each to
     ores and to looking at every node before there is grass. Tried and dropped, because they gained nothing: laying rows
     of one node at once, leaving marks alone that the chunk before had too, choosing the places of many ores first
@@ -35,9 +35,10 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] Block format 29, zstd, `map.sqlite`: every block of the four reference worlds is unchanged after bluanti rewrites it
 - [x] The real Luanti runs on worlds bluanti saved: blocks, players, accounts, mod storage, times. Second half of
   `./dev wire` and `./dev play`
-- [x] Time loading and saving on both sides (`./dev reload`). Loading took bluanti 44 us per block and takes 13.4, Luanti 81:
-  a thread with eight helpers reads and unpacks what is wanted soon (`ahead.blood`), and blocks are counted while they
-  are unpacked
+- [x] Time loading and saving on both sides (`./dev reload`). Loading took bluanti 44 us per block and takes 9.0, Luanti 86:
+  eight threads read and unpack what is wanted soon (`ahead.blood`), each with a queue of its own. They also ask which blocks
+  the file has, count nodes and note where liquids end, so that the server's thread hardly touches the nodes. That
+  thread sets the pace now
 - [x] The SQLite package read the whole map when it was opened, and again before the first change. With 134 MB that took
   0.2 s and at least 0.5 s, and more the larger the world is. It trusts the file now, like SQLite does. Backups are still checked
 - [x] Save in the background (`keeper.blood`): the server only copies changed blocks, 2 us each, and a thread packs and
@@ -76,7 +77,7 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   answers a second before, now none
 - [x] The network's thread takes what comes in a few milliseconds at once when there are many clients, and is only woken for
   something to send
-- [ ] Many players: 4 to 4.7 times less processor time than Luanti, and room for six to eight times as many. With 80 players
+- [ ] Many players: 4.5 to 4.9 times less processor time than Luanti, and room for six to eight times as many. With 80 players
   about a third is the network's thread, nearly all of it inside the system. Of the rest, two fifths are the search for
   visible blocks and a quarter is Lua
   - Tried and dropped: finding out how far a player can move until a hidden block has to be looked at again, from how deep
@@ -88,7 +89,7 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   blocks where they are instead of getting copies (`lend.blood`). 1156 chunks with 8 threads took 9.2 s and take 3.7 s
 - [x] Blocks around a chunk that stay as they were are neither copied back nor saved nor sent again
 - [x] `emerge_area` says of one block of each chunk that it was generated, like Luanti, also with several threads
-- [ ] Generator with many threads: 6 to 7 times faster than Luanti with 4 to 14 threads, 4 times when saving sets the pace.
+- [ ] Generator with many threads: 6.7 to 7.5 times faster than Luanti with 4 to 14 threads, 4 times when saving sets the pace.
   Writing a block takes the SQLite package 20 us, spread over all of its functions; the original needs 7 to 12.
   A thread spends 7.5 of 12 ms per chunk on generating
   - Threads get memory for new blocks in larger steps (`Lending.stock_up`), which halved the time in the system: 5 to 7%
@@ -101,4 +102,5 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   0.095 cores, now 0.078
 - [x] Fractals: 16 points at once, 3 to 7% off their terrain. A group of 16 takes about 8 of 11 steps, so stopping
   earlier has little left to give
-- [ ] Further speedups until measurements show none are left
+- [ ] Further speedups until measurements show none are left. Paused on 2026-12-31 at a good point, so nothing here proves
+  that there are none. Next would be v6, then the search for visible blocks and the memory that blocks take
