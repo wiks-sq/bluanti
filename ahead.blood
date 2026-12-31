@@ -9,6 +9,8 @@ priv const GLANCE: u64 = 1024
 /// Fewer than this are not worth waking other threads for.
 priv const FEW_TO_READ: u64 = 8
 priv const MOST_HELPERS: u64 = 8
+/// The least that a helper gets. Locking the file for it takes as long as reading a few blocks.
+priv const SMALL_SHARE: u64 = 16
 
 /// Blocks to read. `nodes` when there are nodes the thread has not heard of.
 priv struct Errand { number: u32, places: Vec<Pos>, nodes: Option<Nodes> }
@@ -113,23 +115,28 @@ priv fn scout(move kit: ScoutKit) needs { Lending, std.os.Libc, std.sys.Fs, std.
 }
 
 priv fn read_all(helpers: [u64], places: view Vec<Pos>, nodes: view Nodes) -> Vec<Vec<(u64, Block)>> needs { Lending, std.sys.Fs, std.tasks.Tasks } {
-    let share = (places.len() + helpers.len() - 1) / helpers.len()
+    let share = std.num.max((places.len() + helpers.len() - 1) / helpers.len(), SMALL_SHARE)
     let shares: Vec<(u64, u64)> = []
     for n in 0..helpers.len() { if n * share < places.len() { shares.push((helpers[n], n * share)) } }
+    if shares.len() == 1 { return [read_some(helpers[0], places[0..places.len()], nodes)] }
     std.tasks.par_map_dynamic(shares, 1, { one =>
         let (handle, from) = one
-        let mine = places[from..std.num.min(from + share, places.len())]
-        Lending.stock_up((mine.len() + 1) * 17_000)
-        let helper = std.hot.box_take<Helper>(handle)
-        let part: Vec<(u64, Block)> = []
-        // What does not work here is left for [[Live.load]], which knows what to do about it: damaged blocks, those with
-        // nodes that nobody has defined, and a file that cannot be read.
-        if (try helper.file.load(mine)) is .Ok(list) {
-            for (i, data) in list { if (try helper.packer.unpack(data, nodes)) is .Ok(b) { part.push((key_of(mine[i]), b)) } }
-        }
-        std.hot.box_put<Helper>(handle, move helper)
-        part
+        read_some(handle, places[from..std.num.min(from + share, places.len())], nodes)
     })
+}
+
+/// The work of one helper.
+priv fn read_some(handle: u64, places: [Pos], nodes: view Nodes) -> Vec<(u64, Block)> needs { Lending, std.sys.Fs } {
+    Lending.stock_up((places.len() + 1) * 17_000)
+    let helper = std.hot.box_take<Helper>(handle)
+    let out: Vec<(u64, Block)> = []
+    // What does not work here is left for [[Live.load]], which knows what to do about it: damaged blocks, those with
+    // nodes that nobody has defined, and a file that cannot be read.
+    if (try helper.file.load(places)) is .Ok(list) {
+        for (i, data) in list { if (try helper.packer.unpack(data, nodes)) is .Ok(b) { out.push((key_of(places[i]), b)) } }
+    }
+    std.hot.box_put<Helper>(handle, move helper)
+    out
 }
 
 // The side of the world ------------------------------------------------------------------------------------------------

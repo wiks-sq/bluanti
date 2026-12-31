@@ -108,7 +108,7 @@ where everybody is, and most networks end before that.
 On Linux with systemd, as a normal user. The tools need Python 3.11.
 
 ```sh
-./dev build && ./dev install
+./dev build && ./dev install    # or ./dev tuned, see below
 bluantictl=~/.local/lib/bluanti/current/bluantictl
 $bluantictl create home --game /path/to/minetest_game --port 30000
 systemctl --user enable --now bluanti@home bluanti-backup@home.timer
@@ -139,6 +139,8 @@ Python 3.14.
 ```sh
 ./dev setup        # once: fetches LuaJIT and Blood's SQLite package at fixed commits and builds them (needs git, make, a C compiler)
 ./dev build        # bin/bluanti
+./dev tuned        # the same, 3 to 14% faster: lets a server work for a minute first and builds for what it did (needs
+                   # llvm-profdata, Python and what ./dev reference fetches)
 ./dev test         # unit tests
 ./dev reference    # once: builds the real Luanti in Docker and generates the comparison worlds
 ./dev parity       # compares every node

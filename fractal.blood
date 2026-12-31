@@ -104,7 +104,65 @@ priv fn FractalLand.inside(l: FractalLand, xs: simd<f32, 8>, y: f32, z: f32) -> 
     left & 0xff
 }
 
+/// The same for the 8 nodes from `x` on.
+fn FractalLand.eight(l: FractalLand, x: i32, y: i32, fz: f32) -> u32 { l.inside(all8(x.to_f32()) + std.simd.f32x8.load_slice(STEPS, 0), y.to_f32(), fz) }
 priv const STEPS: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+/// Four coordinates of 8 points.
+priv struct Points { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>, w: simd<f32, 8> }
+/// Their squares, which both the length and the next step need.
+@inline(always)
+priv fn Points.squared(p: Points) -> Points { Points { x: p.x * p.x, y: p.y * p.y, z: p.z * p.z, w: p.w * p.w } }
+@inline(always)
+priv fn Points.escaped(squares: Points) -> u32 { (squares.x + squares.y + squares.z + squares.w > all8(4.0)).bitmask() }
+/// One step of the first formula from `o`, whose squares are `q`.
+@inline(always)
+priv fn Points.round(o: Points, q: Points, c: Points) -> Points {
+    let two = all8(2.0)
+    Points {
+        x: q.x - q.y - q.z - q.w + c.x
+        y: two * (o.x * o.y + o.z * o.w) + c.y
+        z: two * (o.x * o.z + o.y * o.w) + c.z
+        w: two * (o.x * o.w + o.y * o.z) + c.w
+    }
+}
+
+/// What each step adds: the same everywhere in a Julia set, and the starting point itself in a Mandelbrot set.
+@inline(always)
+priv fn FractalLand.push_from(l: FractalLand, p: Points) -> Points {
+    if l.kind == 2 { Points { x: all8(l.julia[0]), y: all8(l.julia[1]), z: all8(l.julia[2]), w: all8(l.julia[3]) } } else { Points { x: p.x, y: p.y, z: p.z, w: p.w } }
+}
+
+/// Where a node is in the plane of the set, along one axis.
+fn FractalLand.across(l: FractalLand, axis: u64, at: i32) -> f32 { at.to_f32() / l.scale[axis] - l.offset[axis] }
+
+/// Which of 16 points belong to the set, given where they are in its plane: from `i` on in `xs`, and the same `y` and `z`.
+/// This is for the first formula, the usual one, and faster than [[FractalLand.inside]]: the first step from the middle of
+/// a Mandelbrot set only leads to `c`, and the processor can work on 8 points while it waits for the results of the others.
+@inline
+fn FractalLand.row(l: FractalLand, xs: [f32], i: u64, y: f32, z: f32) -> u32 {
+    let a = Points { x: std.simd.f32x8.load_slice(xs, i), y: all8(y), z: all8(z), w: all8(l.slice) }
+    let b = Points { x: std.simd.f32x8.load_slice(xs, i + 8), y: a.y, z: a.z, w: a.w }
+    let steps = l.iterations
+    let ca = l.push_from(a)
+    let cb = l.push_from(b)
+    let qa = a.squared()
+    let qb = b.squared()
+    let left: u32 = 0xffff
+    if l.kind == 1 {
+        left = left & ~(qa.escaped() | qb.escaped() << 8)
+        steps -= 1
+    }
+    for _ in 0..steps {
+        if left == 0 { break }
+        a = a.round(qa, ca)
+        b = b.round(qb, cb)
+        qa = a.squared()
+        qb = b.squared()
+        left = left & ~(qa.escaped() | qb.escaped() << 8)
+    }
+    left
+}
 
 @overflow(wrap)
 fn Maker.fractal_ground(mut m: Maker, w: World, l: FractalLand) -> i32 {
@@ -113,11 +171,16 @@ fn Maker.fractal_ground(mut m: Maker, w: World, l: FractalLand) -> i32 {
     m.need_maps(1)
     if l.terrain { m.draw(0, l.seabed, w.seed) }
     let bed: Vec<i32> = Vec.filled(sx, NO_STONE)
+    let fast = l.kind <= 2 && l.iterations >= 1
+    let xs: Vec<f32> = []
+    for x in 0..sx { xs.push(l.across(0, m.lo.x + x.to_i32())) }
     let top = NO_STONE
     for z in 0..sz {
         if l.terrain { for x in 0..sx { bed[x] = to_short(m.maps[0][z * sx + x]) } }
         let fz = (m.lo.z + z.to_i32()).to_f32()
+        let pz = l.across(2, m.lo.z + z.to_i32())
         for y in m.lo.y - 1..m.hi.y + 2 {
+            let py = l.across(1, y)
             let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32())
             let fill = std.simd.u16x16.splat(if l.terrain && y <= w.v7.water_level { w.water } else { AIR })
             let level = std.simd.i32x8.splat(y)
@@ -125,13 +188,8 @@ fn Maker.fractal_ground(mut m: Maker, w: World, l: FractalLand) -> i32 {
             while i < sx {
                 let open = equal16(m.vol.ids, at + i, IGNORE)
                 if open != 0 {
-                    let rock: u32 = 0
-                    for half in 0..2u64 {
-                        let k = i + half * 8
-                        let bits = if l.terrain { (std.simd.i32x8.load_slice(bed, k) >= level).bitmask() } else { 0u32 }
-                        if bits != 0xff { bits = bits | l.inside(std.simd.f32x8.splat((m.lo.x + k.to_i32()).to_f32()) + std.simd.f32x8.load_slice(STEPS, 0), y.to_f32(), fz) }
-                        rock = rock | bits << (half * 8).to_u32()
-                    }
+                    let rock = if l.terrain { (std.simd.i32x8.load_slice(bed, i) >= level).bitmask() | (std.simd.i32x8.load_slice(bed, i + 8) >= level).bitmask() << 8 } else { 0u32 }
+                    if rock != 0xffff { rock = rock | if fast { l.row(xs, i, py, pz) } else { l.eight(m.lo.x + i.to_i32(), y, fz) | l.eight(m.lo.x + i.to_i32() + 8, y, fz) << 8 } }
                     if rock & open != 0 { top = std.num.max(top, y) }
                     m.vol.lay(at + i, open, rock, w.stone, fill)
                 }

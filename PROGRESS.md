@@ -84,4 +84,10 @@ The order is by what a playable, compatible server needs next. "Done" means chec
     faster with 8 to 14 threads
   - Tried and dropped: another allocator, one arena, huge pages, reusing the memory of blocks that left, larger batches.
     None made it faster
+- [x] A build that is tuned for what a server does (`./dev tuned`, `tools/tune.sh`): generator 2 to 14% faster, 3% less
+  processor time with 80 players. It passes the same comparisons
+- [x] Helpers that read blocks get at least 16 each. With ten players the many small shares cost more than they saved:
+  0.095 cores, now 0.078
+- [x] Fractals: 16 points at once, 3 to 7% off their terrain. A group of 16 takes about 8 of 11 steps, so stopping
+  earlier has little left to give
 - [ ] Further speedups until measurements show none are left

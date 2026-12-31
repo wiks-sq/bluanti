@@ -1,0 +1,24 @@
+namespace bluanti
+
+priv fn some_thousandths(mut r: Pcg, most: i32) -> f32 { r.range(-most, most).to_f32() / 1000.0 }
+
+test "the faster way through a fractal gives the same points" {
+    let r = Pcg.new(5)
+    let (inside, outside): (u64, u64) = (0, 0)
+    for round in 0..4000i32 {
+        let l = FractalLand { kind: 1 + round % 2, iterations: r.range(1, 14) }
+        l.slice = some_thousandths(mut r, 700)
+        l.julia = [some_thousandths(mut r, 700), some_thousandths(mut r, 700), some_thousandths(mut r, 700), some_thousandths(mut r, 700)]
+        if round % 3 == 0 { l.offset = [some_thousandths(mut r, 1500), some_thousandths(mut r, 500), some_thousandths(mut r, 500)] }
+        // Near the middle, near the edge of the default set, and anywhere.
+        let far = [40i32, 3000, 31000][(round % 7 % 3).to_u64()]
+        let (x, y, z) = (r.range(-far, far), r.range(-far / 4, far / 4), r.range(-far, far))
+        let bits = l.eight(x, y, z.to_f32()) | l.eight(x + 8, y, z.to_f32()) << 8
+        let xs: Vec<f32> = []
+        for k in 0..16i32 { xs.push(l.across(0, x + k)) }
+        assert l.row(xs, 0, l.across(1, y), l.across(2, z)) == bits
+        inside += bits.popcount().to_u64()
+        outside += 16 - bits.popcount().to_u64()
+    }
+    assert inside > 3000 && outside > 3000
+}

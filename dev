@@ -4,6 +4,7 @@
 #   check       type-check, lint
 #   test        unit tests
 #   build       optimized build to bin/bluanti
+#   tuned       the same, built for what a server was seen to spend its time on (3 minutes; needs llvm-profdata)
 #   reference   build the real Luanti in Docker and generate the comparison worlds (slow, once)
 #   regenerate  generate the comparison worlds again, or only those named: ./dev regenerate flat v5
 #   parity      compare generated worlds with the real Luanti's, node for node
@@ -118,6 +119,7 @@ threads() {
   return $failed
 }
 explore() { LUANTI_REF=$cache ./tools/explore.sh "${@:-20}"; }
+tuned() { setup; LUANTI_REF=$cache ./tools/tune.sh; }
 reload() { LUANTI_REF=$cache ./tools/reload.sh "${@:-20}"; }
 load() { LUANTI_REF=$cache ./tools/load/run.sh 10 40 80; }
 wire() { ./tools/wire/wire.sh "$cache/wire" "$cache/minetest_game" 12 singer "chat hello"; }
@@ -158,7 +160,7 @@ gate() { setup; together check tests build; together parity resave threads api n
 
 case ${1:-} in
   regenerate | speed | explore | reload) "$@" ;;
-  setup | check | build | reference | parity | api | nature | defs | resave | threads | load | wire | play | meet | client | service | install | gate) "$1" ;;
+  setup | check | build | tuned | reference | parity | api | nature | defs | resave | threads | load | wire | play | meet | client | service | install | gate) "$1" ;;
   test) tests ;;
-  *) sed -n '2,24p' "$0"; exit 2 ;;
+  *) sed -n '2,26p' "$0"; exit 2 ;;
 esac
