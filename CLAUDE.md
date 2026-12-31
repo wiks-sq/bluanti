@@ -31,6 +31,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `block.blood`, `wire.blood`, `storage.blood` | One block and its disk and network formats, big-endian reading and writing, `map.sqlite` |
 | `mapgen.blood` | Stages of all generators in order, and v7's: terrain, heights, biomes, dust |
 | `lands.blood`, `valleys.blood`, `fractal.blood` | The ground of the other generators: flat, v5 and carpathian; valleys; fractal |
+| `v6.blood`, `mud.blood`, `v6_caves.blood`, `v6_trees.blood` | v6, which has stages of its own: ground, biomes and grass; mud and how it flows; caves; trees |
 | `libm.blood` | `expf` and `powf` with the very bits of the C library that Luanti uses |
 | `biome.blood`, `caves.blood`, `ores.blood`, `dungeon.blood`, `decorations.blood`, `light.blood` | The other stages |
 | `map_settings.blood`, `share/map_defaults.conf` | `map_meta.txt` and what the generator reads from it |
@@ -72,6 +73,8 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
   as "parts" (`E.add_part`), other values through `pack.lua`. New engine objects that may travel need `E.packable`.
 - `missing.lua` turns functions that do not exist yet into errors that name them.
 
+- Once `classify` has noted what a box holds (`Volume.marked`), stages that change nodes use `Volume.place`, or call `remark`
+  afterwards. The light stage no longer looks at the nodes themselves.
 - `world.lua` reads nodes straight from the engine's memory through `bridge.view`, so the hash in `find_slot` must stay the
   one in `map.blood`. Every Blood function that can load blocks ends with `w.show()`.
 - Whatever changes nodes or light of a block must raise its `edition` or set `dirty`: threads that generate or save read

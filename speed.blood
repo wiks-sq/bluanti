@@ -6,15 +6,15 @@ namespace bluanti
 pub fn time_chunks(w: World, order: [Pos], rounds: u64) -> Vec<u64> needs { std.sys.Clock } {
     let map = WorldMap.new()
     let m = Maker.new(80, 80, 80)
-    let best: Vec<u64> = Vec.filled(order.len() * STAGES.len(), std.u64.MAX)
+    let best: Vec<u64> = Vec.filled(order.len() * w.v7.stages(), std.u64.MAX)
     for c in 0..order.len() {
         for _ in 0..rounds {
             m.aim(order[c])
             map.read(mut m.vol)
-            for i in 0..STAGES.len() {
+            for i in 0..w.v7.stages() {
                 let start = std.sys.Clock.now()
                 m.stage(w, i)
-                let k = c * STAGES.len() + i
+                let k = c * w.v7.stages() + i
                 best[k] = std.num.min(best[k], std.sys.Clock.now() - start)
             }
         }

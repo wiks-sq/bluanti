@@ -222,8 +222,9 @@ pub fn Registry.finish(move r: Registry, seed: i32, move v7: V7) -> World {
     for d in r.decorations { decorations.push(r.make_decoration(d, list)) }
     let water = r.lookup(.Nil, "mapgen_water_source", AIR)
     for (id, names) in std.mem.take(mut r.joins) { r.shapes.join(id, r.lookup_all(names)) }
+    let v6 = V6Nodes.find(r.nodes)
     World {
-        seed, biomes: Biomes.new(list), ores, decorations, v7, stone: r.lookup(.Nil, "mapgen_stone", AIR), water
+        seed, v6, biomes: Biomes.new(list), ores, decorations, v7, stone: r.lookup(.Nil, "mapgen_stone", AIR), water
         river_water: r.lookup(.Nil, "mapgen_river_water_source", water), lava: r.lookup(.Nil, "mapgen_lava_source", water)
         cobble: r.nodes.id("mapgen_cobble"), single: r.lookup(.Nil, "mapgen_singlenode", AIR), nodes: r.nodes, shapes: r.shapes
     }

@@ -2,7 +2,7 @@
 namespace bluanti
 
 /// Which generator shapes the ground.
-pub enum Land { V7, Single, Flat(FlatLand), V5(V5Land), Carpathian(CarpathianLand), Valleys(ValleysLand), Fractal(FractalLand) }
+pub enum Land { V7, Single, Flat(FlatLand), V5(V5Land), V6(V6Land), Carpathian(CarpathianLand), Valleys(ValleysLand), Fractal(FractalLand) }
 
 /// Height of the highest stone when there is none.
 pub const NO_STONE: i32 = -31007

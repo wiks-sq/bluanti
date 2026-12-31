@@ -1,0 +1,382 @@
+/// Mud of the generator v6: dirt, sand or gravel on the ground, which then slides down from steep places.
+namespace bluanti
+
+/// Puts mud on the highest stone of each column of the chunk.
+@overflow(wrap)
+fn Maker.add_mud(mut m: Maker, w: World, l: V6Land) {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    let nx = m.vol.nx.to_u64()
+    let water = w.v7.water_level
+    let stone = std.simd.u16x16.splat(w.v6.stone)
+    let desert_stone = std.simd.u16x16.splat(w.v6.desert_stone)
+    let bare = m.vol.min.y - 1
+    // Heights are from before the caves. Since then stone has only gone, unless it is what stands in for gravel and slides too.
+    let settled = w.nodes.has(w.v6.stone, WALKABLE) && w.nodes.has(w.v6.desert_stone, WALKABLE) && w.v6.gravel != w.v6.stone && w.v6.gravel != w.v6.desert_stone
+    for z in 0..sz {
+        for s in mut m.v6.surface { s = bare }
+        let tallest = m.hi.y
+        if settled {
+            tallest = bare
+            for h in m.height[z * sx..(z + 1) * sx] { tallest = std.num.max(tallest, h) }
+        }
+        let left: [u32; 16] = [0xffff; 16]
+        let missing = sx
+        let y = m.vol.min.y + m.vol.ny - 1
+        while y > bare && missing > 0 {
+            if y == m.hi.y { y = std.num.max(tallest, m.lo.y) }
+            let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32())
+            for g in 0..sx / 16 {
+                if left[g] == 0 { continue }
+                let ids = std.simd.u16x16.load_slice(m.vol.ids, at + g * 16)
+                let found = left[g] & ((ids == stone).bitmask() | (ids == desert_stone).bitmask())
+                if found == 0 { continue }
+                left[g] = left[g] & ~found
+                while found != 0 {
+                    m.v6.surface[g * 16 + found.trailing_zeros().to_u64()] = y
+                    found = found & (found - 1)
+                    missing -= 1
+                }
+            }
+            y -= 1
+        }
+        let low = m.hi.y
+        let high = bare
+        for x in 0..sx {
+            let ground = m.v6.surface[x]
+            if ground == bare || ground >= m.hi.y { continue }
+            let i = z * sx + x
+            let count = ((if l.flat { 4.0f32 } else { m.maps[MUD][i] }).to_f64() / 2.0 + 0.5).to_i32()
+            let b = m.v6.biome[(z + 16) * nx + x + 16]
+            let id = if b == DESERT { w.v6.desert_sand } else { w.v6.dirt }
+            if b == DESERT && ground + count <= water + 1 { id = w.v6.sand } else if count <= 0 {
+                count = 1 - count
+                id = w.v6.gravel
+            } else if b != DESERT && m.maps[BEACH][i] > l.freq_beach && ground + count <= water + 2 { id = w.v6.sand }
+            if (b == DESERT || b == TUNDRA) && ground > 20 { count = std.num.max(0, count - (ground - 20) / 5) }
+            count = std.num.min(count, m.hi.y - ground)
+            if count <= 0 { continue }
+            low = std.num.min(low, ground)
+            high = std.num.max(high, ground + count)
+            let at = m.vol.index(m.lo.x + x.to_i32(), ground, m.lo.z + z.to_i32())
+            for _ in 0..count {
+                at += nx
+                m.vol.put(at, id, 0)
+            }
+        }
+        if m.v6.surveyed && low < high { m.survey_mud(w, z + 16, (low - m.vol.min.y).to_u64(), (high - m.vol.min.y).to_u64()) }
+    }
+}
+
+/// Lets mud at steep edges fall down on one side, column by column, first from one corner of the box and then from the
+/// opposite one. Columns next to the chunk take part, so that no edges stay between chunks.
+///
+/// Only few columns have mud that can move, so this looks for them in rows of 16 nodes with a bit for each. Those bits come from
+/// [[Maker.survey_slice]], and the steps in between keep them up to date.
+@overflow(wrap)
+fn Maker.flow_mud(mut m: Maker, w: World) {
+    let nz = m.vol.nz.to_u64()
+    let wide = m.vol.nx.to_u64() / 16
+    for r in std.mem.take(mut m.v6.green) {
+        for g in 0..wide {
+            // The outermost columns are left alone.
+            let bits = equal16(m.vol.ids, (r.to_u64() * wide + g) * 16, w.v6.grass) & (if g == 0 { 0xfffe } else if g + 1 == wide { 0x7fff } else { 0xffff })
+            while bits != 0 {
+                m.vol.ids[(r.to_u64() * wide + g) * 16 + bits.trailing_zeros().to_u64()] = w.v6.dirt
+                bits = bits & (bits - 1)
+            }
+        }
+    }
+    for k in 1..nz - 1 { m.flow_slice(w, k, false) }
+    for k in 1..nz - 1 { m.flow_slice(w, nz - 1 - k, true) }
+}
+
+/// Makes room for notes about a new chunk.
+fn Maker.need_mud_notes(mut m: Maker) {
+    let words = m.vol.ids.len() / 16
+    m.v6.green.clear()
+    m.v6.laid = Vec.filled(m.vol.ny.to_u64(), 0)
+    if m.v6.firm.len() == words { return }
+    let nz = m.vol.nz.to_u64()
+    m.v6.firm = Vec.filled(words, 0)
+    m.v6.soil = Vec.filled(words, 0)
+    m.v6.gravel = Vec.filled(words, 0)
+    m.v6.exposed = Vec.filled(nz * m.vol.ny.to_u64(), false)
+    m.v6.lowest = Vec.filled(nz, 0)
+    m.v6.highest = Vec.filled(nz, 0)
+    m.v6.loose = Vec.filled(m.vol.nx.to_u64() / 16, 0)
+}
+
+fn World.is_mud(w: World, id: u16) -> bool { id == w.v6.dirt || id == w.v6.grass || id == w.v6.gravel }
+
+/// Notes that a group of 16 nodes has no mud and where it is firm.
+@inline
+fn Maker.note_ground(mut m: Maker, k: u64, firm: u16) {
+    m.v6.firm[k] = firm
+    m.v6.soil[k] = 0
+    m.v6.gravel[k] = 0
+}
+
+/// Notes where mud and firm nodes are in one slice of the box, except for groups in `laid`.
+fn Maker.survey_slice(mut m: Maker, w: World, z: u64) {
+    m.v6.lowest[z] = m.vol.ny.to_u64()
+    m.v6.highest[z] = 0
+    // Nothing above the row over the chunk matters.
+    m.survey_mud(w, z, 0, m.vol.ny.to_u64() - 16)
+    for bits in mut m.v6.laid { bits = 0 }
+}
+
+/// Notes where mud and firm nodes are in some rows of a slice.
+@overflow(wrap)
+priv fn Maker.survey_mud(mut m: Maker, w: World, z: u64, from: u64, to: u64) {
+    let nx = m.vol.nx.to_u64()
+    let ny = m.vol.ny.to_u64()
+    let wide = nx / 16
+    // Most groups are of the same node as the one before, about which this is known.
+    let known = AIR
+    let known_firm: u16 = 0
+    let known_soil: u16 = 0
+    let known_gravel: u16 = 0
+    let y = to + 1
+    while y > from {
+        y -= 1
+        let r = z * ny + y
+        let row = r * wide
+        let inside = y >= 16 && y + 16 < ny
+        let bare: u16 = 0
+        let green = false
+        let laid = m.v6.laid[y]
+        // Where nothing has been generated yet, whole rows are the same.
+        let first = m.vol.ids[r * nx]
+        if laid == 0 && !w.is_mud(first) && row_is(m.vol.ids, r * nx, nx, first) {
+            let firm: u16 = if w.nodes.has(first, WALKABLE) { 0xffff } else { 0 }
+            for k in row..row + wide { m.note_ground(k, firm) }
+            if inside { m.v6.exposed[r] = false }
+            continue
+        }
+        for g in 0..wide {
+            if laid >> g.to_u32() & 1 != 0 { continue }
+            let k = row + g
+            let first = m.vol.ids[k * 16]
+            if first != known {
+                known = first
+                known_firm = if w.nodes.has(first, WALKABLE) { 0xffff } else { 0 }
+                known_soil = if first == w.v6.dirt || first == w.v6.grass { 0xffff } else { 0 }
+                known_gravel = if first == w.v6.gravel { 0xffff } else { 0 }
+            }
+            let ids = std.simd.u16x16.load_slice(m.vol.ids, k * 16)
+            let same = (ids == std.simd.u16x16.splat(first)).bitmask()
+            let firm = known_firm
+            let soil = known_soil
+            let gravel = known_gravel
+            if same == 0xffff { green = green || first == w.v6.grass } else {
+                let grass = equal16(m.vol.ids, k * 16, w.v6.grass)
+                green = green || grass != 0
+                soil = (equal16(m.vol.ids, k * 16, w.v6.dirt) | grass).to_u16()
+                gravel = equal16(m.vol.ids, k * 16, w.v6.gravel).to_u16()
+                firm = firm & same.to_u16()
+                let left = 0xffff & ~same
+                while left != 0 {
+                    let id = m.vol.ids[k * 16 + left.trailing_zeros().to_u64()]
+                    let these = (ids == std.simd.u16x16.splat(id)).bitmask()
+                    left = left & ~these
+                    if w.nodes.has(id, WALKABLE) { firm = firm | these.to_u16() }
+                }
+            }
+            m.v6.firm[k] = firm
+            m.v6.soil[k] = soil
+            m.v6.gravel[k] = gravel
+            bare = bare | (soil | gravel) & ~m.v6.firm[k + wide]
+        }
+        if inside {
+            m.v6.exposed[r] = false
+            if bare != 0 { m.expose(z, y) }
+            if green && z > 0 && z + 1 < m.vol.nz.to_u64() { m.v6.green.push(r.to_u32()) }
+        }
+    }
+}
+
+/// Notes that there may be mud in this row of the chunk with nothing firm above it.
+@inline
+@overflow(wrap)
+priv fn Maker.expose(mut m: Maker, z: u64, y: u64) {
+    let ny = m.vol.ny.to_u64()
+    // Below row 16 the difference becomes a huge number, also for the row before the first.
+    if y - 16 >= ny - 32 { return }
+    m.v6.exposed[z * ny + y] = true
+    m.v6.lowest[z] = std.num.min(m.v6.lowest[z], y)
+    m.v6.highest[z] = std.num.max(m.v6.highest[z], y)
+}
+
+/// Puts node `i`, in row `y` of slice `z`, into the box and into the notes about mud.
+@inline
+@overflow(wrap)
+priv fn Maker.set_muddy(mut m: Maker, w: World, i: u64, y: u64, z: u64, id: u16, light: u8, param2: u8) {
+    m.vol.ids[i] = id
+    m.vol.light[i] = light
+    m.vol.param2[i] = param2
+    let bit = 1u16 << (i % 16).to_u16()
+    let k = i / 16
+    m.v6.firm[k] = if w.nodes.has(id, WALKABLE) { m.v6.firm[k] | bit } else { m.v6.firm[k] & ~bit }
+    m.v6.soil[k] = if id == w.v6.dirt || id == w.v6.grass { m.v6.soil[k] | bit } else { m.v6.soil[k] & ~bit }
+    m.v6.gravel[k] = if id == w.v6.gravel { m.v6.gravel[k] | bit } else { m.v6.gravel[k] & ~bit }
+    m.expose(z, y)
+    m.expose(z, y - 1)
+}
+
+/// Notes that nodes with a bit in `gone` are now air, or something `firm`. They are in group `k`, in row `y` of slice `z`.
+@inline
+@overflow(wrap)
+fn Maker.forget_mud(mut m: Maker, k: u64, y: u64, z: u64, gone: u16, firm: u16) {
+    m.v6.firm[k] = m.v6.firm[k] & ~gone | firm
+    m.v6.soil[k] = m.v6.soil[k] & ~gone
+    m.v6.gravel[k] = m.v6.gravel[k] & ~gone
+    m.expose(z, y - 1)
+}
+
+/// Lets mud flow in the columns of one slice, from west to east or back.
+@overflow(wrap)
+priv fn Maker.flow_slice(mut m: Maker, w: World, z: u64, back: bool) {
+    let ny = m.vol.ny.to_u64()
+    let low = m.v6.lowest[z]
+    let high = m.v6.highest[z]
+    if low > high { return }
+    let wide = m.vol.nx.to_u64() / 16
+    let slice = ny * wide
+    for g in 0..wide { m.v6.loose[g] = 0 }
+    // Finds columns where some mud has nothing firm above it and an open side two nodes high.
+    for y in low..=high {
+        if !m.v6.exposed[z * ny + y] { continue }
+        let row = z * slice + y * wide
+        for g in 0..wide {
+            let k = row + g
+            let mud = (m.v6.gravel[k] | m.v6.soil[k] & m.v6.soil[k - wide]) & ~m.v6.firm[k + wide]
+            if mud == 0 { continue }
+            // The columns of this group and one more on both sides.
+            let here = (m.v6.firm[k] | m.v6.firm[k - wide]).to_u32() << 1
+            if g > 0 { here = here | (m.v6.firm[k - 1] | m.v6.firm[k - 1 - wide]).to_u32() >> 15 }
+            if g + 1 < wide { here = here | ((m.v6.firm[k + 1] | m.v6.firm[k + 1 - wide]).to_u32() & 1) << 17 }
+            let south = (m.v6.firm[k - slice] | m.v6.firm[k - slice - wide]).to_u32()
+            let north = (m.v6.firm[k + slice] | m.v6.firm[k + slice - wide]).to_u32()
+            let shut = here & here >> 2 & south & north
+            m.v6.loose[g] = m.v6.loose[g] | mud & ~(shut & 0xffff).to_u16()
+        }
+    }
+    // The outermost columns take part only as places to fall to.
+    let last = m.vol.nx.to_u64() - 2
+    let n: u64 = 1
+    while n <= last {
+        let x = if back { last + 1 - n } else { n }
+        let bits = m.v6.loose[x / 16]
+        if bits == 0 {
+            // Goes on with the next group.
+            n += if back { x % 16 + 1 } else { 16 - x % 16 }
+            continue
+        }
+        if bits >> (x % 16).to_u16() & 1 != 0 && m.flow_column(w, x, z) {
+            // The two columns after it may have been opened.
+            for d in 1..3u64 {
+                let next = if back { x - std.num.min(d, x) } else { std.num.min(x + d, last + 1) }
+                m.v6.loose[next / 16] = m.v6.loose[next / 16] | 1u16 << (next % 16).to_u16()
+            }
+        }
+        n += 1
+    }
+}
+
+/// Lets mud flow in one column, from the top down. Returns whether any did.
+@overflow(wrap)
+priv fn Maker.flow_column(mut m: Maker, w: World, x: u64, z: u64) -> bool {
+    let nx = m.vol.nx.to_u64()
+    let ny = m.vol.ny.to_u64()
+    let plane = nx * ny
+    let wide = nx / 16
+    let bit = 1u16 << (x % 16).to_u16()
+    let moved = false
+    let y = m.v6.highest[z] + 1
+    while y > m.v6.lowest[z] {
+        y -= 1
+        if !m.v6.exposed[z * ny + y] { continue }
+        let i = (z * ny + y) * nx + x
+        let k = i / 16
+        let mud = m.v6.gravel[k] | m.v6.soil[k] & m.v6.soil[k - wide]
+        if mud & ~m.v6.firm[k + wide] & bit == 0 { continue }
+        for (side, side_z) in [(i + plane, z + 1), (i + 1, z), (i - plane, z - 1), (i - 1, z)] {
+            if m.is_firm(side) || m.is_firm(side - nx) { continue }
+            let to = side - nx
+            let row = y - 1
+            let lost = false
+            loop {
+                // Below the box, or among nodes that do not exist yet, nobody knows where it would land.
+                if row == 0 || m.vol.ids[to - nx] == IGNORE {
+                    lost = true
+                    break
+                }
+                if m.is_firm(to - nx) { break }
+                row -= 1
+                to -= nx
+            }
+            if !lost {
+                m.set_muddy(w, to, row, side_z, m.vol.ids[i], m.vol.light[i], m.vol.param2[i])
+                m.set_muddy(w, i, y, z, AIR, 0, 0)
+                // Outside the chunk, plants that stood on it or stick out of it now have to go.
+                if x <= 16 || x + 17 >= nx || z <= 16 || z + 17 >= m.vol.nz.to_u64() {
+                    m.clear_above(w, i, y, z)
+                    m.clear_above(w, to, row, side_z)
+                }
+                moved = true
+            }
+            break
+        }
+    }
+    moved
+}
+
+@inline
+priv fn Maker.is_firm(m: Maker, i: u64) -> bool { m.v6.firm[i / 16] >> (i % 16).to_u16() & 1 != 0 }
+
+/// Removes what is above a node, up to the first air or water. At the top of the box this goes on in the lowest row of the
+/// next slice, like the original.
+@overflow(wrap)
+priv fn Maker.clear_above(mut m: Maker, w: World, start: u64, start_y: u64, start_z: u64) {
+    let i = start
+    let y = start_y
+    let z = start_z
+    loop {
+        i += m.vol.nx.to_u64()
+        y += 1
+        if y == m.vol.ny.to_u64() {
+            y = 0
+            z += 1
+        }
+        if i >= m.vol.ids.len() || m.vol.ids[i] == AIR || m.vol.ids[i] == w.v6.water || m.vol.ids[i] == IGNORE { return }
+        m.set_muddy(w, i, y, z, AIR, 0, 0)
+    }
+}
+
+/// Records the highest walkable node of every column, from the notes about mud.
+@overflow(wrap)
+fn Maker.heights_from_mud(mut m: Maker) {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let ny = m.vol.ny.to_u64()
+    let wide = m.vol.nx.to_u64() / 16
+    for h in mut m.height { h = -31007 }
+    for z in 0..(m.hi.z - m.lo.z + 1).to_u64() {
+        let left: [u16; 16] = [0xffff; 16]
+        let missing = sx
+        let y = m.hi.y
+        while y >= m.lo.y && missing > 0 {
+            let row = ((z + 16) * ny + (y - m.vol.min.y).to_u64()) * wide + 1
+            for g in 0..sx / 16 {
+                let found = m.v6.firm[row + g] & left[g]
+                left[g] = left[g] & ~found
+                while found != 0 {
+                    m.height[z * sx + g * 16 + found.trailing_zeros().to_u64()] = y
+                    found = found & (found - 1)
+                    missing -= 1
+                }
+            }
+            y -= 1
+        }
+    }
+}

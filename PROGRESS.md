@@ -6,7 +6,16 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] v7 map generator: identical in four test regions, 9–13.5 times faster per thread
 - [x] Generators flat, v5, carpathian, valleys, fractal, and floatlands of v7: identical in a world each, heights where
   players start included, 8–13 times faster per thread
-- [ ] Generator v6, which has its own caves, mud, grass and trees
+- [x] Generator v6, which has its own caves, mud, grass and trees: identical in six worlds with different flags, places and
+  games. In the original its trees come from a generator seeded with the time, so they are compared with a build that seeds
+  it per chunk. minetest_game registers other ores and decorations for v6; those definitions are the same too.
+  5.3 to 9.7 times faster per thread
+  - [ ] Make it 10 times faster. A quarter of its time goes to laying the ground and noting where mud is, a sixth each to
+    ores and to looking at every node before there is grass. Tried and dropped, because they gained nothing: laying rows
+    of one node at once, leaving marks alone that the chunk before had too, choosing the places of many ores first
+- [x] Light around lamps that the sun or other light reaches: a test holds it against a port of the
+  original in 120 random boxes. No comparison world has such a lamp, and two cases were wrong for all generators
+  - [ ] What a sunlit lamp gives to others when a second lamp shines on it or stands on it can be off by one level
 - [x] Generate chunks on all cores: chunks that touch never at the same time, so the result is what one thread makes
 - [x] LuaJIT inside Blood, calling the engine through `ffi`, with Luanti's mod security
 - [x] Luanti's `builtin` and two games load: 43,589 values of their definitions are the same as in Luanti

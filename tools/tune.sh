@@ -24,7 +24,7 @@ world() { # FOLDER GAMEID MOD
   printf 'gameid = %s\nbackend = sqlite3\nplayer_backend = sqlite3\nauth_backend = sqlite3\nmod_storage_backend = sqlite3\n' "$2" > "$tmp/$1/world/world.mt"
   [[ -z ${3:-} ]] || { cp -r "tools/reference/$3" "$tmp/$1/world/worldmods/"; echo "load_mod_$3 = true" >> "$tmp/$1/world/world.mt"; }
 }
-for generator in v7 v5 flat carpathian valleys fractal; do
+for generator in v7 v5 v6 flat carpathian valleys fractal; do
   world $generator minetest_game explore
   printf 'mg_name = %s\nfixed_map_seed = 1\nexplore_side = 4\nserver_map_save_interval = 1\n' $generator > "$tmp/$generator/conf"
   serve $generator "$cache/minetest_game" 60

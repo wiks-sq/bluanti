@@ -1,0 +1,137 @@
+/// The light of a new chunk is worked out in rows of 16 nodes. This holds it against a port that goes node by node.
+namespace bluanti
+
+priv const ROCK: u16 = 200
+priv const LEAVES: u16 = 201
+priv const POND: u16 = 202
+priv const LAVA: u16 = 203
+priv const MUSHROOM: u16 = 204
+priv const TORCH: u16 = 205
+/// Gives light, but lets none through.
+priv const EMBER: u16 = 206
+
+priv fn lit_nodes() -> Nodes {
+    let n = Nodes.new()
+    n.define("rock", ROCK, WALKABLE | GROUND, 0, .None)
+    n.define("leaves", LEAVES, WALKABLE | CLEAR, 0, .None)
+    n.define("pond", POND, LIQUID | CLEAR, 0, .None)
+    n.define("lava", LAVA, LIQUID | CLEAR, 13, .None)
+    n.define("mushroom", MUSHROOM, CLEAR | SUN, 1, .None)
+    n.define("torch", TORCH, CLEAR | SUN, 12, .None)
+    n.define("ember", EMBER, WALKABLE, 7, .None)
+    n
+}
+
+/// Whether light of the brightest lamp gets from one of the places to `p`.
+priv fn near(places: [Pos], p: Pos) -> bool {
+    for q in places { if (p.x - q.x).abs() + (p.y - q.y).abs() + (p.z - q.z).abs() < 14 { return true } }
+    false
+}
+
+/// Hills with caves, trees, ponds and lamps, some light that is there already, and parts that do not exist yet.
+priv fn dim_land(seed: u32, lamps: i32, mushrooms: bool) -> Volume {
+    let v = Volume.new(Pos.at(-16, -16, -16), 48, 48, 48)
+    let r = Lcg.new(seed)
+    let strong: Vec<Pos> = []
+    let weak: Vec<Pos> = []
+    let holes = r.range(3, 40)
+    let step = r.range(0, 4)
+    let base = r.range(5, 40)
+    for z in 0..48i32 {
+        let h = base
+        for x in 0..48i32 {
+            h = std.num.clamp(h + r.range(-step, step), 2, 45)
+            for y in 0..48i32 {
+                let i = v.index(x - 16, y - 16, z - 16)
+                let id = if y <= h { ROCK } else if y < 20 && base > 25 { POND } else if y > h + 4 && y < h + 8 && r.range(0, 2) > 0 { LEAVES } else { AIR }
+                if r.range(0, holes) == 0 { id = AIR }
+                if lamps > 0 && r.range(0, lamps) == 0 { id = if mushrooms { [MUSHROOM, EMBER][r.range(0, 1).to_u64()] } else { [LAVA, MUSHROOM, TORCH, EMBER][r.range(0, 3).to_u64()] } }
+                // What may differ, see [[Flood.dim_lamps]], is left out: lamps that shine on others, stacks, the highest row. The
+                // light of mushrooms goes nowhere.
+                if id == MUSHROOM && (near(strong, Pos.at(x, y, z)) || y > 0 && v.ids[i - 48] == MUSHROOM || y > 45) { id = AIR }
+                if id == LAVA || id == TORCH {
+                    if y > 45 || near(strong, Pos.at(x, y, z)) || near(weak, Pos.at(x, y, z)) { id = AIR } else { strong.push(Pos.at(x, y, z)) }
+                } else if id == MUSHROOM { weak.push(Pos.at(x, y, z)) }
+                if r.range(0, 900) == 0 { id = IGNORE }
+                v.put(i, id, 0)
+            }
+        }
+    }
+    let above = r.range(0, 2)
+    for z in 0..48i32 { for x in 0..48i32 {
+        let i = v.index(x - 16, 32 - 1, z - 16)
+        if above == 0 { v.ids[i] = IGNORE } else if above == 1 && v.ids[i] == AIR { v.light[i] = 15 }
+    } }
+    v
+}
+
+/// `Mapgen::propagateSunlight` and `Mapgen::spreadLight` as they are in the original.
+@overflow(wrap)
+priv fn light_plainly(nodes: Nodes, mut v: Volume, sky: Sky) {
+    let nx = v.nx.to_u64()
+    for z in sky.lo.z..=sky.hi.z { for x in sky.lo.x..=sky.hi.x {
+        let i = v.index(x, sky.hi.y + 1, z)
+        if v.ids[i] == IGNORE { if sky.water_level >= sky.hi.y { continue } } else if v.light[i] & 15 != 15 && sky.shadow { continue }
+        for y in 0..=sky.hi.y - sky.lo.y {
+            i -= nx
+            if !nodes.has(v.ids[i], SUN) { break }
+            v.light[i] = 15
+        }
+    } }
+    let queue: Vec<(Pos, u8)> = []
+    for z in 0..v.nz { for y in 0..v.ny { for x in 0..v.nx {
+        let p = v.min.plus(Pos.at(x, y, z))
+        let i = v.index(p.x, p.y, p.z)
+        let id = v.ids[i]
+        if id == IGNORE || !nodes.has(id, CLEAR) { continue }
+        let glow = nodes.glow[id.to_u64()]
+        if glow != 0 { v.light[i] = glow | glow << 4 }
+        if v.light[i] != 0 { for d in SIX_SIDES { spread_plainly(nodes, mut v, mut queue, p.plus(d), v.light[i]) } }
+    } } }
+    let next: u64 = 0
+    while next < queue.len() {
+        let (p, light) = queue[next]
+        next += 1
+        for d in SIX_SIDES { spread_plainly(nodes, mut v, mut queue, p.plus(d), light) }
+    }
+}
+
+priv const SIX_SIDES: [Pos; 6] = [Pos { x: 0, y: 0, z: 1 }, Pos { x: 0, y: 1, z: 0 }, Pos { x: 1, y: 0, z: 0 }, Pos { x: 0, y: 0, z: -1 }, Pos { x: 0, y: -1, z: 0 }, Pos { x: -1, y: 0, z: 0 }]
+
+@overflow(wrap)
+priv fn spread_plainly(nodes: Nodes, mut v: Volume, mut queue: Vec<(Pos, u8)>, p: Pos, light: u8) {
+    if light <= 1 || !v.contains(p.x, p.y, p.z) { return }
+    let i = v.index(p.x, p.y, p.z)
+    let day = light & 15
+    if day > 0 { day -= 1 }
+    let night = light & 0xf0
+    if night > 0 { night -= 16 }
+    let have = v.light[i]
+    if day <= have & 15 && night <= have & 0xf0 || !nodes.has(v.ids[i], CLEAR) { return }
+    let now = std.num.max(day, have & 15) | std.num.max(night, have & 0xf0)
+    v.light[i] = now
+    queue.push((p, now))
+}
+
+test "light spreads like in the original" {
+    let nodes = lit_nodes()
+    let flood = Flood.new()
+    for seed in 0..120u32 {
+        let v = dim_land(seed, [0i32, 2000, 100, 20][(seed % 4).to_u64()], seed % 4 == 3)
+        let sky = Sky { lo: Pos.at(-16, -16, -16), hi: Pos.at(31, 30, 31), water_level: if seed % 3 == 0 { 40 } else { 1 }, shadow: seed % 5 != 0 }
+        // Like v7, which leaves the lowest row to the chunk below.
+        if seed % 2 == 0 { sky.lo.y = -1 }
+        let want = v.clone()
+        light_plainly(nodes, mut want, sky)
+        flood.begin(nodes, mut v, sky)
+        flood.spread(mut v, 0)
+        flood.spread(mut v, 4)
+        flood.dim_lamps(nodes, mut v)
+        let wrong: u64 = 0
+        for i in 0..v.light.len() { if v.light[i] != want.light[i] {
+            wrong += 1
+            if wrong < 4 { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("seed ${seed} node ${v.ids[i]} at ${i}: ${v.light[i]} want ${want.light[i]}") } }
+        } }
+        assert wrong == 0
+    }
+}

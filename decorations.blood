@@ -174,7 +174,10 @@ priv fn Decoration.place(d: Decoration, w: World, mut vol: Volume, mut r: Pcg, p
     if d.tree is .Some(t) {
         let area = Box3 { min: vol.min, nx: vol.nx, ny: vol.ny, nz: vol.nz }
         // Luanti takes a tree without errors for one that was not placed, so mods never hear of these.
-        return !t.grow(area, mut vol.ids, mut vol.light, mut vol.param2, p)
+        let failed = t.grow(area, mut vol.ids, mut vol.light, mut vol.param2, p)
+        // Nobody knows how far the tree reaches, so all marks have to be made again.
+        vol.marked = false
+        return !failed
     }
     let bottom = vol.min.y
     let top = vol.min.y + vol.ny - 1
@@ -189,6 +192,9 @@ priv fn Decoration.place(d: Decoration, w: World, mut vol: Volume, mut r: Pcg, p
         if d.center_z { if turn % 2 == 0 { z -= (s.nz - 1) / 2 } else { x -= (s.nz - 1) / 2 } }
         let area = Box3 { min: vol.min, nx: vol.nx, ny: vol.ny, nz: vol.nz }
         s.stamp(w.nodes, area, mut vol.ids, mut vol.light, mut vol.param2, Pos.at(x, y, z), turn, d.force, mut luck)
+        let wide = if turn % 2 == 0 { s.nx } else { s.nz }
+        let long = if turn % 2 == 0 { s.nz } else { s.nx }
+        if vol.marked { vol.remark_box(w.nodes, Pos.at(x, y, z), Pos.at(x + wide - 1, y + s.ny - 1, z + long - 1)) }
         return true
     }
     let tallest = std.num.max(d.height, d.height_max)
@@ -202,7 +208,7 @@ priv fn Decoration.place(d: Decoration, w: World, mut vol: Volume, mut r: Pcg, p
         let i = vol.index(p.x, if ceiling { p.y - d.offset_y - k } else { p.y + d.offset_y + k }, p.z)
         let old = vol.ids[i]
         if old != AIR && old != IGNORE && !d.force { break }
-        vol.put(i, id, param2)
+        vol.place(w.nodes, i, id, param2)
     }
     true
 }

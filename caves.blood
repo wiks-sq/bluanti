@@ -237,7 +237,7 @@ fn Maker.caverns(mut m: Maker, w: World) -> bool {
 priv const CAVE_LIQUID: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 150.0, sy: 150.0, sz: 150.0, seed: 776, octaves: 3, persist: 0.6 }
 
 /// The state of one wandering cave.
-priv struct Walk {
+struct Walk {
     r: Lcg
     large: bool
     flooded: bool
@@ -328,13 +328,13 @@ priv fn Maker.walk_cave(mut m: Maker, w: World, start: Lcg, large: bool, top: i3
 }
 
 /// Where the walk is, as a node.
-priv fn Walk.place(c: Walk) -> Pos {
+fn Walk.place(c: Walk) -> Pos {
     Pos.at((c.of.x.to_f32() + c.px).to_i32(), (c.of.y.to_f32() + c.py).to_i32(), (c.of.z.to_f32() + c.pz).to_i32())
 }
 
 @inline
 @overflow(wrap)
-priv fn Walk.centered(mut c: Walk, span: i32, half: f32) -> f32 { (c.r.next() % span.cast_unsigned()).to_f32() - half }
+fn Walk.centered(mut c: Walk, span: i32, half: f32) -> f32 { (c.r.next() % span.cast_unsigned()).to_f32() - half }
 
 @overflow(wrap)
 priv fn Maker.walk_part(mut m: Maker, w: World, mut c: Walk, turn: bool) {
@@ -380,7 +380,7 @@ priv fn Maker.walk_part(mut m: Maker, w: World, mut c: Walk, turn: bool) {
 }
 
 @overflow(wrap)
-priv fn Maker.above_ground(m: Maker, w: World, p: Pos) -> bool {
+fn Maker.above_ground(m: Maker, w: World, p: Pos) -> bool {
     if p.z >= m.lo.z && p.z <= m.hi.z && p.x >= m.lo.x && p.x <= m.hi.x {
         return m.height[((p.z - m.lo.z) * (m.hi.x - m.lo.x + 1) + (p.x - m.lo.x)).to_u64()] < p.y
     }

@@ -48,7 +48,7 @@ priv fn run_parity(dir: str, seed: str) -> u8 needs { std.sys.Clock, std.sys.Fs,
 priv fn run_speed(dir: str, seed: str, rounds: u64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
     let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32())?
     let best = time_chunks(w, read_order(read_text(dir, "order.txt")?), rounds)
-    let n = STAGES.len()
+    let n = w.v7.stages()
     let chunks = std.num.max(best.len() / n, 1)
     let total: u64 = 0
     for ns in best { total += ns }
@@ -56,7 +56,7 @@ priv fn run_speed(dir: str, seed: str, rounds: u64) -> u8 needs { std.sys.Clock,
     for i in 0..n {
         let sum: u64 = 0
         for c in 0..best.len() / n { sum += best[c * n + i] }
-        each = "${each} ${STAGES[i]} ${sum / 1000 / chunks}"
+        each = "${each} ${w.v7.stage_name(i)} ${sum / 1000 / chunks}"
     }
     say("${total / 1000 / chunks} us per chunk, best of ${rounds}:${each}")
     0

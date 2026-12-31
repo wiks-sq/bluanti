@@ -9,10 +9,10 @@ hours yet. See [PROGRESS.md](PROGRESS.md).
 
 ## What works
 
-- **Map generators v7 (with floatlands), v5, flat, carpathian, valleys, fractal and singlenode**, identical to Luanti
-  5.18.1 node for node, including light and rotation: terrain, mountains, rivers, biomes, tunnels, caverns, caves, all six
-  ore types, dungeons, decorations, schematics, dust, lighting.
-- They are checked on 177 map chunks in ten worlds, with the registered content of minetest_game and devtest. The only
+- **All map generators: v7 (with floatlands), v6, v5, flat, carpathian, valleys, fractal and singlenode**, identical to
+  Luanti 5.18.1 node for node, including light and rotation: terrain, mountains, rivers, biomes, tunnels, caverns, caves,
+  flowing mud, all six ore types, dungeons, decorations, schematics, trees, dust, lighting.
+- They are checked on 301 map chunks in sixteen worlds, with the registered content of minetest_game and devtest. The only
   differences are chests that minetest_game's Lua code adds afterwards.
 - **World files**: reads and writes `map.sqlite` with block format 29. All 7,207 blocks of the four reference worlds
   hold the same bytes after bluanti rewrites them, read back with the standard SQLite and zstd libraries. Older block
@@ -52,6 +52,13 @@ Both sides show the best of several runs. Luanti is 5.18.1 built with `-O3` and 
 | valleys | 50.1 ms | 4.0 ms | 12.4× |
 | fractal | 47.2 ms | 5.7 ms | 8.3× |
 | v7 with floatlands | 58.0 ms | 5.7 ms | 10.2× |
+| v6, meadows and taiga | 24.3 ms | 3.5 ms | 6.9× |
+| v6, jungle and desert | 24.4 ms | 3.4 ms | 7.1× |
+| v6, tundra and taiga | 24.2 ms | 3.6 ms | 6.6× |
+| v6, flat, without flowing mud | 14.6 ms | 2.8 ms | 5.3× |
+| v6 with devtest | 30.1 ms | 3.1 ms | 9.7× |
+
+v6 gains less than most: Luanti itself needs only about half as long for it as for the others.
 
 These numbers cover the C++ part of map generation only: no Lua, no saving, no network. Repeat them with `./dev speed`.
 
@@ -99,9 +106,10 @@ where everybody is, and most networks end before that.
 ## Not supported yet
 
 - Rollback recording. Functions about it answer as in a server that has it turned off.
-- The map generator v6. A world that was made with it is refused.
-- Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
-  its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
+- Schematic decorations and the trees of v6 roll their odds from a generator seeded per chunk. Luanti uses one seeded with
+  the time, so its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
+- A lamp that lets the sun through, with a second lamp shining on it or standing on it, can give its neighbours one level of
+  light more or less than in Luanti. In the two test games the generators place no such lamps.
 
 ## Running a server
 

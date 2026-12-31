@@ -141,7 +141,7 @@ priv fn Config.map_noise(c: Config, name: str, mut np: NoiseParams) {
 priv fn V7.standard(kind: str) -> V7 fails { BadWorld } {
     let v = V7 {}
     match kind {
-        "v7" | "flat" => {}
+        "v7" | "flat" | "v6" => {}
         "singlenode" => v.land = Land.Single
         "v5" => {
             v.large_cave_depth = -256
@@ -207,6 +207,11 @@ pub fn V7.read(c: Config) -> V7 fails { BadWorld } {
             v.caverns = flag_of(special, "caverns", true)
             v.land = Land.V5(c.read_v5())
         }
+        "v6" => {
+            let size = c.chunk_size()
+            if size.x != size.y || size.x != size.z { fail BadWorld { why: "the generator v6 needs chunks that are as high as they are wide" } }
+            v.land = Land.V6(c.read_v6(special))
+        }
         "carpathian" => {
             v.caverns = flag_of(special, "caverns", true)
             v.land = Land.Carpathian(c.read_carpathian(special))
@@ -223,6 +228,31 @@ priv fn Config.read_v5(c: Config) -> V5Land {
     c.map_noise("mgv5_np_factor", mut l.factor)
     c.map_noise("mgv5_np_height", mut l.height)
     c.map_noise("mgv5_np_ground", mut l.ground)
+    l
+}
+
+priv fn Config.read_v6(c: Config, special: str) -> V6Land {
+    let l = V6Land {}
+    l.jungles = flag_of(special, "jungles", true)
+    l.blend = flag_of(special, "biomeblend", true)
+    l.mudflow = flag_of(special, "mudflow", true)
+    l.snow = flag_of(special, "snowbiomes", true)
+    l.flat = flag_of(special, "flat", false)
+    l.trees = flag_of(special, "trees", true)
+    l.temples = flag_of(special, "temples", true)
+    l.freq_desert = c.real("mgv6_freq_desert", l.freq_desert)
+    l.freq_beach = c.real("mgv6_freq_beach", l.freq_beach)
+    c.map_noise("mgv6_np_terrain_base", mut l.terrain_base)
+    c.map_noise("mgv6_np_terrain_higher", mut l.terrain_higher)
+    c.map_noise("mgv6_np_steepness", mut l.steepness)
+    c.map_noise("mgv6_np_height_select", mut l.height_select)
+    c.map_noise("mgv6_np_mud", mut l.mud)
+    c.map_noise("mgv6_np_beach", mut l.beach)
+    c.map_noise("mgv6_np_biome", mut l.biome)
+    c.map_noise("mgv6_np_cave", mut l.cave)
+    c.map_noise("mgv6_np_humidity", mut l.humidity)
+    c.map_noise("mgv6_np_trees", mut l.tree)
+    c.map_noise("mgv6_np_apple_trees", mut l.apple_tree)
     l
 }
 

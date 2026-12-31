@@ -15,6 +15,7 @@ pub fn Pos.plus(a: Pos, b: Pos) -> Pos { Pos { x: a.x + b.x, y: a.y + b.y, z: a.
 @derive(Copy)
 pub struct Note { pub kind: u32, pub at: Pos }
 pub const NOTE_DUNGEON: u32 = 0
+pub const NOTE_TEMPLE: u32 = 1
 pub const NOTE_CAVE_BEGIN: u32 = 2
 pub const NOTE_CAVE_END: u32 = 3
 pub const NOTE_LARGE_CAVE_BEGIN: u32 = 4
@@ -32,7 +33,25 @@ pub struct Volume {
     /// Scratch marks for the cave and dungeon generators.
     pub mark: Vec<u8>
     pub notes: Vec<Note> = []
+    /// What [[classify]] found in each row, in the order of the nodes.
+    pub rows: Vec<Row> = []
+    /// Whether `mark` and `rows` are about the nodes that are here now. From then on, changes have to go through
+    /// [[Volume.place]] or be followed by [[Volume.remark]].
+    pub marked: bool = false
 }
+
+/// The nodes of one row, from west to east.
+@derive(Copy)
+pub struct Row {
+    /// The node that all are, or [[MIXED]].
+    pub id: u16 = MIXED
+    /// Flags that some have, flags that all have, and the light of those that glow, joined bit by bit.
+    pub any: u8 = 0
+    pub all: u8 = 0
+    pub glow: u8 = 0
+}
+/// No node has this number.
+pub const MIXED: u16 = 0xffff
 
 pub fn Volume.new(min: Pos, nx: i32, ny: i32, nz: i32) -> Volume {
     let n = nx.to_u64() * ny.to_u64() * nz.to_u64()
@@ -60,6 +79,34 @@ pub fn Volume.put(mut v: Volume, i: u64, id: u16, param2: u8) {
     v.param2[i] = param2
 }
 
+/// Like [[Volume.put]], and keeps the marks up to date if there are any.
+@inline
+pub fn Volume.place(mut v: Volume, nodes: Nodes, i: u64, id: u16, param2: u8) {
+    v.put(i, id, param2)
+    if v.marked { v.remark(nodes, i) }
+}
+
+/// Brings the marks up to date after node `i` was replaced. What `rows` says stays true but gets less precise, and `Row.id` can
+/// no longer be relied on.
+@inline
+@overflow(wrap)
+pub fn Volume.remark(mut v: Volume, nodes: Nodes, i: u64) {
+    let id = v.ids[i].to_u64()
+    let flags = nodes.flags[id]
+    let glow = nodes.glow[id]
+    if v.mark[i] == flags && glow == 0 { return }
+    v.mark[i] = flags
+    let r = (i.to_u32() / v.nx.cast_unsigned()).to_u64()
+    let old = v.rows[r]
+    v.rows[r] = Row { id: MIXED, any: old.any | flags, all: old.all & flags, glow: old.glow | glow }
+}
+
+/// The same for all nodes between two corners, as far as they are inside.
+@overflow(wrap)
+pub fn Volume.remark_box(mut v: Volume, nodes: Nodes, lo: Pos, hi: Pos) {
+    for z in lo.z..=hi.z { for y in lo.y..=hi.y { for x in lo.x..=hi.x { if v.contains(x, y, z) { v.remark(nodes, v.index(x, y, z)) } } } }
+}
+
 /// Expands 16 bits into 16 lanes.
 @inline(always)
 pub fn lanes(bits: u32) -> simd<bool, 16> {
@@ -70,6 +117,21 @@ pub fn lanes(bits: u32) -> simd<bool, 16> {
 /// Bit `i` is set where `row[at + i] == id`.
 @inline(always)
 pub fn equal16(row: [u16], at: u64, id: u16) -> u32 { (std.simd.u16x16.load_slice(row, at) == std.simd.u16x16.splat(id)).bitmask() }
+
+/// Whether the `count` nodes from `at` on are all `id`. Their number has to be a multiple of 16.
+@inline
+@overflow(wrap)
+pub fn row_is(row: [u16], at: u64, count: u64, id: u16) -> bool {
+    // It is faster to look at all of them than to stop at the first difference.
+    let want = std.simd.u16x16.splat(id)
+    let same = std.simd.u16x16.load_slice(row, at) == want
+    let i: u64 = 16
+    while i < count {
+        same = same & (std.simd.u16x16.load_slice(row, at + i) == want)
+        i += 16
+    }
+    same.all()
+}
 
 /// Whether all of `row` is `id`.
 @inline

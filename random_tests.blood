@@ -18,6 +18,17 @@ test "Lcg repeats PseudoRandom" {
     assert n.next() == 31781
 }
 
+test "Lcg can leave out numbers" {
+    let leaps = Leaps.new()
+    for n in 0..32u64 {
+        let far = Lcg.new(0x9e37_79b9)
+        let near = far
+        far.skip(leaps, n)
+        for _ in 0..n { near.next() }
+        assert far.next() == near.next()
+    }
+}
+
 test "Odds draws the same numbers as range" {
     let r = Pcg.new(7)
     let odds = Odds.of(8, 27)
@@ -25,6 +36,16 @@ test "Odds draws the same numbers as range" {
     for _ in 0..40u64 { seen = "${seen}${if odds.hit(mut r) { "1" } else { "0" }}" }
     assert seen == "0000000000100001100010000000000010100111"
     assert r.next() == 19673400
+}
+
+test "Span draws the same numbers as range" {
+    for (lo, hi) in [(0i32, 0i32), (-5, 20), (-112, -35), (0, 1), (-30000, 30000), (7, 134), (std.i32.MIN, std.i32.MAX), (std.i32.MIN, 5), (5, 3), (5, 4)] {
+        let span = Span.of(lo, hi)
+        let one = Pcg.new(99)
+        let two = one
+        for _ in 0..200u64 { assert span.draw(mut one) == two.range(lo, hi) }
+        assert one.next() == two.next()
+    }
 }
 
 test "certain odds draw nothing for a single node, as range(1, 1) does" {

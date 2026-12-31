@@ -6,9 +6,10 @@ priv const INSIDE: u8 = 1
 /// Set on nodes that were air, liquid or not ground before any digging. Dungeons stay open to them.
 priv const KEEP: u8 = 2
 
+/// How many dungeons v6 makes. This is no setting.
+priv const V6_DUNGEON: NoiseParams = NoiseParams { offset: 0.9, scale: 0.5, sx: 500.0, sy: 500.0, sz: 500.0, seed: 0, octaves: 2, persist: 0.8 }
 priv const ALT_WALL: NoiseParams = NoiseParams { offset: -0.4, scale: 1.0, sx: 40.0, sy: 40.0, sz: 40.0, seed: 32474, octaves: 6, persist: 1.1 }
 
-@derive(Copy)
 priv struct Digger {
     r: Lcg
     wall: u16
@@ -17,6 +18,11 @@ priv struct Digger {
     large_chance: i32
     diagonal: bool
     hole: Pos
+    /// Smallest and largest size of a room, and of a large room.
+    small: [Pos; 2] = [Pos.at(5, 5, 5), Pos.at(12, 6, 12)]
+    big: [Pos; 2] = [Pos.at(12, 6, 12), Pos.at(16, 16, 16)]
+    /// What the rooms are called when mods ask.
+    kind: u32 = NOTE_DUNGEON
     pos: Pos = Pos {}
     dir: Pos = Pos {}
 }
@@ -45,10 +51,46 @@ fn Maker.dungeons(mut m: Maker, w: World) {
         wall = w.cobble
         stair = w.cobble
     }
-    mark_kept(w.nodes, mut m.vol)
     let d = Digger { r: Lcg.new(m.blockseed + 2), wall, stair, rooms, large_chance, diagonal, hole: Pos.at(wide, 3, wide) }
-    for _ in 0..count.to_i32() { d.dig(mut m.vol) }
-    if alt == IGNORE { return }
+    m.dig_dungeons(w, mut d, count.to_i32(), alt)
+}
+
+/// The dungeons of v6: of cobble, or temples in the desert.
+@overflow(wrap)
+fn Maker.v6_dungeons(mut m: Maker, w: World, l: V6Land) {
+    let count = V6_DUNGEON.at3(m.lo.x.to_f32(), m.lo.y.to_f32(), m.lo.z.to_f32(), w.seed).floor()
+    if count < 1.0 { return }
+    let n = w.v6
+    let r = Lcg.new(m.blockseed + 4713)
+    let rooms = r.range(2, 16)
+    let large_chance: i32 = if r.range(1, 4) == 1 { 1 } else { 0 }
+    let d = Digger {
+        r: Lcg.new(m.blockseed + 2), wall: n.cobble, stair: n.stair_cobble, rooms, large_chance, diagonal: false, hole: Pos.at(1, 2, 1)
+        small: [Pos.at(4, 4, 4), Pos.at(8, 6, 8)], big: [Pos.at(8, 8, 8), Pos.at(16, 16, 16)]
+    }
+    let alt = n.mossy_cobble
+    if l.temples && m.is_temple(l, w.seed) {
+        d.wall = n.desert_stone
+        d.stair = n.stair_desert_stone
+        d.diagonal = true
+        d.hole = Pos.at(2, 3, 2)
+        d.small = [Pos.at(6, 9, 6), Pos.at(10, 11, 10)]
+        d.big = [Pos.at(10, 13, 10), Pos.at(18, 21, 18)]
+        d.kind = NOTE_TEMPLE
+        alt = IGNORE
+    }
+    m.dig_dungeons(w, mut d, count.to_i32(), alt)
+}
+
+priv fn Maker.dig_dungeons(mut m: Maker, w: World, mut d: Digger, count: i32, alt: u16) {
+    mark_kept(w.nodes, mut m.vol)
+    for _ in 0..count { d.dig(mut m.vol) }
+    if alt != IGNORE { m.mix_walls(d.wall, alt) }
+}
+
+/// Replaces some of the nodes that walls are of.
+@overflow(wrap)
+priv fn Maker.mix_walls(mut m: Maker, wall: u16, alt: u16) {
     let at: u64 = 0
     while at < m.vol.ids.len() {
         let bits = equal16(m.vol.ids, at, wall)
@@ -83,9 +125,10 @@ priv fn taken(vol: Volume, i: u64) -> bool { vol.mark[i] != 0 }
 
 @overflow(wrap)
 priv fn Digger.room_size(mut d: Digger, large: bool) -> Pos {
-    let z = if large { d.r.range(12, 16) } else { d.r.range(5, 12) }
-    let y = if large { d.r.range(6, 16) } else { d.r.range(5, 6) }
-    let x = if large { d.r.range(12, 16) } else { d.r.range(5, 12) }
+    let (from, to) = if large { (d.big[0], d.big[1]) } else { (d.small[0], d.small[1]) }
+    let z = d.r.range(from.z, to.z)
+    let y = d.r.range(from.y, to.y)
+    let x = d.r.range(from.x, to.x)
     Pos.at(x, y, z)
 }
 
@@ -108,7 +151,7 @@ priv fn Digger.dig(mut d: Digger, mut vol: Volume) {
     for i in 0..d.rooms {
         d.room(mut vol, size, place)
         let center = place.plus(Pos.at(size.x / 2, 1, size.z / 2))
-        vol.notes.push(Note { kind: NOTE_DUNGEON, at: center })
+        vol.notes.push(Note { kind: d.kind, at: center })
         if i + 1 == d.rooms { return }
         if d.r.range(0, 2) != 0 { d.pos = last } else {
             d.pos = center

@@ -1,0 +1,424 @@
+/// The generator v6, the oldest one. Only noise, ores, decorations, dungeons and light are shared with the others: it has
+/// biomes, caves, mud, grass and trees of its own. This file has the order of its steps, the ground, the biomes and the grass.
+namespace bluanti
+
+pub struct V6Land {
+    pub jungles: bool = true
+    pub blend: bool = true
+    pub mudflow: bool = true
+    /// Snow, and with it other rules for deserts and jungles.
+    pub snow: bool = true
+    pub flat: bool = false
+    pub trees: bool = true
+    pub temples: bool = true
+    pub freq_desert: f32 = 0.45
+    pub freq_beach: f32 = 0.15
+    pub terrain_base: NoiseParams = NoiseParams { offset: -4.0, scale: 20.0, sx: 250.0, sy: 250.0, sz: 250.0, seed: 82341, octaves: 5, persist: 0.6 }
+    pub terrain_higher: NoiseParams = NoiseParams { offset: 20.0, scale: 16.0, sx: 500.0, sy: 500.0, sz: 500.0, seed: 85039, octaves: 5, persist: 0.6 }
+    pub steepness: NoiseParams = NoiseParams { offset: 0.85, scale: 0.5, sx: 125.0, sy: 125.0, sz: 125.0, seed: -932, octaves: 5, persist: 0.7 }
+    pub height_select: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 250.0, sy: 250.0, sz: 250.0, seed: 4213, octaves: 5, persist: 0.69 }
+    pub mud: NoiseParams = NoiseParams { offset: 4.0, scale: 2.0, sx: 200.0, sy: 200.0, sz: 200.0, seed: 91013, octaves: 3, persist: 0.55 }
+    pub beach: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 250.0, sy: 250.0, sz: 250.0, seed: 59420, octaves: 3, persist: 0.5 }
+    pub biome: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 500.0, sy: 500.0, sz: 500.0, seed: 9130, octaves: 3, persist: 0.5 }
+    pub cave: NoiseParams = NoiseParams { offset: 6.0, scale: 6.0, sx: 250.0, sy: 250.0, sz: 250.0, seed: 34329, octaves: 3, persist: 0.5 }
+    pub humidity: NoiseParams = NoiseParams { offset: 0.5, scale: 0.5, sx: 500.0, sy: 500.0, sz: 500.0, seed: 72384, octaves: 3, persist: 0.5 }
+    pub tree: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 125.0, sy: 125.0, sz: 125.0, seed: 2, octaves: 4, persist: 0.66 }
+    pub apple_tree: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 100.0, sy: 100.0, sz: 100.0, seed: 342902, octaves: 3, persist: 0.45 }
+}
+
+/// The nodes that v6 builds with. Games name them with aliases such as `mapgen_dirt`.
+@derive(Copy)
+pub struct V6Nodes {
+    pub stone: u16 = IGNORE
+    pub dirt: u16 = IGNORE
+    pub grass: u16 = IGNORE
+    pub sand: u16 = IGNORE
+    pub water: u16 = IGNORE
+    pub lava: u16 = IGNORE
+    pub gravel: u16 = IGNORE
+    pub desert_stone: u16 = IGNORE
+    pub desert_sand: u16 = IGNORE
+    pub snowy_dirt: u16 = IGNORE
+    pub snow: u16 = AIR
+    pub snow_block: u16 = IGNORE
+    pub ice: u16 = IGNORE
+    pub cobble: u16 = IGNORE
+    pub mossy_cobble: u16 = IGNORE
+    pub stair_cobble: u16 = IGNORE
+    pub stair_desert_stone: u16 = IGNORE
+    pub tree: u16 = IGNORE
+    pub leaves: u16 = IGNORE
+    pub apple: u16 = IGNORE
+    pub jungle_tree: u16 = IGNORE
+    pub jungle_leaves: u16 = IGNORE
+    pub jungle_grass: u16 = AIR
+    pub pine_tree: u16 = IGNORE
+    pub needles: u16 = IGNORE
+}
+
+/// Finds the nodes, or what stands in for those that a game does not have.
+pub fn V6Nodes.find(nodes: Nodes) -> V6Nodes {
+    let n = V6Nodes {
+        stone: nodes.id("mapgen_stone"), dirt: nodes.id("mapgen_dirt"), grass: nodes.id("mapgen_dirt_with_grass"), sand: nodes.id("mapgen_sand")
+        water: nodes.id("mapgen_water_source"), lava: nodes.id("mapgen_lava_source"), cobble: nodes.id("mapgen_cobble")
+        tree: nodes.id("mapgen_tree"), leaves: nodes.id("mapgen_leaves"), apple: nodes.id("mapgen_apple")
+    }
+    n.gravel = nodes.id_or("mapgen_gravel", n.stone)
+    n.desert_stone = nodes.id_or("mapgen_desert_stone", n.stone)
+    n.desert_sand = nodes.id_or("mapgen_desert_sand", n.sand)
+    n.snowy_dirt = nodes.id_or("mapgen_dirt_with_snow", n.grass)
+    n.snow = nodes.id_or("mapgen_snow", AIR)
+    n.snow_block = nodes.id_or("mapgen_snowblock", n.grass)
+    n.ice = nodes.id_or("mapgen_ice", n.water)
+    n.mossy_cobble = nodes.id_or("mapgen_mossycobble", n.cobble)
+    n.stair_cobble = nodes.id_or("mapgen_stair_cobble", n.cobble)
+    n.stair_desert_stone = nodes.id_or("mapgen_stair_desert_stone", n.desert_stone)
+    n.jungle_tree = nodes.id_or("mapgen_jungletree", n.tree)
+    n.jungle_leaves = nodes.id_or("mapgen_jungleleaves", n.leaves)
+    n.jungle_grass = nodes.id_or("mapgen_junglegrass", AIR)
+    n.pine_tree = nodes.id_or("mapgen_pine_tree", n.tree)
+    n.needles = nodes.id_or("mapgen_pine_needles", n.leaves)
+    n
+}
+
+priv fn Nodes.id_or(n: Nodes, name: str, otherwise: u16) -> u16 {
+    let id = n.id(name)
+    if id == IGNORE { otherwise } else { id }
+}
+
+// Biomes of v6. Mods never see these.
+pub const NORMAL: u8 = 0
+pub const DESERT: u8 = 1
+pub const JUNGLE: u8 = 2
+pub const TUNDRA: u8 = 3
+pub const TAIGA: u8 = 4
+
+/// Buffers that only v6 needs. Sheets have a number for each column of the whole box, not only of the chunk, and bits
+/// stand for the nodes of the box, 16 to a word, in the order of `Volume.ids`.
+pub struct V6Desk {
+    priv warmth: Vec<f32> = []
+    priv humidity: Vec<f32> = []
+    priv biome: Vec<u8> = []
+    priv surface: Vec<i32> = []
+    /// Nodes that small caves pass through, and large ones. Of the latter, which ones a liquid fills, and with what.
+    priv small: Vec<u16> = []
+    priv large: Vec<u16> = []
+    priv wet: Vec<u16> = []
+    priv liquid: u16 = AIR
+    /// Whether there is any large cave.
+    priv wide: bool = false
+    /// How many of the chunk's notes are about caves.
+    priv cave_notes: u64 = 0
+    /// Nodes that hold mud up or in: those that are walkable. Then those that are dirt, with grass or without, and gravel.
+    priv firm: Vec<u16> = []
+    priv soil: Vec<u16> = []
+    priv gravel: Vec<u16> = []
+    /// Whether these three are up to date.
+    priv surveyed: bool = false
+    /// Rows of the chunk where mud may have nothing firm above it, and the lowest and highest of them in each slice of the box
+    /// from south to north.
+    priv exposed: Vec<bool> = []
+    priv lowest: Vec<u64> = []
+    priv highest: Vec<u64> = []
+    /// For each row of the slice at hand, which groups of 16 nodes the ground step has noted already.
+    priv laid: Vec<u32> = []
+    /// Rows of the box where grass has to turn into dirt.
+    priv green: Vec<u32> = []
+    /// Columns of a slice where mud may flow.
+    priv loose: Vec<u16> = []
+}
+
+/// The steps of v6 in order. Caves and mud are made twice, which makes the land look older.
+const V6_STAGES: [str; 17] = ["ground", "heights", "caves", "mud", "flow", "caves", "mud", "flow", "heights", "dungeons", "grass", "trees", "decorations", "ores", "sunlight", "daylight", "lamplight"]
+
+@overflow(wrap)
+priv fn v6_seed(p: Pos, seed: i32) -> u32 { (seed + p.z * 38_134_234 + p.y * 42123 + p.x * 23).cast_unsigned() }
+
+/// Runs one of [[V6_STAGES]].
+fn Maker.v6_stage(mut m: Maker, w: World, l: V6Land, i: u64) {
+    let v: view V7 = w.v7
+    if i == 0 {
+        m.vol.notes.clear()
+        m.blockseed = v6_seed(m.vol.min, w.seed)
+        m.flowing.clear()
+        m.top = m.v6_ground(w, l)
+    } else if (i == 1 || i == 8) && m.v6.surveyed { m.heights_from_mud() } else if i == 1 || i == 8 { m.heights(w.nodes) } else if i == 2 && v.caves {
+        m.plan_v6_caves(w, l)
+        m.dig_v6_caves(w)
+    } else if i == 5 && v.caves {
+        // The numbers are drawn again from the same seeds, so the same caves are made again and noted again.
+        for k in 0..m.v6.cave_notes { m.vol.notes.push(m.vol.notes[k]) }
+        m.dig_v6_caves(w)
+    } else if i == 3 || i == 6 { m.add_mud(w, l) } else if (i == 4 || i == 7) && l.mudflow { m.flow_mud(w) } else if i == 9 {
+        if v.dungeons && m.top >= m.lo.y && m.lo.y - 16 >= v.dungeon_min && m.hi.y + 16 <= v.dungeon_max { m.v6_dungeons(w, l) }
+    } else if i == 10 {
+        let count = m.vol.nz.to_u64()
+        for z in 0..count {
+            classify(w.nodes, mut m.vol, z)
+            if z == 0 { continue }
+            // Liquids are looked for before there is grass, also in the slices next to this one.
+            find_flowing(m.vol, z - 1, mut m.flowing)
+            if z > 1 { m.grow_grass(w, z - 2) }
+        }
+        m.grow_grass(w, count - 2)
+        m.grow_grass(w, count - 1)
+        m.vol.marked = true
+    } else if i == 11 && l.trees { m.plant_trees(w, l) } else if i == 12 && v.decorations {
+        place_decorations(w, mut m.vol, m.blockseed, m.lo, m.hi, [], m.height)
+    } else if i == 13 && v.ores { place_ores(w, mut m.vol, m.blockseed, m.lo, m.hi, [], mut m.scratch, mut m.field_a, mut m.field_b) } else if i == 14 && v.lit {
+        // Light comes to all columns of the box and down to its lowest row, but not to the rows above the chunk.
+        m.flood.begin(w.nodes, mut m.vol, Sky { lo: m.vol.min, hi: m.hi.plus(Pos.at(16, 0, 16)), water_level: v.water_level, shadow: true })
+    } else if i == 15 && v.lit { m.flood.spread(mut m.vol, 0) } else if i == 16 && v.lit {
+        m.flood.spread(mut m.vol, 4)
+        m.flood.dim_lamps(w.nodes, mut m.vol)
+    }
+}
+
+/// Height of the ground without mud. The original mixes numbers of 32 and of 64 bits.
+@inline
+priv fn v6_level(base: f32, higher: f32, steepness: f32, select: f32) -> f32 {
+    let low = 1.0 + base
+    let high = 1.0 + higher
+    if high < low { high = low }
+    let b = if steepness < 0.0 { 0.0 } else if steepness > 1000.0 { 1000.0 } else { steepness }
+    b = 5.0 * b * b * b * b * b * b * b
+    b = if b < 0.5 { 0.5 } else if b > 1000.0 { 1000.0 } else { b }
+    // Values between look bad.
+    if b > 1.5 && b < 100.0 { b = if b < 10.0 { 1.5 } else { 100.0 } }
+    let a = (0.5 + (b * (-0.2 + select)).to_f64()).to_f32()
+    a = if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+    (low.to_f64() * (1.0 - a.to_f64()) + (high * a).to_f64()).to_f32()
+}
+
+@inline(always)
+priv fn each(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// The same for 8 columns, as the whole numbers that heights are.
+@inline
+@overflow(wrap)
+priv fn v6_levels(base: simd<f32, 8>, higher: simd<f32, 8>, steepness: simd<f32, 8>, select: simd<f32, 8>, mut out: [i32], at: u64) {
+    let low = each(1.0) + base
+    let high = (each(1.0) + higher).max(low)
+    let b = steepness.max(each(0.0)).min(each(1000.0))
+    b = (each(5.0) * b * b * b * b * b * b * b).max(each(0.5)).min(each(1000.0))
+    let ugly = (b > each(1.5)) & (b < each(100.0))
+    b = std.simd.f32x8.select(ugly, std.simd.f32x8.select(b < each(10.0), each(1.5), each(100.0)), b)
+    // The original adds these as numbers of 64 bits and then rounds to 32. A sum of two is the same without that.
+    let a = (each(0.5) + b * (each(-0.2) + select)).max(each(0.0)).min(each(1.0))
+    let lows = low.to_array()
+    let highs = (high * a).to_array()
+    let parts = a.to_array()
+    for n in 0..8u64 { out[at + n] = to_short((lows[n].to_f64() * (1.0 - parts[n].to_f64()) + highs[n].to_f64()).to_f32()) }
+}
+
+/// Noise for each column of the chunk, moved by parts of its spread.
+priv fn Maker.draw_moved(mut m: Maker, which: u64, np: NoiseParams, seed: i32, dx: f32, dz: f32) {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    map2(np, seed, sx, sz, m.lo.x.to_f32() + dx * np.sx, m.lo.z.to_f32() + dz * np.sy, [], mut m.scratch, mut m.maps[which])
+}
+
+/// The sheets that [[Maker.v6_ground]] draws. Later steps use the last two.
+priv const MUD: u64 = 4
+priv const BEACH: u64 = 5
+
+/// Chooses biomes and lays stone, water, ice and air. If mud is going to flow, this also notes what that needs to know, because
+/// each slice is at hand here. Returns the height of the highest ground, even if it is above the chunk.
+@overflow(wrap)
+priv fn Maker.v6_ground(mut m: Maker, w: World, l: V6Land) -> i32 {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    let water = w.v7.water_level
+    m.need_maps(6)
+    if !l.flat {
+        m.draw_moved(0, l.terrain_base, w.seed, 0.5, 0.5)
+        m.draw_moved(1, l.terrain_higher, w.seed, 0.5, 0.5)
+        m.draw_moved(2, l.steepness, w.seed, 0.5, 0.5)
+        m.draw_moved(3, l.height_select, w.seed, 0.5, 0.5)
+        m.draw_moved(MUD, l.mud, w.seed, 0.5, 0.5)
+    }
+    m.draw_moved(BEACH, l.beach, w.seed, 0.2, 0.7)
+    m.choose_v6_biomes(w, l)
+    m.v6.surveyed = l.mudflow
+    if l.mudflow {
+        m.need_mud_notes()
+        for z in 0..16u64 {
+            m.survey_slice(w, z)
+            m.survey_slice(w, z + 16 + sz)
+        }
+    }
+    let nx = m.vol.nx.to_u64()
+    let top = NO_STONE
+    let heights: Vec<i32> = Vec.filled(sx, water)
+    // What is laid here can be noted without another look, as long as it is no mud and stone is firm.
+    let simple = l.mudflow && !w.is_mud(w.v6.stone) && !w.is_mud(w.v6.desert_stone) && !w.is_mud(w.v6.water) && !w.is_mud(w.v6.ice) && w.nodes.has(w.v6.stone, WALKABLE) && w.nodes.has(w.v6.desert_stone, WALKABLE) && !w.nodes.has(w.v6.water, WALKABLE)
+    // Columns of ice.
+    let frozen: Vec<u16> = Vec.filled(sx / 16, 0)
+    let stones: Vec<u16> = Vec.filled(sx, w.v6.stone)
+    let seas: Vec<u16> = Vec.filled(sx, w.v6.water)
+    for z in 0..sz {
+        let low = std.i32.MAX
+        let high = -std.i32.MAX
+        if !l.flat {
+            let x: u64 = 0
+            while x < sx {
+                let i = z * sx + x
+                v6_levels(std.simd.f32x8.load_slice(m.maps[0], i), std.simd.f32x8.load_slice(m.maps[1], i), std.simd.f32x8.load_slice(m.maps[2], i), std.simd.f32x8.load_slice(m.maps[3], i), mut heights, x)
+                x += 8
+            }
+        }
+        for x in 0..sx {
+            low = std.num.min(low, heights[x])
+            high = std.num.max(high, heights[x])
+            let b = m.v6.biome[(z + 16) * nx + x + 16]
+            stones[x] = if b == DESERT { w.v6.desert_stone } else { w.v6.stone }
+            seas[x] = if b == TUNDRA { w.v6.ice } else { w.v6.water }
+        }
+        if w.nodes.has(w.v6.ice, WALKABLE) { for g in 0..sx / 16 { frozen[g] = equal16(seas, g * 16, w.v6.ice).to_u16() } }
+        top = std.num.max(top, high)
+        if l.mudflow { for bits in mut m.v6.laid { bits = 0 } }
+        for y in m.lo.y..m.hi.y + 1 {
+            let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32())
+            let level = std.simd.i32x8.splat(y)
+            let i: u64 = 0
+            while i < sx {
+                let open = equal16(m.vol.ids, at + i, IGNORE)
+                if open != 0 {
+                    let rock: u32 = if y <= low { 0xffff } else if y > high { 0 } else {
+                        (std.simd.i32x8.load_slice(heights, i) >= level).bitmask() | (std.simd.i32x8.load_slice(heights, i + 8) >= level).bitmask() << 8
+                    }
+                    let stone = if y >= -32 { std.simd.u16x16.load_slice(stones, i) } else { std.simd.u16x16.splat(w.v6.stone) }
+                    let fill = if y > water { std.simd.u16x16.splat(AIR) } else if y >= 0 { std.simd.u16x16.load_slice(seas, i) } else { std.simd.u16x16.splat(w.v6.water) }
+                    let made = std.simd.u16x16.select(lanes(rock), stone, fill)
+                    if open == 0xffff {
+                        std.simd.u16x16.store_slice(made, mut m.vol.ids, at + i)
+                        if simple {
+                            let ice = if y >= 0 && y <= water { frozen[i / 16] } else { 0 }
+                            let row = (y - m.vol.min.y).to_u64()
+                            m.v6.laid[row] = m.v6.laid[row] | 2u32 << (i / 16).to_u32()
+                            m.note_ground((at + i) / 16, rock.to_u16() | ice)
+                        }
+                    } else { std.simd.u16x16.store_slice(std.simd.u16x16.select(lanes(open), made, std.simd.u16x16.load_slice(m.vol.ids, at + i)), mut m.vol.ids, at + i) }
+                }
+                i += 16
+            }
+        }
+        if l.mudflow { m.survey_slice(w, z + 16) }
+    }
+    top
+}
+
+/// Finds the biome of each column of the box.
+@overflow(wrap)
+priv fn Maker.choose_v6_biomes(mut m: Maker, w: World, l: V6Land) {
+    let nx = m.vol.nx.to_u64()
+    let nz = m.vol.nz.to_u64()
+    let n = nx * nz
+    if m.v6.biome.len() != n {
+        m.v6.biome = Vec.filled(n, NORMAL)
+        m.v6.warmth = Vec.filled(n, 0.0)
+        m.v6.humidity = Vec.filled(n, 0.0)
+        m.v6.surface = Vec.filled(nx, 0)
+    }
+    let x0 = m.vol.min.x
+    let z0 = m.vol.min.z
+    map2(l.biome, w.seed, nx, nz, x0.to_f32() + 0.6 * l.biome.sx, z0.to_f32() + 0.2 * l.biome.sy, [], mut m.scratch, mut m.v6.warmth)
+    map2(l.humidity, w.seed, nx, nz, x0.to_f32(), z0.to_f32(), [], mut m.scratch, mut m.v6.humidity)
+    for z in 0..nz { for x in 0..nx {
+        let i = z * nx + x
+        m.v6.biome[i] = l.biome_at(m.v6.warmth[i], m.v6.humidity[i], x0 + x.to_i32(), z0 + z.to_i32(), w.seed)
+    } }
+}
+
+/// Noise without any smoothing, for ragged borders.
+@inline
+@overflow(wrap)
+priv fn v6_grain(x: i32, z: i32, seed: i32) -> f32 { hash_value(1619 * x.cast_unsigned() + 31337 * z.cast_unsigned() + 1013 * seed.cast_unsigned()) }
+
+@inline
+priv fn V6Land.biome_at(l: V6Land, warmth: f32, humidity: f32, x: i32, z: i32, seed: i32) -> u8 {
+    if l.snow {
+        // Borders move by no more than 1/40, which matters only close to them.
+        if warmth.abs() < 0.37 { return NORMAL }
+        let d = warmth.to_f64()
+        let h = humidity.to_f64()
+        let blend = if l.blend && (warmth.abs() < 0.43 || (humidity - 0.5).abs() < 0.03) { (v6_grain(x, z, seed) / 40.0).to_f64() } else { 0.0 }
+        if d > 0.4 + blend { return if h > 0.5 + blend { JUNGLE } else { DESERT } }
+        if d < -0.4 + blend { return if h > 0.5 + blend { TAIGA } else { TUNDRA } }
+        return NORMAL
+    }
+    if warmth > l.freq_desert { return DESERT }
+    if l.blend && warmth.to_f64() > l.freq_desert.to_f64() - 0.1 && v6_grain(x, z, seed).to_f64() + 1.0 > (l.freq_desert - warmth).to_f64() * 20.0 { return DESERT }
+    if l.jungles && humidity.to_f64() > 0.75 { JUNGLE } else { NORMAL }
+}
+
+/// The biome of a column of the chunk or of the 16 around it.
+@inline
+@overflow(wrap)
+fn Maker.v6_biome(m: Maker, x: i32, z: i32) -> u8 { m.v6.biome[((z - m.vol.min.z) * m.vol.nx + (x - m.vol.min.x)).to_u64()] }
+
+/// Whether the dungeons of this chunk are temples. The original looks up the biome in the first column of the box, but blends
+/// it as in the first column of the chunk.
+fn Maker.is_temple(m: Maker, l: V6Land, seed: i32) -> bool { l.biome_at(m.v6.warmth[0], m.v6.humidity[0], m.lo.x, m.lo.z, seed) == DESERT }
+
+/// Turns dirt that light reaches into grass or snow, in all columns of slice `slice` of the box. Needs what [[classify]] noted.
+@overflow(wrap)
+priv fn Maker.grow_grass(mut m: Maker, w: World, slice: u64) {
+    let z = slice.to_i32()
+    let nx = m.vol.nx.to_u64()
+    let deep = w.v7.water_level - 20
+    let see = std.simd.u8x16.splat(CLEAR | LIQUID)
+    let clear = std.simd.u8x16.splat(CLEAR)
+    for s in mut m.v6.surface { s = m.vol.min.y }
+    let left = nx
+    let left_in: [u32; 16] = [0xffff; 16]
+    let y = m.hi.y
+    while y >= m.vol.min.y && left > 0 {
+        y -= 1
+        // The steps before this one noted what each row has.
+        if m.vol.rows[(z * m.vol.ny + (y + 1 - m.vol.min.y)).to_u64()].id == AIR { continue }
+        let at = m.vol.index(m.vol.min.x, y + 1, m.vol.min.z + z)
+        for g in 0..nx / 16 {
+            if left_in[g] == 0 { continue }
+            let marks = std.simd.u8x16.load_slice(m.vol.mark, at + g * 16)
+            let shut = left_in[g] & (0xffff & ~((marks & see) == clear).bitmask() | equal16(m.vol.ids, at + g * 16, w.v6.ice))
+            left_in[g] = left_in[g] & ~shut
+            while shut != 0 {
+                m.v6.surface[g * 16 + shut.trailing_zeros().to_u64()] = y + 1
+                shut = shut & (shut - 1)
+                left -= 1
+            }
+        }
+    }
+    for x in 0..nx {
+        let y = m.v6.surface[x]
+        if y < deep { continue }
+        let i = m.vol.index(m.vol.min.x + x.to_i32(), y, m.vol.min.z + z)
+        let id = m.vol.ids[i]
+        let b = m.v6.biome[z.to_u64() * nx + x]
+        if b == TAIGA && id == w.v6.dirt { m.vol.grow(w.nodes, i, w.v6.snowy_dirt, 0) } else if b == TUNDRA {
+            if id == w.v6.dirt {
+                m.vol.grow(w.nodes, i, w.v6.snow_block, 0)
+                // In the lowest row this is a node at the top of the slice before, as in the original. The first slice
+                // has none before it: there the original writes to memory that is not its own.
+                if i >= nx { m.vol.grow(w.nodes, i - nx, w.v6.snowy_dirt, 0) }
+            } else if id == w.v6.stone && y < m.hi.y { m.vol.grow(w.nodes, i + nx, w.v6.snow_block, 0) }
+        } else if id == w.v6.dirt { m.vol.grow(w.nodes, i, w.v6.grass, 0) }
+    }
+}
+
+/// Replaces a node whose marks are there already, though not yet those of all others.
+priv fn Volume.grow(mut v: Volume, nodes: Nodes, i: u64, id: u16, param2: u8) {
+    v.put(i, id, param2)
+    v.remark(nodes, i)
+}
+
+/// The noise at a place moved by half its spread.
+priv fn NoiseParams.halfway(np: NoiseParams, x: f32, z: f32, seed: i32) -> f32 { np.at2(x + 0.5 * np.sx, z + 0.5 * np.sy, seed) }
+
+fn V6Land.spawn_level(l: V6Land, seed: i32, water_level: i32, x: f32, z: f32) -> i32 {
+    let ground = if l.flat { water_level.to_f32() } else { v6_level(l.terrain_base.halfway(x, z, seed), l.terrain_higher.halfway(x, z, seed), l.steepness.halfway(x, z, seed), l.height_select.halfway(x, z, seed)) }
+    // Mud adds about 4.
+    let y = to_short(ground + 4.0)
+    if y <= water_level || y > water_level + 16 { NO_SPAWN } else { y }
+}

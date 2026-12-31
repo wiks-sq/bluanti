@@ -1,0 +1,275 @@
+/// Caves of the generator v6: many small ones, and sometimes a large one with water or lava.
+namespace bluanti
+
+/// Decides where the caves of the chunk are. That depends on random numbers and on the ground's height, but on no nodes.
+@overflow(wrap)
+fn Maker.plan_v6_caves(mut m: Maker, w: World, l: V6Land) {
+    let words = m.vol.ids.len() / 16
+    if m.v6.small.len() != words {
+        m.v6.small = Vec.filled(words, 0)
+        m.v6.large = Vec.filled(words, 0)
+        m.v6.wet = Vec.filled(words, 0)
+    } else { for bits in mut m.v6.small { bits = 0 } }
+    if m.v6.wide {
+        for bits in mut m.v6.large { bits = 0 }
+        for bits in mut m.v6.wet { bits = 0 }
+    }
+    // The box reaches 16 nodes further up and down than the chunk.
+    let lava = m.hi.y + 16 < w.v7.water_level
+    m.v6.liquid = if lava { w.v6.cave_lava() } else { w.v6.cave_water() }
+    let amount = std.num.max(l.cave.at2(m.lo.x.to_f32(), m.lo.y.to_f32(), w.seed), 0.0)
+    let count = (amount * ((m.hi.x - m.lo.x + 1) * (m.hi.y - m.lo.y + 1) * 16).to_f32() / 50000.0).to_i32()
+    let large: i32 = 1
+    let r = Lcg.new(m.blockseed + 21343)
+    let r2 = Lcg.new(m.blockseed + 1032)
+    if r.range(1, 6) == 1 {
+        let most = r.range(0, 2)
+        large = r.range(0, most)
+    }
+    if m.v6_biome(m.lo.x, m.lo.z) == DESERT {
+        count = count / 3
+        large = large / 3
+    }
+    m.v6.wide = large > 0
+    let leaps = Leaps.new()
+    for i in 0..count + large { r = m.plan_v6_cave(w, r, mut r2, leaps, i >= count) }
+    m.v6.cave_notes = m.vol.notes.len()
+}
+
+@overflow(wrap)
+priv fn Maker.plan_v6_cave(mut m: Maker, w: World, start: Lcg, mut r2: Lcg, leaps: Leaps, large: bool) -> Lcg {
+    let c = Walk { r: start, large, flooded: false, liquid: AIR }
+    c.min_wide = 2
+    c.max_wide = c.r.range(2, 6)
+    let turn_every = c.r.range(1, 14)
+    let points: i32 = 0
+    if large {
+        c.max_part = c.r.range(2, 4)
+        let most = c.r.range(15, 30)
+        points = c.r.range(5, most)
+        c.min_wide = 5
+        let widest = c.r.range(8, 24)
+        c.max_wide = c.r.range(7, widest)
+    } else {
+        c.max_part = c.r.range(2, 9)
+        let most = c.r.range(15, 30)
+        points = c.r.range(10, most)
+    }
+    c.flat = c.r.range(0, 1) == 0
+    let more = std.num.max(16 - c.max_wide / 2 - 10, 1)
+    c.ax = m.hi.x - m.lo.x + 1 + more * 2
+    c.ay = m.hi.y - m.lo.y + 1
+    c.az = m.hi.z - m.lo.z + 1 + more * 2
+    c.of = Pos.at(m.lo.x - more, m.lo.y, m.lo.z - more)
+    // The original keeps this in 16 bits.
+    c.y_max = limit((m.top - c.of.y + c.max_wide / 2 + 7) << 16 >> 16, 0, c.ay - 1)
+    let water = w.v7.water_level
+    if large {
+        let lowest: i32 = 0
+        if m.lo.y < water && m.hi.y > water {
+            lowest = water - c.max_wide / 3 - c.of.y
+            c.y_max = water + c.max_wide / 3 - c.of.y
+        }
+        c.y_min = limit(c.r.range(lowest, lowest + c.max_wide), 0, c.y_max)
+    }
+    let from = limit(c.y_min, 0, c.ay - 1)
+    let to = limit(c.y_max, from, c.ay - 1)
+    c.pz = (c.r.next() % c.az.cast_unsigned()).to_f32() + 0.5
+    c.py = c.r.range(from, to).to_f32() + 0.5
+    c.px = (c.r.next() % c.ax.cast_unsigned()).to_f32() + 0.5
+    m.vol.notes.push(Note { kind: if large { NOTE_LARGE_CAVE_BEGIN } else { NOTE_CAVE_BEGIN }, at: c.place() })
+    for j in 0..points { m.plan_v6_tunnel(w, mut c, mut r2, leaps, j % turn_every == 0) }
+    m.vol.notes.push(Note { kind: if large { NOTE_LARGE_CAVE_END } else { NOTE_CAVE_END }, at: c.place() })
+    c.r
+}
+
+@overflow(wrap)
+priv fn Maker.plan_v6_tunnel(mut m: Maker, w: World, mut c: Walk, mut r2: Lcg, leaps: Leaps, turn: bool) {
+    if turn && !c.large {
+        c.dz = c.centered(20, 10.0) / 10.0
+        c.dy = c.centered(20, 10.0) / 30.0
+        c.dx = c.centered(20, 10.0) / 10.0
+        let k = c.r.range(0, 10).to_f32() / 10.0
+        c.dz = c.dz * k
+        c.dy = c.dy * k
+        c.dx = c.dx * k
+    }
+    c.wide = c.r.range(c.min_wide, c.max_wide)
+    let span = c.wide * c.max_part
+    let tall = if c.large { span / 2 } else { c.r.range(1, span) }
+    let vz = c.centered(span, span.to_f32() / 2.0)
+    let vy = c.centered(tall, tall.to_f32() / 2.0)
+    let vx = c.centered(span, span.to_f32() / 2.0)
+    if !c.large && c.r.range(0, 12) == 0 {
+        // Goes down more steeply.
+        vz = c.centered(span, span.to_f32() / 2.0)
+        vy = c.centered(tall * 2, tall.to_f32())
+        vx = c.centered(span, span.to_f32() / 2.0)
+    }
+    let p1 = Pos.at(c.px.to_i32() + c.of.x + c.wide / 2, c.py.to_i32() + c.of.y + c.wide / 2, c.pz.to_i32() + c.of.z + c.wide / 2)
+    let p2 = p1.plus(Pos.at(vx.to_i32(), vy.to_i32(), vz.to_i32()))
+    // Tunnels in the air change nothing, but draw the same numbers.
+    let idle = m.above_ground(w, p1) && m.above_ground(w, p2)
+    let rx = c.px + (vx + c.dx)
+    let ry = c.py + (vy + c.dy)
+    let rz = c.pz + (vz + c.dz)
+    if rx < 0.0 { rx = 0.0 } else if rx >= c.ax.to_f32() { rx = (c.ax - 1).to_f32() }
+    if ry < c.y_min.to_f32() { ry = c.y_min.to_f32() } else if ry >= c.y_max.to_f32() { ry = (c.y_max - 1).to_f32() }
+    if rz < 0.0 { rz = 0.0 } else if rz >= c.az.to_f32() { rz = (c.az - 1).to_f32() }
+    let sx = rx - c.px
+    let sy = ry - c.py
+    let sz = rz - c.pz
+    let long = (sx * sx + sy * sy + sz * sz).sqrt()
+    if long < 0.05 { long = 1.0 }
+    let rough = r2.range(1, 2) == 1
+    let f: f32 = 0.0
+    while f < 1.0 {
+        m.plan_v6_step(w, mut c, leaps, [sx * f, sy * f, sz * f], rough, idle)
+        f += 1.0 / long
+    }
+    c.px = rx
+    c.py = ry
+    c.pz = rz
+}
+
+/// One ball of nodes on the way of a tunnel.
+@overflow(wrap)
+priv fn Maker.plan_v6_step(mut m: Maker, w: World, mut c: Walk, leaps: Leaps, ahead: [f32; 3], rough: bool, idle: bool) {
+    let fx = c.px + ahead[0]
+    let fy = c.py + ahead[1]
+    let fz = c.pz + ahead[2]
+    fx += 0.1 * c.r.range(-10, 10).to_f32()
+    fz += 0.1 * c.r.range(-10, 10).to_f32()
+    let at = Pos.at(fx.to_i32(), fy.to_i32(), fz.to_i32()).plus(c.of)
+    let water = w.v7.water_level
+    let rs = c.wide
+    let half = rs / 2
+    let d0 = -half
+    let d1 = d0 + rs
+    if rough {
+        d0 += c.r.range(-1, 1)
+        d1 += c.r.range(-1, 1)
+    }
+    let low = m.lo.y - 16
+    let high = m.hi.y + 16
+    let sea = low < water && high > water
+    let deep = high < water
+    // Where lava ends, for large caves far down.
+    let level = c.py.to_i32() + c.of.y - 2
+    // Whether another cave may take the liquid away again.
+    let thin = w.nodes.has(m.v6.liquid, GROUND)
+    let min = m.vol.min
+    for z0 in d0..=d1 {
+        let full = half - std.num.max(0, z0.abs() - rs / 7 - 1)
+        let x0 = -full - c.r.range(0, 1)
+        // The original draws a new number at every step to find out where the row ends. They only matter at the last ones.
+        let end = x0
+        if full > x0 {
+            c.r.skip(leaps, (full - x0).to_u64())
+            end = full
+        }
+        while end <= full - 1 + c.r.range(0, 1) { end += 1 }
+        let z = at.z + z0
+        if idle || end == x0 || z < min.z || z >= min.z + m.vol.nz { continue }
+        for y0 in -full..=full {
+            if c.flat && rs > 7 && y0.abs() >= rs / 3 { continue }
+            let y = at.y + y0
+            if y < min.y || y >= min.y + m.vol.ny { continue }
+            // The ball is narrower at the top and the bottom.
+            let reach = half - y0.abs() + rs / 7 + 1
+            let from = std.num.max(std.num.max(x0, -reach) + at.x, min.x)
+            let to = std.num.min(std.num.min(end - 1, reach) + at.x, min.x + m.vol.nx - 1)
+            if from > to { continue }
+            let i = m.vol.index(from, y, z)
+            if !c.large {
+                put_bits(mut m.v6.small, i, to - from + 1)
+                continue
+            }
+            put_bits(mut m.v6.large, i, to - from + 1)
+            if (sea && y <= water) || (deep && y < level) { put_bits(mut m.v6.wet, i, to - from + 1) } else if thin { drop_bits(mut m.v6.wet, i, to - from + 1) }
+        }
+    }
+}
+
+/// Sets the bits of `count` nodes from node `i` on.
+@inline
+@overflow(wrap)
+priv fn put_bits(mut words: [u16], i: u64, count: i32) {
+    let bits = ((1u64 << count.to_u64()) - 1) << i % 16
+    let k = i / 16
+    while bits != 0 {
+        words[k] = words[k] | (bits & 0xffff).to_u16()
+        bits = bits >> 16
+        k += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn drop_bits(mut words: [u16], i: u64, count: i32) {
+    let bits = ((1u64 << count.to_u64()) - 1) << i % 16
+    let k = i / 16
+    while bits != 0 {
+        words[k] = words[k] & ~(bits & 0xffff).to_u16()
+        bits = bits >> 16
+        k += 1
+    }
+}
+
+priv fn V6Nodes.cave_water(n: V6Nodes) -> u16 { if n.water == IGNORE { AIR } else { n.water } }
+priv fn V6Nodes.cave_lava(n: V6Nodes) -> u16 { if n.lava == IGNORE { AIR } else { n.lava } }
+
+/// Takes the nodes away where caves are.
+fn Maker.dig_v6_caves(mut m: Maker, w: World) {
+    m.dig_out(w, false)
+    if m.v6.wide { m.dig_out(w, true) }
+}
+
+@overflow(wrap)
+priv fn Maker.dig_out(mut m: Maker, w: World, large: bool) {
+    let bare = std.simd.u16x16.splat(AIR)
+    let filled = std.simd.u16x16.splat(m.v6.liquid)
+    let firm = w.nodes.has(m.v6.liquid, WALKABLE)
+    let none = std.simd.u8x16.splat(0)
+    let zero = std.simd.u16x16.splat(0)
+    let wide = m.vol.nx.to_u64() / 16
+    let y: u64 = 0
+    let z: u64 = 0
+    let row_end = wide
+    let part: u64 = 0
+    while part < m.v6.small.len() {
+        let dug = if large { std.simd.u16x16.load_slice(m.v6.large, part) } else { std.simd.u16x16.load_slice(m.v6.small, part) }
+        let any = 0xffff & ~(dug == zero).bitmask()
+        while any != 0 {
+            let k = part + any.trailing_zeros().to_u64()
+            any = any & (any - 1)
+            let ids = std.simd.u16x16.load_slice(m.vol.ids, k * 16)
+            // Large caves also forget the light in what is air already.
+            let left = if large { m.v6.large[k].to_u32() } else { m.v6.small[k].to_u32() & ~(ids == bare).bitmask() }
+            let gone: u32 = 0
+            while left != 0 {
+                let id = m.vol.ids[k * 16 + left.trailing_zeros().to_u64()]
+                let same = (ids == std.simd.u16x16.splat(id)).bitmask() & left
+                left = left & ~same
+                if w.nodes.has(id, GROUND) { gone = gone | same }
+            }
+            if gone == 0 { continue }
+            let there = byte_lanes(gone)
+            let wet = if large { gone & m.v6.wet[k].to_u32() } else { 0 }
+            std.simd.u16x16.store_slice(std.simd.u16x16.select(lanes(gone), std.simd.u16x16.select(lanes(wet), filled, bare), ids), mut m.vol.ids, k * 16)
+            std.simd.u8x16.store_slice(std.simd.u8x16.select(there, none, std.simd.u8x16.load_slice(m.vol.light, k * 16)), mut m.vol.light, k * 16)
+            std.simd.u8x16.store_slice(std.simd.u8x16.select(there, none, std.simd.u8x16.load_slice(m.vol.param2, k * 16)), mut m.vol.param2, k * 16)
+            if !m.v6.surveyed { continue }
+            while k >= row_end {
+                row_end += wide
+                y += 1
+                if y == m.vol.ny.to_u64() {
+                    y = 0
+                    z += 1
+                }
+            }
+            m.forget_mud(k, y, z, gone.to_u16(), if firm { wet.to_u16() } else { 0 })
+        }
+        part += 16
+    }
+}

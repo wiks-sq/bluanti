@@ -29,9 +29,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 export PATH="$HOME/.blood/bin:$PATH"
 cache="${BLUANTI_CACHE:-$HOME/.cache/luanti-ref}"
 worlds=(mtg-surface mtg-far mtg-deep dev-surface)
-# One world for each of the other generators, and v7 with floatlands.
-others=(flat v5 carpathian valleys fractal floatlands)
+# One world for each of the other generators, and v7 with floatlands. v6 has several: near the origin there are only grass
+# and taiga, hot ones have jungle and desert, cold ones tundra. The last one is made with a game that lacks many of its nodes.
+others=(flat v5 carpathian valleys fractal floatlands v6 v6-hot v6-cold v6-classic v6-flat v6-dev)
 seed=1234567
+# The image of the reference that can repeat its chunks.
+repeatable=parity2
 
 region() { # name -> game, first corner, last corner, settings
   game=$cache/minetest_game from="(-112,-112,-112)" to="(127,127,127)" plan=()
@@ -43,6 +46,12 @@ region() { # name -> game, first corner, last corner, settings
     flat) plan=(mg_name=flat mgflat_spflags=lakes,hills,caverns) ;;
     carpathian) plan=(mg_name=carpathian mgcarpathian_spflags=caverns,rivers mgcarpathian_river_width=0.2) from="(2048,-112,-3152)" to="(2207,127,-2993)" ;;
     v5 | valleys | fractal) plan=("mg_name=$1") ;;
+    v6) plan=(mg_name=v6) ;;
+    v6-hot) plan=(mg_name=v6) from="(48,-112,-992)" to="(287,127,-753)" ;;
+    v6-cold) plan=(mg_name=v6) from="(-432,-112,-2192)" to="(-193,127,-1953)" ;;
+    v6-classic) plan=(mg_name=v6 mgv6_spflags=nosnowbiomes) from="(1488,-112,-432)" to="(1727,127,-193)" ;;
+    v6-flat) plan=(mg_name=v6 mgv6_spflags=flat,nobiomeblend,nomudflow,notemples) from="(1488,-112,-432)" to="(1647,47,-273)" ;;
+    v6-dev) game=$cache/src/games/devtest plan=(mg_name=v6) from="(48,-32,-992)" to="(207,127,-833)" ;;
     floatlands) plan=(mgv7_spflags=mountains,ridges,floatlands,caverns mgv7_floatland_ymin=60 mgv7_floatland_ymax=420 mgv7_floatland_taper=90
       mgv7_floatland_density=0.1 mgv7_floatland_ywater=380) from="(-112,-32,-112)" to="(47,447,47)" ;;
   esac
@@ -64,7 +73,7 @@ reference() {
   [[ -d $cache/minetest_game ]] || git clone --depth 1 https://github.com/luanti-org/minetest_game "$cache/minetest_game"
   docker build -t luanti-ref:5.18.1 -f tools/reference/Dockerfile "$cache/src"
   local empty; empty=$(mktemp -d)
-  docker build -t luanti-ref:parity -f tools/reference/Dockerfile.parity "$empty"
+  docker build -t "luanti-ref:$repeatable" -f tools/reference/Dockerfile.parity "$empty"
   rmdir "$empty"
   LUANTI_REF=$cache ./tools/defs.sh reference
   regenerate
@@ -82,7 +91,7 @@ renew() { # world; the old one stays until the new one is complete
 }
 generate() { # world, folder
   region "$1"
-  LUANTI_TAG=parity ./tools/reference/generate.sh "$game" "$2" 1 "oracle_min=$from" "oracle_max=$to" "${plan[@]}"
+  LUANTI_TAG=$repeatable ./tools/reference/generate.sh "$game" "$2" 1 "oracle_min=$from" "oracle_max=$to" "${plan[@]}"
   python3 -I tools/export_world.py "$2/world"
 }
 
@@ -98,7 +107,7 @@ speed() { # worlds, or the four of v7
   [[ $# -gt 0 ]] || set -- "${worlds[@]}"
   for w in "$@"; do
     region "$w"
-    local k; for k in 1 2 3; do LUANTI_TAG=parity ./tools/reference/generate.sh "$game" "$tmp/$w-$k" 1 "oracle_min=$from" "oracle_max=$to" "${plan[@]}" >/dev/null; done
+    local k; for k in 1 2 3; do LUANTI_TAG=$repeatable ./tools/reference/generate.sh "$game" "$tmp/$w-$k" 1 "oracle_min=$from" "oracle_max=$to" "${plan[@]}" >/dev/null; done
     python3 -I - "$w" "$tmp" <<'PY'
 import re, sys
 world, folder = sys.argv[1:]
@@ -115,7 +124,7 @@ resave() { LUANTI_REF=$cache ./tools/resave.sh; }
 
 threads() {
   local w failed=0
-  for w in mtg-surface mtg-deep dev-surface; do echo "$w:"; ./bin/bluanti crowd "$cache/out/$w/world" "$seed" 6 3 8 || failed=1; done
+  for w in mtg-surface mtg-deep dev-surface v6-hot; do echo "$w:"; ./bin/bluanti crowd "$cache/out/$w/world" "$seed" 6 3 8 || failed=1; done
   return $failed
 }
 explore() { LUANTI_REF=$cache ./tools/explore.sh "${@:-20}"; }

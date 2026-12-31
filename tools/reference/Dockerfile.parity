@@ -1,5 +1,6 @@
-# Luanti with two additions: schematics are repeatable (their odds come from a global generator that is
+# Luanti with two additions: schematics and the trees of v6 are repeatable (their odds come from a global generator that is
 # seeded with the time), and the time each chunk spends in the C++ generator goes to the standard error output.
+# When this changes, so must the image's tag in ./dev: otherwise an older image would be taken for the new one.
 FROM luanti-ref:5.18.1
 RUN python3 - <<'PY'
 p = "/luanti/src/mapgen/mg_decoration.cpp"
@@ -9,6 +10,17 @@ assert s.count(old) == 1
 s = s.replace(old, old.replace("{\n\tfor", "{\n\tmysrand(blockseed);\n\tfor", 1))
 s = s.replace('#include "mg_decoration.h"', '#include "mg_decoration.h"\n#include "util/numeric.h"', 1)
 open(p, "w").write(s)
+p = "/luanti/src/mapgen/mapgen_v6.cpp"
+s = open(p).read()
+old = "\tPseudoRandom grassrandom(blockseed + 53);\n"
+assert s.count(old) == 1
+open(p, "w").write(s.replace(old, "\tmysrand(blockseed);\n" + old))
+# Other threads draw from this generator too. With one for each thread they cannot take numbers in between.
+p = "/luanti/src/util/numeric.cpp"
+s = open(p).read()
+old = "static PcgRandom g_pcgrand;"
+assert s.count(old) == 1
+open(p, "w").write(s.replace(old, "static thread_local PcgRandom g_pcgrand;"))
 p = "/luanti/src/emerge.cpp"
 s = open(p).read()
 old = "m_mapgen->makeChunk(&bmdata);"
