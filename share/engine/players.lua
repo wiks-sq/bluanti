@@ -391,7 +391,7 @@ function E.set_player_hp(s, hp, kind, t, more, from_client)
 	change = min(change < 0 and math.ceil(change) or floor(change), 65535)
 	hp = min(max(0, min(s.hp + change, 65535)), s.props.hp_max)
 	if hp < s.hp and (s.armor.immortal or 0) ~= 0 then hp = s.hp end
-	if (hp == 0) ~= (s.hp == 0) then s.changed.properties = true end
+	if (hp == 0) ~= (s.hp == 0) then s.changed.properties, s.looks_new = true, true end
 	if hp == s.hp then
 		if from_client then send_hp(s, true) end
 		return
@@ -508,7 +508,10 @@ end
 function E.step_player(s, dtime)
 	if (s.armor.immortal or 0) == 0 then suffer(s, dtime) end
 	if s.gone then return end
-	if s.changed.properties then event(s, "properties_changed") end
+	if s.looks_new then
+		s.looks_new = false
+		event(s, "properties_changed")
+	end
 	local most = longest_lag()
 	for _, pool in ipairs({ s.dig_pool, s.move_pool }) do
 		limit_pool(pool, most)

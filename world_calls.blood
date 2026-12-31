@@ -143,7 +143,9 @@ pub fn bl_flow_box(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32
     if ids.len() != area.len() || ids.is_empty() { return }
     let w = std.hot.box_take<Live>(world)
     let vol = Volume { min: area.min, nx, ny, nz, ids: ids.to_vec(), light: [], param2: [], mark: Vec.filled(ids.len(), 0) }
-    flowing_in(w.world.nodes, mut vol, mut w.flowing)
+    let flows: Vec<Pos> = []
+    flowing_in(w.world.nodes, mut vol, mut flows)
+    for p in flows { w.wet(p) }
     std.hot.box_put<Live>(world, move w)
 }
 
@@ -265,7 +267,7 @@ pub fn bl_delete_block(world: u64, x: i32, y: i32, z: i32) -> i32 {
 pub fn bl_flow(world: u64, x: i32, y: i32, z: i32) {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
         let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
-            w.flowing.push(Pos.at(x, y, z))
+            w.wet(Pos.at(x, y, z))
             true
         })
     }

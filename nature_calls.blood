@@ -1,0 +1,184 @@
+/// What Lua calls for liquids and block modifiers. See `flow.blood` and `modifiers.blood`.
+namespace bluanti
+
+/// Tells what flowing needs to know about each kind of node, in the form of [[Fluid]].
+@c_fn("bl_fluids")
+pub fn bl_fluids(world: u64, data: [u8]) {
+    let w = std.hot.box_take<Live>(world)
+    for i in 0..std.num.min(data.len() / 8, 65536) {
+        let r = data[8 * i..8 * i + 8]
+        w.flow.rules[i] = Fluid { kind: r[0], range: r[1], viscosity: r[2], traits: r[3], flowing: r[4].to_u16() | r[5].to_u16() << 8, source: r[6].to_u16() | r[7].to_u16() << 8 }
+    }
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// Has liquids flow: with `begin` 1 those that wait, with 2 those of the chunk that was just generated, at most `most` steps.
+/// With `begin` 0 it goes on after a mod decided about a node, `stays` 1 to keep it. Returns 1 when a mod has to decide,
+/// with position, node, light and param2, and what the liquid makes of it in the mailbox, 0 when done.
+@c_fn("bl_flow_on")
+pub fn bl_flow_on(world: u64, begin: i32, most: u32, stays: i32) -> i32 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            if begin != 0 { w.flow_begin(begin == 2, most.to_u64()) } else { w.flow_answer(stays != 0) }
+            if w.flow_on() {
+                let .Some(a) = w.flow.asked else { return 0 }
+                let light = if w.world.nodes.optics[a.new.to_u64()] & CLEAR != 0 { a.light } else { 0u8 }
+                let out: Vec<u8> = []
+                for n in [a.at.x, a.at.y, a.at.z, a.old.to_i32(), a.light.to_i32(), a.param2.to_i32(), a.new.to_i32(), light.to_i32(), a.new_param2.to_i32()] { push_number(mut out, n.cast_unsigned().to_u64()) }
+                let _ = w.answer(out)
+                return 1
+            }
+            w.flow_end()
+            0
+        }) ?? 0
+    }
+}
+
+/// What the last round changed: how many nodes may have to fall and their places, and with `all` 1 the nodes that changed:
+/// position, node, light and param2 as they were. Everything is a 32-bit number.
+@c_fn("bl_flow_result")
+pub fn bl_flow_result(world: u64, all: i32) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let out: Vec<u8> = []
+            push_number(mut out, w.flow.falling.len())
+            for p in w.flow.falling { for n in [p.x, p.y, p.z] { push_number(mut out, n.cast_unsigned().to_u64()) } }
+            if all != 0 {
+                for a in w.flow.washed { for n in [a.at.x, a.at.y, a.at.z, a.id.to_i32(), a.light.to_i32(), a.param2.to_i32()] { push_number(mut out, n.cast_unsigned().to_u64()) } }
+            }
+            w.flow.washed.clear()
+            w.answer(out)
+        }) ?? 0
+    }
+}
+
+/// Gives up the oldest waiting nodes when there have been more and more for `seconds`.
+@c_fn("bl_flow_purge")
+pub fn bl_flow_purge(world: u64, seconds: u32, most: u32) {
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+            w.dry_up(now, seconds.to_u64() * 1_000_000_000, most.to_u64())
+            true
+        })
+    }
+}
+
+/// Adds an active block modifier. They are numbered from 0.
+@c_fn("bl_modifier")
+pub fn bl_modifier(world: u64, chance: u32, low: i32, high: i32, kinds: [u16], near: [u16], not_near: [u16]) {
+    let w = std.hot.box_take<Live>(world)
+    w.add_modifier(Modifier { chance: std.num.max(chance, 1), low, high, needs_near: kind_set(near), shuns_near: kind_set(not_near) }, kinds)
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// Starts a round of these modifiers.
+@c_fn("bl_modifiers_begin")
+pub fn bl_modifiers_begin(world: u64, due: [u32]) {
+    let w = std.hot.box_take<Live>(world)
+    w.begin_round(due)
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// The next node for a modifier, which is returned, with position, node, light, param2 and whether it is the first of its
+/// block in the mailbox. -1 at the end of the round, -2 when it ended because `until` (see `bl_nanoseconds`) has passed:
+/// then the mailbox has the number of blocks done and of all.
+@c_fn("bl_modifiers_next")
+pub fn bl_modifiers_next(world: u64, now: u32, until: f64) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.Clock.Live } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let late = false
+            let out: Vec<u8> = []
+            let .Some(a) = w.next_act(now, until.to_u64(), mut late) else {
+                if !late { return -1 }
+                let (done, all) = w.round_state()
+                push_number(mut out, done)
+                push_number(mut out, all)
+                let _ = w.answer(out)
+                return -2
+            }
+            for n in [a.at.x, a.at.y, a.at.z, a.id.to_i32(), a.light.to_i32(), a.param2.to_i32(), if a.new_block { 1 } else { 0 }] { push_number(mut out, n.cast_unsigned().to_u64()) }
+            let _ = w.answer(out)
+            a.modifier.to_i32()
+        }) ?? -1
+    }
+}
+
+/// A random whole number.
+@c_fn("bl_dice")
+pub fn bl_dice(world: u64, lo: i32, hi: i32) -> i32 { std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 { w.luck.range(lo, hi) }) ?? lo }
+
+/// Nanoseconds on a clock that never goes back.
+@c_fn("bl_nanoseconds")
+pub fn bl_nanoseconds() -> f64 { provide { std.sys.Clock.Live } { std.sys.Clock.now().to_f64() } }
+
+/// Leaves two numbers in the mailbox: the objects that are awake in a block, and all in it and the blocks around it.
+@c_fn("bl_count_objects")
+pub fn bl_count_objects(world: u64, x: i32, y: i32, z: i32) {
+    provide { std.Unsafe, LuaVm } {
+        let _ = std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let (here, around) = w.count_objects(Pos.at(x, y, z))
+            let out: Vec<u8> = []
+            push_number(mut out, here.to_u64())
+            push_number(mut out, around.to_u64())
+            w.answer(out)
+        })
+    }
+}
+
+/// Mods want to hear about this kind of node when a block wakes up that was last awake at `time` or before.
+@c_fn("bl_note_waking")
+pub fn bl_note_waking(world: u64, id: u16, time: u32) {
+    let w = std.hot.box_take<Live>(world)
+    w.mods.on_waking[id.to_u64()] = std.num.max(w.mods.on_waking[id.to_u64()], time.to_u64() + 1)
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// Leaves the places within a block that have a kind of node in the mailbox, as 16-bit numbers.
+@c_fn("bl_places_of")
+pub fn bl_places_of(world: u64, x: i32, y: i32, z: i32, id: u16) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let out: Vec<u8> = []
+            let slot = w.map.find(Pos.at(x, y, z))
+            if slot != NOWHERE {
+                for row in 0..BLOCK / 16 {
+                    let hits = equal16(w.map.blocks[slot.to_u64()].ids, 16 * row, id)
+                    while hits != 0 {
+                        push_half(mut out, (16 * row).to_u32() + hits.trailing_zeros())
+                        hits = hits & (hits - 1)
+                    }
+                }
+            }
+            w.answer(out)
+        }) ?? 0
+    }
+}
+
+/// The number of a kind of node by its name. With `make` 1 one that no mod defines gets a number. [[IGNORE]] when there is
+/// none.
+@c_fn("bl_node_id")
+pub fn bl_node_id(world: u64, name: [u8], make: i32) -> i32 {
+    std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        let known = std.text.from_utf8_lossy(name)
+        if make != 0 && !w.world.nodes.ids.contains(known) { let _ = w.world.nodes.define_unknown(known) }
+        w.world.nodes.id(known).to_i32()
+    }) ?? IGNORE.to_i32()
+}
+
+/// Leaves the names of the nodes that no mod defines in the mailbox: number, length and text of each.
+@c_fn("bl_undefined_nodes")
+pub fn bl_undefined_nodes(world: u64) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let out: Vec<u8> = []
+            for id in w.world.nodes.undefined {
+                let name = std.bytes.of_str(w.world.nodes.names[id.to_u64()])
+                push_number(mut out, id.to_u64())
+                push_number(mut out, name.len())
+                out.push_bytes(name)
+            }
+            w.answer(out)
+        }) ?? 0
+    }
+}

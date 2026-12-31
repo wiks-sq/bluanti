@@ -390,30 +390,50 @@ local function node(def)
 	flag(bool(def, "post_effect_color_shaded", false))
 end
 
-local function all_nodes()
+local function nothing() end
+-- Nodes that no mod defines but modifiers or old blocks name, by number.
+local function undefined_nodes()
+	local out, count = {}, 0
+	local data = E.world_handle and E.answer(E.bl_undefined_nodes(E.world_handle)) or ""
+	local at = 1
+	while at <= #data do
+		local a, b, _, _, c, d = data:byte(at, at + 5)
+		local size = c + d * 256
+		out[a + b * 256] = { name = data:sub(at + 8, at + 7 + size), groups = { dig_immediate = 2 }, on_rightclick = nothing }
+		count, at = count + 1, at + 8 + size
+	end
+	return out, count
+end
+
+local function all_nodes(undefined)
 	local n = 0
 	for id = 0, 65535 do
 		local name = E.node_names[id]
 		local d = name and (id < 125 or id > 127) and E.item_defs[E.item_ids[name] or -1]
-		if d then
+		local def = d and d.def or undefined[id]
+		if def then
 			u16(id)
-			text(W.aside(node, d.def))
+			text(W.aside(node, def))
 			n = n + 1
 		end
 	end
 	return n
 end
-local function nodes()
+local function nodes(undefined)
 	local n
-	local list = W.aside(function() n = all_nodes() end)
+	local list = W.aside(function() n = all_nodes(undefined) end)
 	u8(1)
 	u16(n)
 	W.long(list)
 end
 
--- Both definitions, compressed. They stay the same while the server runs.
-local ready
+-- Both definitions, compressed. They stay the same while the server runs, except when old blocks bring unknown nodes.
+local ready, known
 function E.definitions()
-	ready = ready or { items = core.compress(W.aside(items), "zstd"), nodes = core.compress(W.aside(nodes), "zstd") }
+	local undefined, count = undefined_nodes()
+	if count ~= known then
+		ready = { items = ready and ready.items or core.compress(W.aside(items), "zstd"), nodes = core.compress(W.aside(nodes, undefined), "zstd") }
+		known = count
+	end
 	return ready
 end

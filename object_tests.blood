@@ -58,14 +58,14 @@ test "an object falls onto the ground and stays there" {
 test "blocks wake up near players and fall asleep behind them" {
     let a = Active {}
     a.force(Pos.at(100, 0, 0), true)
-    a.update([Pos {}], 1)
+    a.update([Pos {}], 1, [])
     // Luanti's distances are cut to whole numbers, so corners count too.
     assert a.list.len() == 28 && a.woken.len() == 28 && a.slept.is_empty()
     assert a.has(Pos.at(1, 1, 1)) && a.has(Pos.at(100, 0, 0)) && !a.has(Pos.at(2, 0, 0))
-    a.update([Pos.at(1, 0, 0)], 1)
+    a.update([Pos.at(1, 0, 0)], 1, [])
     assert a.woken.len() == 9 && a.slept.len() == 9
     a.force(Pos.at(100, 0, 0), false)
-    a.update([], 1)
+    a.update([], 1, [])
     assert a.list.is_empty() && a.slept.len() == 28
 }
 

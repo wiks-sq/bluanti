@@ -30,6 +30,8 @@ pub struct Nodes {
     pub optics: Vec<u8>
     pub names: Vec<str>
     pub ids: Map<str, u16>
+    /// Nodes that no mod defines, but old blocks or mods name.
+    pub undefined: Vec<u16> = []
 }
 
 pub fn Nodes.new() -> Nodes {
@@ -65,6 +67,7 @@ pub fn Nodes.define_unknown(mut n: Nodes, name: str) -> bool {
     for id in 128..65535u16 {
         if n.names[id.to_u64()] == "" {
             n.define(name, id, WALKABLE | GROUND, 0, .None)
+            n.undefined.push(id)
             return true
         }
     }

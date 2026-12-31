@@ -4,7 +4,7 @@
 Both files come from client.py. Messages are taken apart, and every difference is named. What has to differ, like times and
 random numbers, is left out by name in `VARIES`. Exit code 1 when anything else differs.
 """
-import json, struct, sys
+import json, re, struct, sys
 from compression import zstd
 
 
@@ -191,14 +191,14 @@ READERS = {
     0x03: lambda r: {"position": r.take("3f"), "seed": r.take("Q"), "step": round(r.take("f"), 5), "ways": r.take("I")},
     0x27: lambda r: lists(r.long()),
     0x29: lambda r: {"time": r.take("H"), "speed": r.take("f")},
-    0x2f: lambda r: {"head": r.take("BB"), "sender": r.wide(), "text": r.wide(), "clock": r.take("Q")},
+    0x2f: lambda r: {"head": r.take("BB"), "sender": r.wide(), "text": re.sub(r"max lag: [\d.e-]+s", "max lag: *", r.wide()), "clock": r.take("Q")},
     0x34: lambda r: {"position": r.take("3f"), "look": r.take("2f")},
     0x3a: node_definitions, 0x3c: media, 0x3d: item_definitions,
     0x41: lambda r: sorted(r.text() for _ in range(r.take("H"))),
     0x43: lambda r: {"name": r.text(), "kept": r.take("B"), "size": r.take("H"), "lists": lists(r.rest())},
     0x44: lambda r: {"form": r.long().decode("latin1"), "name": r.text()},
 }
-# Different from run to run also with the same server.
+# Different from run to run also with the same server. So is the "max lag" in the server's status, which `READERS` blanks.
 VARIES = {(0x29, "time"), (0x2f, "clock"), (0x34, "position"), (0x34, "look")}
 
 
@@ -252,6 +252,15 @@ def compare_blocks(a, b):
     return len(bad)
 
 
+def number_undefined(a, b):
+    """Nodes that no mod defines have numbers in the order of a C++ hash table in Luanti. Only which numbers they are has
+    to agree, so both sides get them in order of their names."""
+    for side in (a, b):
+        names = sorted(k for k, v in side.items() if isinstance(v, dict) and v["groups"] == {"dig_immediate": 2} and not v["param_types"][0] and v["id"] > 127)
+        ids = sorted(side[k]["id"] for k in names)
+        for k, i in zip(names, ids): side[k]["id"] = i
+
+
 def main():
     a, b = load(sys.argv[1]), load(sys.argv[2])
     failed = 0
@@ -264,7 +273,9 @@ def main():
         if cmd in (0x60, 0x31, 0x32): continue
         if len(left) != len(right): print(f"{name}: {len(left)} messages, here {len(right)}")
         for i, ((lane, x), (own_lane, y)) in enumerate(zip(left, right)):
-            found = list(differences(understand(cmd, x), understand(cmd, y)))
+            u, v = understand(cmd, x), understand(cmd, y)
+            if cmd == 0x3a: number_undefined(u, v)
+            found = list(differences(u, v))
             if lane != own_lane: found.append(f"lane {lane} is here {own_lane}")
             if found:
                 failed += 1

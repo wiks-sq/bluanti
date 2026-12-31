@@ -124,6 +124,7 @@ events[1] = function(dtime)
 	E.send_blocks(dtime)
 	E.tell_time(dtime)
 	E.step_world(dtime, step_mods)
+	E.step_liquids(dtime)
 	E.send_objects()
 	E.send_particles()
 	E.tell_edits()
@@ -138,6 +139,7 @@ events[2] = function()
 	return E.save_world(true) and 0 or 1
 end
 events[3] = function()
+	E.flow_chunk()
 	E.chunk_made()
 	return 0
 end

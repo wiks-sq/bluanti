@@ -21,6 +21,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `relight.blood` | Light after changes, ported from `voxelalgorithms.cpp` |
 | `bodies.blood`, `shapes.blood`, `collide.blood` | Where objects are and how they move, boxes of nodes, collisions from `collision.cpp` |
 | `active.blood`, `object_calls.blood` | Awake blocks, node timers, objects saved in blocks; what Lua calls for all of these |
+| `flow.blood`, `modifiers.blood`, `nature_calls.blood` | Liquids; active and loading block modifiers; what Lua calls for them |
 | `ray.blood`, `path.blood`, `seek_calls.blood` | Raycasts, ways to walk, and what Lua calls for them and for node boxes |
 | `tree.blood`, `build_calls.blood` | L-system trees; schematics, trees, ores, decorations and climate for Lua |
 | `block.blood`, `wire.blood`, `storage.blood` | One block and its disk and network formats, big-endian reading and writing, `map.sqlite` |
@@ -37,11 +38,13 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `share/engine/clients.lua`, `wire.lua`, `wire_defs.lua`, `media.lua` | Joining and leaving; writing messages, definitions and files for clients |
 | `share/engine/players.lua`, `player_calls.lua`, `objects_wire.lua`, `viewers.lua` | Players, their methods, objects and blocks they see |
 | `share/engine/interact.lua`, `inventory_actions.lua`, `effects.lua`, `client_info.lua` | What clients do: dig, place, move items, forms; sounds, particles, mod channels |
+| `share/engine/nature.lua` | The Lua side of liquids and block modifiers |
 | `share/engine/database.lua` | Players, accounts and mod storage on disk |
 | `share/builtin/` | Luanti's own Lua code, unchanged. Never edit it |
 | `parity.blood`, `speed.blood`, `main.blood` | Comparison, timing, command line |
 | `tools/wire/` | A client that records what a server sends, and the comparison of two recordings (`./dev wire`) |
-| `tools/reference/` | The real Luanti in Docker, and the mod that dumps its definitions |
+| `tools/reference/` | The real Luanti in Docker, the mod that dumps its definitions, and the games `probe` and `nature` that run in both servers |
+| `vendor/`, `tools/bsqlite.patch` | LuaJIT and Blood's SQLite package, both made by `./dev setup`; the change to the latter |
 
 ## Lua notes
 

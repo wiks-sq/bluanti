@@ -183,6 +183,7 @@ local new_object
 function E.new_object(...) return new_object(...) end
 function E.object_by_id(id) return objects[id] end
 function new_object(x, y, z, name, guid)
+	E.objects_added = true
 	local id = free_id()
 	if not id then return E.log(1, "no free id available for an object") end
 	if not (x >= -LIMIT and x <= LIMIT and y >= -LIMIT and y <= LIMIT and z >= -LIMIT and z <= LIMIT) then
@@ -839,7 +840,7 @@ function methods.set_properties(o, t)
 	if not s then return end
 	E.read_properties(s, s.props, t)
 	E.apply_properties(view.bodies[s.id], s.props)
-	s.changed.properties = true
+	s.changed.properties, s.looks_new = true, true
 end
 function methods.get_properties(o)
 	local s = get(o, "get_properties")
@@ -861,7 +862,7 @@ function methods.set_nametag_attributes(o, t)
 	end
 	p.nametag = E.get_text(t, "text") or p.nametag
 	E.check_property_lengths(p)
-	s.changed.properties = true
+	s.changed.properties, s.looks_new = true, true
 end
 function methods.get_nametag_attributes(o)
 	local s = get(o, "get_nametag_attributes")

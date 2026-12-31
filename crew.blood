@@ -281,7 +281,8 @@ priv fn Live.put_down(mut w: Live, mut crew: Crew, i: u64) -> bool needs { std.s
     w.take_over(mut maker, lo)
     crew.spare.push(std.mem.replace(mut w.makers[0], maker))
     let _ = crew.plan.try_remove(i)
-    for p in w.makers[0].flowing { w.flowing.push(p) }
+    let flows = std.mem.take(mut w.makers[0].flowing)
+    w.wet_fresh(flows)
     true
 }
 
@@ -421,7 +422,7 @@ priv fn toil_with_scripts(who: u64, world: World, outfit: Outfit, jobs: std.sync
             let _ = lua.event(3, 0.0, 0.0, [])?
             let w = std.hot.box_take<Live>(live)
             let made = w.makers.try_pop()
-            let flows = std.mem.take(mut w.flowing)
+            let flows = w.flow.waiting.take()
             std.hot.box_put<Live>(live, move w)
             let .Some(maker) = made else { fail LuaError { text: "a script lost its chunk" } }
             for p in flows { maker.flowing.push(p) }

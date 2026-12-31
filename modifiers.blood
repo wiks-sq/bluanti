@@ -1,0 +1,292 @@
+/// What mods want to happen to some kinds of nodes from time to time (active block modifiers), or when a block wakes up
+/// (loading block modifiers). Ported from `server/blockmodifier.cpp`.
+///
+/// Luanti rolls a die for every node a modifier could act on. Here each modifier draws how many of those nodes it leaves
+/// out until the next one. The odds are the same, and most blocks are done after comparing two numbers.
+namespace bluanti
+
+pub struct Modifier {
+    /// One in so many nodes.
+    pub chance: u32
+    pub low: i32
+    pub high: i32
+    /// Kinds of nodes of which one has to be next to the node, or none may be: a bit for each. Empty when it does not matter.
+    pub needs_near: Vec<u64>
+    pub shuns_near: Vec<u64>
+    /// How many nodes to leave out until it acts again.
+    priv skip: u64 = 0
+    /// Its turn in this round, or [[RESTS]].
+    priv turn: u32 = RESTS
+}
+
+pub struct Modifiers {
+    pub all: Vec<Modifier> = []
+    /// For each kind of node where its modifiers are in `lists`, plus 1.
+    priv list_of: Vec<u32> = Vec.filled(65536, 0)
+    priv lists: Vec<Vec<u32>> = []
+    /// For each kind of node: game time up to which blocks that were awake last have something to do on waking up, plus 1.
+    pub on_waking: Vec<u64> = Vec.filled(65536, 0)
+
+    /// The blocks of this round, in random order, and how far it has come.
+    priv places: Vec<Pos> = []
+    priv next: u64 = 0
+    /// The node that is looked at, and which of its modifiers is next. `slot` is [[NOWHERE]] between blocks.
+    priv slot: u32 = NOWHERE
+    priv at: u64 = 0
+    priv which: u64 = 0
+    priv id: u16 = 0
+    /// The kinds of nodes in the block that have modifiers now, as of the block's `edition`.
+    priv acting: Vec<u16> = []
+    priv edition: u32 = 0
+    /// How many nodes each modifier could act on, and which ones have any.
+    priv sums: Vec<u64> = []
+    priv present: Vec<u32> = []
+}
+
+/// A node for a mod to act on. `new_block` when it is the first in its block.
+@derive(Copy)
+pub struct Act { pub at: Pos, pub id: u16, pub light: u8, pub param2: u8, pub modifier: u32, pub new_block: bool }
+
+priv const RESTS: u32 = 0xffff_ffff
+
+/// A bit for each of the kinds.
+pub fn kind_set(kinds: [u16]) -> Vec<u64> {
+    if kinds.is_empty() { return [] }
+    let set: Vec<u64> = Vec.filled(1024, 0)
+    for k in kinds { set[(k >> 6).to_u64()] = set[(k >> 6).to_u64()] | 1u64 << (k & 63).to_u64() }
+    set
+}
+@inline
+priv fn in_set(set: [u64], kind: u16) -> bool { set[(kind >> 6).to_u64()] >> (kind & 63).to_u64() & 1 != 0 }
+
+/// How many nodes a modifier leaves out before it acts.
+@overflow(wrap)
+fn Pcg.gap(mut dice: Pcg, chance: u32) -> u64 {
+    if chance <= 1 { return 0 }
+    // Above 0, so that the logarithm exists.
+    let u = (dice.next().to_f64() + 1.0) / 4294967296.0
+    (std.f64.ln(u) / std.f64.ln(1.0 - 1.0 / chance.to_f64())).to_u64()
+}
+
+priv fn Pcg.shuffle<T>(mut dice: Pcg, mut list: Vec<T>) { for i in 1..list.len() { list.swap(i, dice.below((i + 1).to_u32()).to_u64()) } }
+
+/// Adds a modifier for the nodes `kinds`. The first has number 0.
+pub fn Live.add_modifier(mut w: Live, move m: Modifier, kinds: [u16]) {
+    let number = w.mods.all.len().to_u32()
+    m.skip = w.luck.gap(m.chance)
+    w.mods.all.push(m)
+    w.mods.sums.push(0)
+    for k in kinds {
+        if w.mods.list_of[k.to_u64()] == 0 {
+            w.mods.lists.push([])
+            w.mods.list_of[k.to_u64()] = w.mods.lists.len().to_u32()
+        }
+        let at = (w.mods.list_of[k.to_u64()] - 1).to_u64()
+        if !w.mods.lists[at].contains(number) { w.mods.lists[at].push(number) }
+    }
+}
+
+/// Starts a round of the modifiers `due` over all awake blocks near players.
+pub fn Live.begin_round(mut w: Live, due: [u32]) {
+    for i in 0..w.mods.all.len() { w.mods.all[i].turn = RESTS }
+    // In random order, so that none is always the first to change a node.
+    let order: Vec<u32> = []
+    for d in due { if d.to_u64() < w.mods.all.len() { order.push(d) } }
+    w.luck.shuffle(mut order)
+    for i in 0..order.len() { w.mods.all[order[i].to_u64()].turn = i.to_u32() }
+    for i in 0..w.mods.lists.len() {
+        let list = std.mem.take(mut w.mods.lists[i])
+        let all: view Vec<Modifier> = w.mods.all
+        std.Vec.sort_by_key(mut list, { m => all[m.to_u64()].turn })
+        w.mods.lists[i] = list
+    }
+    w.mods.places = w.active.near.clone()
+    w.luck.shuffle(mut w.mods.places)
+    w.mods.next = 0
+    w.mods.slot = NOWHERE
+}
+
+/// How many blocks the round has come to, out of how many.
+pub fn Live.round_state(w: Live) -> (u64, u64) { (w.mods.next, w.mods.places.len()) }
+
+/// The next node to act on. `late` when the round ended because it took until after `until`.
+pub fn Live.next_act(mut w: Live, now: u32, until: u64, mut late: bool) -> Option<Act> needs { std.sys.Clock } {
+    loop {
+        if w.mods.slot != NOWHERE {
+            if w.next_in_block() is .Some(act) { return .Some(act) }
+            w.mods.slot = NOWHERE
+            if std.sys.Clock.now() > until {
+                late = true
+                return .None
+            }
+        }
+        if w.mods.next == w.mods.places.len() { return .None }
+        let p = w.mods.places[w.mods.next]
+        w.mods.next += 1
+        let slot = w.map.find(p)
+        if slot == NOWHERE { continue }
+        w.map.blocks[slot.to_u64()].stamp = now
+        if w.anything_due(p, slot) {
+            w.mods.slot = slot
+            w.mods.at = 0
+            w.mods.which = 0
+        }
+    }
+}
+
+/// Whether some modifier acts in this block. If not, its nodes count as left out.
+@overflow(wrap)
+priv fn Live.anything_due(mut w: Live, p: Pos, slot: u32) -> bool {
+    let s = slot.to_u64()
+    w.map.blocks[s].count_kinds()
+    w.mods.present.clear()
+    for t in w.map.blocks[s].kinds {
+        let at = w.mods.list_of[t.id.to_u64()]
+        if at == 0 { continue }
+        for m in w.mods.lists[(at - 1).to_u64()] {
+            if w.mods.all[m.to_u64()].turn == RESTS { break }
+            if w.mods.sums[m.to_u64()] == 0 { w.mods.present.push(m) }
+            w.mods.sums[m.to_u64()] += t.count.to_u64()
+        }
+    }
+    let any = false
+    for m in w.mods.present {
+        let a: view Modifier = w.mods.all[m.to_u64()]
+        if a.low > p.y * 16 + 15 || a.high < p.y * 16 { w.mods.sums[m.to_u64()] = 0 } else if a.low > p.y * 16 || a.high < p.y * 16 + 15 || a.skip < w.mods.sums[m.to_u64()] { any = true }
+    }
+    for m in w.mods.present {
+        if !any { w.mods.all[m.to_u64()].skip -= w.mods.sums[m.to_u64()] }
+        w.mods.sums[m.to_u64()] = 0
+    }
+    if any {
+        w.mods.edition = w.map.blocks[s].edition
+        w.find_acting(s)
+    }
+    any
+}
+
+priv fn Live.find_acting(mut w: Live, s: u64) {
+    w.mods.acting.clear()
+    for t in w.map.blocks[s].kinds {
+        let at = w.mods.list_of[t.id.to_u64()]
+        if at != 0 && w.mods.all[w.mods.lists[(at - 1).to_u64()][0].to_u64()].turn != RESTS { w.mods.acting.push(t.id) }
+    }
+}
+
+/// Goes on in the current block, node by node where something may happen. A mod may have changed anything since the last
+/// call.
+@overflow(wrap)
+priv fn Live.next_in_block(mut w: Live) -> Option<Act> {
+    let p = w.mods.places[w.mods.next - 1]
+    // The block may be gone.
+    if w.map.find(p) != w.mods.slot { return .None }
+    let s = w.mods.slot.to_u64()
+    let first = w.mods.at == 0 && w.mods.which == 0
+    if w.mods.which > 0 && w.map.blocks[s].ids[w.mods.at] != w.mods.id {
+        w.mods.at += 1
+        w.mods.which = 0
+    }
+    if w.map.blocks[s].edition != w.mods.edition {
+        w.mods.edition = w.map.blocks[s].edition
+        w.map.blocks[s].count_kinds()
+        w.find_acting(s)
+    }
+    while w.mods.at < BLOCK {
+        if w.mods.which == 0 {
+            let row = w.mods.at & ~15u64
+            let bits = row_hits(w.map.blocks[s].ids, row, w.mods.acting) & 0xffffu32 << (w.mods.at & 15).to_u32()
+            if bits == 0 || w.mods.at == row && w.quiet_row(s, row, p.y * 16 + (row >> 4 & 15).to_i32()) {
+                w.mods.at = row + 16
+                continue
+            }
+            w.mods.at = row + bits.trailing_zeros().to_u64()
+            w.mods.id = w.map.blocks[s].ids[w.mods.at]
+        }
+        let at = node_in(p, w.mods.at)
+        let list = (w.mods.list_of[w.mods.id.to_u64()] - 1).to_u64()
+        while w.mods.which < w.mods.lists[list].len() {
+            let m = w.mods.lists[list][w.mods.which].to_u64()
+            if w.mods.all[m].turn == RESTS { break }
+            w.mods.which += 1
+            if at.y < w.mods.all[m].low || at.y > w.mods.all[m].high { continue }
+            if w.mods.all[m].skip > 0 {
+                w.mods.all[m].skip -= 1
+                continue
+            }
+            w.mods.all[m].skip = w.luck.gap(w.mods.all[m].chance)
+            if !w.neighbours_fit(w.mods.all[m], s, w.mods.at, at) { continue }
+            let b: view Block = w.map.blocks[s]
+            return .Some(Act { at, id: w.mods.id, light: b.light[w.mods.at], param2: b.param2[w.mods.at], modifier: m.to_u32(), new_block: first })
+        }
+        w.mods.at += 1
+        w.mods.which = 0
+    }
+    .None
+}
+
+/// Whether no modifier acts in a row. If so, its nodes count as left out.
+@overflow(wrap)
+priv fn Live.quiet_row(mut w: Live, s: u64, row: u64, y: i32) -> bool {
+    w.mods.present.clear()
+    for id in w.mods.acting {
+        let n = equal16(w.map.blocks[s].ids, row, id).popcount().to_u64()
+        if n == 0 { continue }
+        for m in w.mods.lists[(w.mods.list_of[id.to_u64()] - 1).to_u64()] {
+            let a: view Modifier = w.mods.all[m.to_u64()]
+            if a.turn == RESTS { break }
+            if y < a.low || y > a.high { continue }
+            if w.mods.sums[m.to_u64()] == 0 { w.mods.present.push(m) }
+            w.mods.sums[m.to_u64()] += n
+        }
+    }
+    let quiet = true
+    for m in w.mods.present { if w.mods.all[m.to_u64()].skip < w.mods.sums[m.to_u64()] { quiet = false } }
+    for m in w.mods.present {
+        if quiet { w.mods.all[m.to_u64()].skip -= w.mods.sums[m.to_u64()] }
+        w.mods.sums[m.to_u64()] = 0
+    }
+    quiet
+}
+
+/// Whether the 26 nodes around one are as the modifier wants them.
+@overflow(wrap)
+priv fn Live.neighbours_fit(w: Live, a: Modifier, s: u64, i: u64, at: Pos) -> bool {
+    if a.needs_near.is_empty() && a.shuns_near.is_empty() { return true }
+    let found = a.needs_near.is_empty()
+    for dz in -1..2i32 { for dy in -1..2i32 { for dx in -1..2i32 {
+        if dx == 0 && dy == 0 && dz == 0 { continue }
+        let q = Pos.at(at.x + dx, at.y + dy, at.z + dz)
+        let kind = IGNORE
+        if block_of(q) == block_of(at) { kind = w.map.blocks[s].ids[within(q)] } else {
+            let slot = w.map.find(block_of(q))
+            if slot != NOWHERE { kind = w.map.blocks[slot.to_u64()].ids[within(q)] }
+        }
+        if !found && in_set(a.needs_near, kind) {
+            if a.shuns_near.is_empty() { return true }
+            found = true
+        }
+        if !a.shuns_near.is_empty() && in_set(a.shuns_near, kind) { return false }
+    } } }
+    found
+}
+
+/// How many objects are in a block, and in it and its 26 neighbours. Those not in memory are guessed from the others.
+pub fn Live.count_objects(w: Live, p: Pos) -> (u32, u32) {
+    let all: u32 = 0
+    let missing: u32 = 0
+    for dx in -1..2i32 { for dy in -1..2i32 { for dz in -1..2i32 {
+        let slot = w.map.find(Pos.at(p.x + dx, p.y + dy, p.z + dz))
+        if slot == NOWHERE { missing += 1 } else { all += (w.map.blocks[slot.to_u64()].sleepers.len() + w.map.blocks[slot.to_u64()].awake.len()).to_u32() }
+    } } }
+    let slot = w.map.find(p)
+    let here = if slot == NOWHERE { 0u32 } else { w.map.blocks[slot.to_u64()].awake.len().to_u32() }
+    (here, all + if missing < 27 { missing * all / (27 - missing) } else { 0 })
+}
+
+/// The kinds of nodes in a block that have something to do on waking up, when it was last awake at `stamp`.
+pub fn Live.stirred(mut w: Live, s: u64, stamp: u32) -> Vec<u16> {
+    let out: Vec<u16> = []
+    w.map.blocks[s].count_kinds()
+    for t in w.map.blocks[s].kinds { if w.mods.on_waking[t.id.to_u64()] > stamp.to_u64() { out.push(t.id) } }
+    out
+}

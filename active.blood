@@ -5,11 +5,15 @@ namespace bluanti
 pub struct Active {
     /// Awake blocks in order of x, y, z.
     pub list: Vec<Pos> = []
+    /// Those of them that are close to a player or kept awake by a mod. The others are only in sight.
+    pub near: Vec<Pos> = []
     /// Blocks that mods keep awake, in the same order.
     pub forced: Vec<Pos> = []
     /// Blocks that fell asleep or woke up in the last update and still have to hear about it.
     pub slept: Vec<Pos> = []
     pub woken: Vec<Pos> = []
+    /// How many at the start of `woken` have to wake up. The others only do if they are in memory.
+    priv urgent: u64 = 0
     /// How far the current pass over all blocks has come.
     pub at: u64 = 0
 }
@@ -60,8 +64,9 @@ priv fn without(a: [Pos], b: [Pos]) -> Vec<Pos> {
     out
 }
 
-/// Works out anew which blocks are awake, with `range` blocks around each of the players' blocks.
-pub fn Active.update(mut a: Active, players: [Pos], range: i32) {
+/// Works out anew which blocks are awake: those up to `range` blocks around each of the players' blocks, and the blocks
+/// `seen` if they are in memory.
+pub fn Active.update(mut a: Active, players: [Pos], range: i32, seen: [Pos]) {
     let keys: Vec<u64> = []
     for p in a.forced { keys.push(place_key(p)) }
     for p in players {
@@ -71,17 +76,27 @@ pub fn Active.update(mut a: Active, players: [Pos], range: i32) {
             if dx * dx + dy * dy + dz * dz < (range + 1) * (range + 1) && !beyond(q, 32767) { keys.push(place_key(q)) }
         } } }
     }
-    keys.sort()
-    let new: Vec<Pos> = []
-    let last: u64 = 0xffff_ffff_ffff_ffff
-    for k in keys {
-        if k != last { new.push(Pos.at((k >> 32).to_i32() - 32768, (k >> 16 & 0xffff).to_i32() - 32768, (k & 0xffff).to_i32() - 32768)) }
-        last = k
-    }
+    a.near = in_order(mut keys)
+    for p in seen { if !beyond(p, 32767) { keys.push(place_key(p)) } }
+    let new = in_order(mut keys)
     a.slept = without(a.list, new)
-    a.woken = without(new, a.list)
+    a.woken = without(a.near, a.list)
+    a.urgent = a.woken.len()
+    for p in without(without(new, a.near), a.list) { a.woken.push(p) }
     a.list = new
     a.at = 0
+}
+
+/// The places with these keys, sorted and each only once.
+priv fn in_order(mut keys: Vec<u64>) -> Vec<Pos> {
+    keys.sort()
+    let out: Vec<Pos> = []
+    let last: u64 = 0xffff_ffff_ffff_ffff
+    for k in keys {
+        if k != last { out.push(Pos.at((k >> 32).to_i32() - 32768, (k >> 16 & 0xffff).to_i32() - 32768, (k & 0xffff).to_i32() - 32768)) }
+        last = k
+    }
+    out
 }
 
 /// Tells the blocks that fell asleep when that was.
@@ -94,8 +109,8 @@ pub fn Live.note_slept(mut w: Live, now: u32) {
     }
 }
 
-/// A block that just woke up, with its objects still asleep.
-pub struct Woken { pub at: Pos, pub stamp: u32, pub away: u32, pub sleepers: Vec<Sleeper> }
+/// A block that just woke up, with its objects still asleep and the kinds of nodes that mods want to hear about.
+pub struct Woken { pub at: Pos, pub stamp: u32, pub away: u32, pub sleepers: Vec<Sleeper>, pub kinds: Vec<u16> }
 
 /// The next block to wake up. Those that are not in memory are requested and stay asleep.
 pub fn Live.wake_next(mut w: Live, now: u32, cleared: u32) -> Option<Woken> {
@@ -105,7 +120,7 @@ pub fn Live.wake_next(mut w: Live, now: u32, cleared: u32) -> Option<Woken> {
         let slot = w.map.find(p)
         if slot == NOWHERE {
             take_from(mut w.active.list, p)
-            w.wanted.push(Wanted { at: p, ticket: 0 })
+            if w.active.at <= w.active.urgent { w.wanted.push(Wanted { at: p, ticket: 0 }) }
             continue
         }
         let s = slot.to_u64()
@@ -113,7 +128,7 @@ pub fn Live.wake_next(mut w: Live, now: u32, cleared: u32) -> Option<Woken> {
         let known = stamp != 0xffff_ffff
         if known && stamp < cleared { w.map.blocks[s].sleepers.clear() }
         w.map.blocks[s].stamp = now
-        return .Some(Woken { at: p, stamp, away: if known && now > stamp { now - stamp } else { 0 }, sleepers: w.take_sleepers(s) })
+        return .Some(Woken { at: p, stamp, away: if known && now > stamp { now - stamp } else { 0 }, sleepers: w.take_sleepers(s), kinds: w.stirred(s, stamp) })
     }
     .None
 }

@@ -19,6 +19,14 @@ function E.open_viewers(handle)
 	E.bl_manners(world, ffi.new("double[?]", #values, values), #values)
 end
 
+-- The direction a player looks in.
+function E.look_of(s)
+	local pitch, yaw = rad(s.pitch), rad(E.body_of(s).turned[1])
+	local up, ahead = f32(-sin(pitch)), f32(cos(pitch))
+	local sign = s.camera_inverted and -1 or 1
+	return -ahead * sin(yaw) * sign, up * sign, ahead * cos(yaw) * sign
+end
+
 local at = ffi.new("float[15]")
 -- Tells the engine where a player is and looks.
 local function note_look(c, s)
@@ -26,10 +34,7 @@ local function note_look(c, s)
 	local pos, speed = body.pos, body.speed
 	at[0], at[1], at[2] = pos[0], pos[1], pos[2]
 	at[3], at[4], at[5] = E.eyes_of(s)
-	local pitch, yaw = rad(s.pitch), rad(body.turned[1])
-	local up, ahead = f32(-sin(pitch)), f32(cos(pitch))
-	local sign = s.camera_inverted and -1 or 1
-	at[6], at[7], at[8] = -ahead * sin(yaw) * sign, up * sign, ahead * cos(yaw) * sign
+	at[6], at[7], at[8] = E.look_of(s)
 	-- Whoever sits on something moves with it.
 	local top = s
 	while top.parent do top = top.parent end

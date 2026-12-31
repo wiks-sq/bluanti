@@ -89,15 +89,15 @@ priv const RADIUS: f32 = 0.866025403784 * 160.0
 
 /// A cone in which blocks can be seen.
 @derive(Copy)
-priv struct Cone { from: [f32; 3], to: [f32; 3], cos_sq: f32, back: f32, range: f32 }
+struct Cone { from: [f32; 3], to: [f32; 3], cos_sq: f32, back: f32, range: f32 }
 
-priv fn Cone.new(from: [f32; 3], to: [f32; 3], angle: f32, range: f32) -> Cone {
+fn Cone.new(from: [f32; 3], to: [f32; 3], angle: f32, range: f32) -> Cone {
     let c = std.f32.cos(angle * 0.55)
     Cone { from, to, cos_sq: c * c, back: RADIUS / std.f32.sin(angle * 0.5), range }
 }
 
 /// How far away the block is, when it is in sight.
-priv fn Cone.sees(c: Cone, p: Pos) -> Option<f32> {
+fn Cone.sees(c: Cone, p: Pos) -> Option<f32> {
     let way = [(p.x * 16 + 8).to_f32() * 10.0 - c.from[0], (p.y * 16 + 8).to_f32() * 10.0 - c.from[1], (p.z * 16 + 8).to_f32() * 10.0 - c.from[2]]
     let len_sq = dot(way, way)
     let reach = c.range + RADIUS

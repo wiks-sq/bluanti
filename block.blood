@@ -49,6 +49,11 @@ pub struct Block {
     pub touched: bool = false
     /// Goes up with every change of its nodes or light.
     pub edition: u32 = 0
+    /// The kinds of nodes in it, as of the edition `counted`; see [[Block.count_kinds]].
+    pub kinds: Vec<Tally> = []
+    priv counted: Option<u32> = .None
+    /// A bit for each node that is queued because of a liquid. Empty as long as none was.
+    pub wet: Vec<u64> = []
     /// Seconds for which nobody needed the block.
     pub idle: f32 = 0.0
 }
@@ -57,6 +62,37 @@ pub fn Block.blank() -> Block { Block { ids: Vec.filled(BLOCK, IGNORE), light: V
 
 /// Takes the place of a block that left memory.
 pub fn Block.empty() -> Block { Block { ids: [], light: [], param2: [] } }
+
+/// How many nodes of a kind a block has.
+@derive(Copy)
+pub struct Tally { pub id: u16, pub count: u32 }
+
+/// Brings [[Block.kinds]] up to date.
+@overflow(wrap)
+pub fn Block.count_kinds(mut b: Block) {
+    if b.counted == .Some(b.edition) { return }
+    b.counted = .Some(b.edition)
+    b.kinds.clear()
+    if b.ids.is_empty() { return }
+    b.kinds.push(Tally { id: b.ids[0], count: 0 })
+    let last: u64 = 0
+    let row: u64 = 0
+    while row < BLOCK {
+        // Most rows are like the node before them.
+        if equal16(b.ids, row, b.kinds[last].id) == 0xffff { b.kinds[last].count += 16 } else {
+            for i in row..row + 16 {
+                let id = b.ids[i]
+                if id != b.kinds[last].id {
+                    last = 0
+                    while last < b.kinds.len() && b.kinds[last].id != id { last += 1 }
+                    if last == b.kinds.len() { b.kinds.push(Tally { id, count: 0 }) }
+                }
+                b.kinds[last].count += 1
+            }
+        }
+        row += 16
+    }
+}
 
 pub fn Block.set_timer(mut b: Block, at: u16, timeout: f64, elapsed: f64) {
     b.drop_timer(at)

@@ -1,0 +1,436 @@
+/// Liquids that flow, ported from `ServerMap::transformLiquids` and `reflowscan.cpp`.
+namespace bluanti
+
+/// What flowing needs to know about a kind of node. `nature.lua` has the same struct.
+@derive(Copy)
+pub struct Fluid {
+    /// 0 for no liquid, 1 for flowing, 2 for a source.
+    pub kind: u8 = 0
+    /// How many nodes it flows from its source.
+    pub range: u8 = 8
+    pub viscosity: u8 = 0
+    /// Bit 0: a new source appears between two others. Bit 1: the node floats on liquids.
+    pub traits: u8 = 1
+    pub flowing: u16 = IGNORE
+    pub source: u16 = IGNORE
+}
+
+/// Nodes that have to look whether something flows, first come first served.
+@derive(std.Default)
+pub struct Puddles { priv list: Vec<Pos> = [], priv head: u64 = 0 }
+
+pub fn Puddles.len(q: Puddles) -> u64 { q.list.len() - q.head }
+pub fn Puddles.push(mut q: Puddles, p: Pos) { q.list.push(p) }
+/// Empties the queue.
+pub fn Puddles.take(mut q: Puddles) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    for i in q.head..q.list.len() { out.push(q.list[i]) }
+    q.list.clear()
+    q.head = 0
+    out
+}
+priv fn Puddles.pop(mut q: Puddles) -> Option<Pos> {
+    if q.head == q.list.len() { return .None }
+    let p = q.list[q.head]
+    q.head += 1
+    if q.head > 4096 && 2 * q.head > q.list.len() {
+        let rest = q.take()
+        q.list = rest
+    }
+    .Some(p)
+}
+
+/// A node that is about to change because of a liquid, and which of its neighbours have to look next.
+@derive(Copy)
+pub struct Pour {
+    pub at: Pos
+    priv slot: u32
+    pub old: u16
+    pub light: u8
+    pub param2: u8
+    pub new: u16
+    pub new_param2: u8
+    /// Bits of the ways ([[FLOW_WAYS]]) to the same liquid and to nodes that let it in.
+    priv flows: u8
+    priv airs: u8
+}
+
+/// A node that a liquid changed, as it was before.
+@derive(Copy)
+pub struct Washed { pub at: Pos, pub id: u16, pub light: u8, pub param2: u8 }
+
+pub struct Flow {
+    /// By node id.
+    pub rules: Vec<Fluid> = Vec.filled(65536, Fluid {})
+    /// Nodes that wait for the next round.
+    pub waiting: Puddles = Puddles {}
+    /// Nodes of a chunk that was just generated. They get a round of their own at once.
+    pub fresh: Puddles = Puddles {}
+    /// The round that is going on, and whether what mods change in the meantime belongs to it.
+    priv now: Puddles = Puddles {}
+    priv joined: bool = false
+    priv left: u64 = 0
+    /// Thick liquids that have not reached their level yet.
+    priv again: Vec<Pos> = []
+    pub washed: Vec<Washed> = []
+    /// Places above which a node may fall.
+    pub falling: Vec<Pos> = []
+    /// A change that a mod has to agree to.
+    pub asked: Option<Pour> = .None
+    /// How many nodes were left after the last round, and since when that has been growing.
+    priv unfinished: u64 = 0
+    priv growing: Option<u64> = .None
+}
+
+/// Directions in the order Luanti looks at them, as places in [[AROUND]]: up, four sides, down.
+priv const FLOW_WAYS: [u64; 6] = [1, 2, 0, 3, 5, 4]
+priv const TOP: u64 = 0
+priv const BOTTOM: u64 = 5
+priv const FULL_LEVEL: i32 = 7
+priv const FALLS: u8 = 8
+priv const RENEWS: u8 = 1
+priv const FLOATS: u8 = 2
+
+/// The level a neighbour lets a node have, when that is more than `most`.
+@inline
+@overflow(wrap)
+priv fn level_from(way: u64, param2: u8, most: i32) -> i32 {
+    let level = (param2 & 7).to_i32()
+    if way == BOTTOM { return most }
+    if way == TOP {
+        // Falling liquid spreads further.
+        if level + 4 > most { return std.num.min(level + 4, FULL_LEVEL) }
+        return std.num.max(level, most)
+    }
+    if param2 & FALLS == 0 && level > 0 && level - 1 > most { level - 1 } else { most }
+}
+
+/// Has a node look whether something flows into it or out of it, in the next round. While a round for all nodes is going
+/// on, it queues for that one, behind the nodes that are there.
+pub fn Live.wet(mut w: Live, p: Pos) {
+    let slot = w.map.find(block_of(p))
+    if slot == NOWHERE || w.map.blocks[slot.to_u64()].soak(within(p)) { if w.flow.joined { w.flow.now.push(p) } else { w.flow.waiting.push(p) } }
+}
+
+/// The same for the nodes of a chunk that was just generated.
+pub fn Live.wet_fresh(mut w: Live, places: [Pos]) {
+    for p in places {
+        let slot = w.map.find(block_of(p))
+        if slot != NOWHERE && w.map.blocks[slot.to_u64()].soak(within(p)) { w.flow.fresh.push(p) }
+    }
+}
+
+/// Marks a node as queued. False when it is already.
+@inline
+@overflow(wrap)
+priv fn Block.soak(mut b: Block, i: u64) -> bool {
+    if b.wet.is_empty() { b.wet = Vec.filled(BLOCK / 64, 0) }
+    let bit = 1u64 << (i & 63)
+    if b.wet[i >> 6] & bit != 0 { return false }
+    b.wet[i >> 6] = b.wet[i >> 6] | bit
+    true
+}
+
+/// The node is not queued any more.
+@inline
+@overflow(wrap)
+priv fn Block.dry(mut b: Block, i: u64) { if !b.wet.is_empty() { b.wet[i >> 6] = b.wet[i >> 6] & ~(1u64 << (i & 63)) } }
+
+/// Queues a node for the round that is going on.
+@inline
+priv fn Live.spread_to(mut w: Live, slot: u32, i: u64, p: Pos) { if slot != NOWHERE && w.map.blocks[slot.to_u64()].soak(i) { w.flow.now.push(p) } }
+
+/// Starts a round for the nodes that wait, or for those of the last chunk, with at most `most` steps. [[Live.flow_on]] does
+/// the work.
+pub fn Live.flow_begin(mut w: Live, chunk: bool, most: u64) {
+    w.flow.now = if chunk { std.mem.take(mut w.flow.fresh) } else { std.mem.take(mut w.flow.waiting) }
+    // The whole queue at most once, so that a flood does not stop everything else.
+    w.flow.left = if chunk { most } else { std.num.min(most, w.flow.now.len()) }
+    w.flow.joined = !chunk
+    w.flow.washed.clear()
+    w.flow.falling.clear()
+    w.flow.again.clear()
+    w.flow.asked = .None
+}
+
+/// Works through the queue. Returns true when a mod has to decide about [[Flow.asked]], which goes on with
+/// [[Live.flow_answer]].
+pub fn Live.flow_on(mut w: Live) -> bool {
+    while w.flow.left > 0 {
+        let .Some(p) = w.flow.now.pop() else { break }
+        w.flow.left -= 1
+        let slot = w.map.find(block_of(p))
+        if slot == NOWHERE { continue }
+        let i = within(p)
+        w.map.blocks[slot.to_u64()].dry(i)
+        let .Some(pour) = w.consider(p, slot, i) else { continue }
+        if w.world.nodes.has(pour.old, FLOODABLE) && w.flow.rules[pour.old.to_u64()].kind == 0 && pour.old != AIR {
+            w.flow.asked = .Some(pour)
+            return true
+        }
+        w.wash(pour)
+    }
+    false
+}
+
+/// What the mod said about the node: whether it stays.
+pub fn Live.flow_answer(mut w: Live, stays: bool) {
+    let .Some(pour) = std.mem.replace(mut w.flow.asked, .None) else { return }
+    if !stays && w.map.find(block_of(pour.at)) == pour.slot { w.wash(pour) }
+}
+
+/// Whether a liquid changes the node.
+@overflow(wrap)
+priv fn Live.consider(mut w: Live, p: Pos, slot: u32, i: u64) -> Option<Pour> {
+    let s = slot.to_u64()
+    let old = w.map.blocks[s].ids[i]
+    let param2 = w.map.blocks[s].param2[i]
+    let rule = w.flow.rules[old.to_u64()]
+    let level: i32 = -1
+    // The liquid that would flow into this node, and what is here when none does.
+    let liquid: u16 = AIR
+    let base: u16 = AIR
+    match rule.kind {
+        2 => {
+            level = FULL_LEVEL + 1
+            liquid = rule.flowing
+        }
+        1 => {
+            level = (param2 & 7).to_i32()
+            liquid = old
+        }
+        _ => {
+            if !w.world.nodes.has(old, FLOODABLE) { return .None }
+            base = old
+        }
+    }
+    let sources: u32 = 0
+    let flows: u8 = 0
+    let airs: u8 = 0
+    let levels: [u8; 6] = [0; 6]
+    let falls = false
+    let blind = false
+    let carries = false
+    for k in 0..6u64 {
+        let bit = 1u8 << k.to_u8()
+        let (t, j) = w.map.step(slot, i, FLOW_WAYS[k])
+        let near = IGNORE
+        if t != NOWHERE {
+            near = w.map.blocks[t.to_u64()].ids[j]
+            levels[k] = w.map.blocks[t.to_u64()].param2[j]
+        }
+        let about = w.flow.rules[near.to_u64()]
+        if k == TOP && about.traits & FLOATS != 0 { carries = true }
+        match about.kind {
+            2 => {
+                if liquid == AIR { liquid = about.flowing }
+                if about.flowing == liquid && k != BOTTOM { sources += 1 }
+            }
+            1 => {
+                let reach = 8 - w.flow.rules[about.flowing.to_u64()].range.to_i32()
+                if (k == TOP || k == BOTTOM || levels[k] & FALLS == 0) && liquid == AIR && level_from(k, levels[k], -1) >= reach { liquid = about.flowing }
+                if about.flowing == liquid {
+                    flows = flows | bit
+                    if k == BOTTOM { falls = true }
+                }
+            }
+            _ => if w.world.nodes.has(near, FLOODABLE) {
+                airs = airs | bit
+                // Whatever happens here, the neighbours of a liquid have to look.
+                if k != TOP && rule.kind != 0 { w.spread_to(t, j, p.plus(AROUND[FLOW_WAYS[k]])) }
+                if k == BOTTOM { falls = true }
+            } else if near == IGNORE {
+                // The way down or the source may be in a block that is not in memory.
+                if k == BOTTOM { falls = true } else { blind = true }
+            }
+        }
+    }
+
+    let target = w.flow.rules[liquid.to_u64()]
+    let reach = 8 - std.num.min(target.range, 8).to_i32()
+    let new = base
+    let new_level: i32 = -1
+    if rule.kind == 2 || sources >= 2 && target.traits & RENEWS != 0 { new = target.source } else if sources > 0 {
+        new_level = FULL_LEVEL
+        if new_level >= reach { new = liquid }
+    } else if blind && level >= 0 {
+        new_level = level
+        new = liquid
+    } else {
+        let most: i32 = -1
+        for k in 0..6u64 { if flows >> k.to_u8() & 1 != 0 { most = level_from(k, levels[k], most) } }
+        new_level = most
+        let thick = target.viscosity.to_i32()
+        if thick > 1 && most != level {
+            let gain = most - level
+            new_level = level + if gain < -thick || gain > thick { gain / thick } else if gain < 0 { -1 } else { 1 }
+            if new_level != most { w.flow.again.push(p) }
+        }
+        if most >= reach { new = liquid }
+    }
+    if new == old && (rule.kind != 1 || (param2 & 7).to_i32() == new_level && (param2 & FALLS != 0) == falls) { return .None }
+    if carries && new == AIR { w.flow.falling.push(p) }
+    let new_param2 = param2 & 0xf0
+    if w.flow.rules[new.to_u64()].kind == 1 { new_param2 = (new_level & 7).to_u8() | if falls { FALLS } else { 0 } }
+    .Some(Pour { at: p, slot, old, light: w.map.blocks[s].light[i], param2, new, new_param2, flows, airs })
+}
+
+/// Changes a node. Its light is dark until the round ends.
+@overflow(wrap)
+priv fn Live.wash(mut w: Live, a: Pour) {
+    let s = a.slot.to_u64()
+    let i = within(a.at)
+    w.map.blocks[s].ids[i] = a.new
+    w.map.blocks[s].param2[i] = a.new_param2
+    if w.world.nodes.optics[a.new.to_u64()] & CLEAR != 0 { w.map.blocks[s].light[i] = 0 }
+    w.map.blocks[s].edition += 1
+    w.map.blocks[s].dirty = true
+    w.flow.washed.push(Washed { at: a.at, id: a.old, light: a.light, param2: a.param2 })
+    let wet = w.flow.rules[a.new.to_u64()].kind != 0
+    for ways in [a.flows, if wet { a.airs } else { 0 }] {
+        for k in 0..6u64 {
+            if ways >> k.to_u8() & 1 == 0 || wet && k == TOP { continue }
+            let (t, j) = w.map.step(a.slot, i, FLOW_WAYS[k])
+            w.spread_to(t, j, a.at.plus(AROUND[FLOW_WAYS[k]]))
+        }
+    }
+}
+
+/// Ends the round: lights the nodes that changed and keeps what is left for the next one.
+pub fn Live.flow_end(mut w: Live) {
+    w.flow.joined = false
+    for p in std.mem.take(mut w.flow.again) {
+        let slot = w.map.find(block_of(p))
+        w.spread_to(slot, within(p), p)
+    }
+    let old: Vec<Replaced> = []
+    for a in w.flow.washed {
+        let slot = w.map.find(block_of(a.at))
+        if slot != NOWHERE { old.push(Replaced { slot, i: within(a.at), light: a.light, optics: w.world.nodes.optics[a.id.to_u64()] }) }
+    }
+    if !old.is_empty() {
+        w.day.replaced_all(mut w.map, w.world.nodes, old)
+        w.note_changes(true)
+    }
+    let later = w.flow.waiting.take()
+    std.mem.swap(mut w.flow.waiting, mut w.flow.now)
+    for p in later { w.flow.waiting.push(p) }
+}
+
+/// Gives up the oldest nodes when the queue has been growing for `patience` nanoseconds and holds more than `most`.
+pub fn Live.dry_up(mut w: Live, now: u64, patience: u64, most: u64) {
+    let before = w.flow.unfinished
+    w.flow.unfinished = w.flow.waiting.len()
+    if w.flow.unfinished <= before {
+        w.flow.growing = .None
+        return
+    }
+    let since = w.flow.growing ?? now
+    w.flow.growing = .Some(since)
+    if now - since <= patience || w.flow.unfinished <= most { return }
+    for _ in most..w.flow.unfinished {
+        let .Some(p) = w.flow.waiting.pop() else { break }
+        let slot = w.map.find(block_of(p))
+        if slot != NOWHERE { w.map.blocks[slot.to_u64()].dry(within(p)) }
+    }
+    w.flow.growing = .None
+    w.flow.unfinished = w.flow.waiting.len()
+}
+
+// Blocks that come from disk ------------------------------------------------------------------------------------------
+
+/// Whether liquid could flow into the node.
+priv fn WorldMap.lets_in(m: WorldMap, nodes: Nodes, p: Pos) -> bool {
+    let slot = m.find(block_of(p))
+    slot != NOWHERE && nodes.has(m.blocks[slot.to_u64()].ids[within(p)], FLOODABLE)
+}
+priv fn WorldMap.open_beside(m: WorldMap, nodes: Nodes, p: Pos) -> bool {
+    for d in [5u64, 0, 3, 2] { if m.lets_in(nodes, p.plus(AROUND[d])) { return true } }
+    false
+}
+
+/// Bits of the liquids in a row of a block, and of nodes nobody knows.
+@inline
+priv fn WorldMap.row_of(m: WorldMap, slot: u32, at: u64, liquids: [u16]) -> (u32, u32) {
+    let b: view Block = m.blocks[slot.to_u64()]
+    (row_hits(b.ids, at, liquids), equal16(b.ids, at, IGNORE))
+}
+
+/// Looks for liquids that could flow in the columns `mask` of row `z` in the block at `b`, from the node above the block to
+/// the one below. `key` and `unit` give each place its turn.
+@overflow(wrap)
+priv fn WorldMap.scan_columns(m: WorldMap, nodes: Nodes, rules: [Fluid], b: Pos, z: u64, mask: u32, liquids: [u16], key: u64, unit: u64, mut out: Vec<(u64, Pos)>) {
+    let slot = m.find(b)
+    if slot == NOWHERE { return }
+    let above = m.find(b.plus(AROUND[1]))
+    let below = m.find(b.plus(AROUND[4]))
+    let (was_wet, was_dim) = if above == NOWHERE { (0u32, 0xffffu32) } else { m.row_of(above, z << 8, liquids) }
+    let looked: u32 = 0
+    let pushed: u32 = 0
+    for down in 0..17u64 {
+        if down == 16 && below == NOWHERE { break }
+        let (wet, dim) = if down == 16 { m.row_of(below, z << 8 | 240, liquids) } else { m.row_of(slot, z << 8 | (15 - down) << 4, liquids) }
+        let edge = (wet ^ was_wet) & ~(dim | was_dim) & mask
+        looked = looked & edge
+        pushed = pushed & edge
+        let left = edge
+        while left != 0 {
+            let x = left.trailing_zeros()
+            let bit = 1u32 << x
+            left = left & (left - 1)
+            let p = Pos.at(b.x * 16 + x.to_i32(), b.y * 16 + 15 - down.to_i32(), b.z * 16 + z.to_i32())
+            let turn = key + unit * x.to_u64() + down
+            let id = m.blocks[(if down == 16 { below } else { slot }).to_u64()].ids[within(p)]
+            if wet & bit != 0 {
+                looked = looked | bit
+                pushed = pushed & ~bit
+                if rules[id.to_u64()].kind == 1 || m.open_beside(nodes, p) {
+                    out.push((turn, p))
+                    pushed = pushed | bit
+                }
+            } else if pushed & bit == 0 {
+                let over = p.plus(AROUND[1])
+                if nodes.has(id, FLOODABLE) || looked & bit == 0 && m.open_beside(nodes, over) { out.push((turn, over)) }
+            }
+        }
+        was_wet = wet
+        was_dim = dim
+    }
+}
+
+/// The liquids in a block and in those above and below it.
+priv fn WorldMap.liquids_near(mut m: WorldMap, nodes: Nodes, b: Pos) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for p in [b, b.plus(AROUND[1]), b.plus(AROUND[4])] {
+        let slot = m.find(p)
+        if slot == NOWHERE { continue }
+        m.blocks[slot.to_u64()].count_kinds()
+        for t in m.blocks[slot.to_u64()].kinds { if nodes.has(t.id, LIQUID) && !out.contains(t.id) { out.push(t.id) } }
+    }
+    out
+}
+
+/// The liquids that can flow in a block that was just loaded, and at its sides where they had to wait for it.
+@overflow(wrap)
+pub fn WorldMap.scan_flow(mut m: WorldMap, nodes: Nodes, rules: [Fluid], b: Pos) -> Vec<Pos> {
+    let found: Vec<(u64, Pos)> = []
+    let liquids = m.liquids_near(nodes, b)
+    if !liquids.is_empty() { for z in 0..16u64 { m.scan_columns(nodes, rules, b, z, 0xffff, liquids, z << 16, 1 << 8, mut found) } }
+    let sides = 1u64 << 32
+    for which in 0..4u64 {
+        let c = b.plus(AROUND[[3u64, 2, 5, 0][which]])
+        if m.find(c) == NOWHERE { continue }
+        let there = m.liquids_near(nodes, c)
+        if there.is_empty() { continue }
+        match which {
+            0 => m.scan_columns(nodes, rules, c, 15, 0xffff, there, sides, 1 << 16, mut found)
+            1 => m.scan_columns(nodes, rules, c, 0, 0xffff, there, sides | 1 << 8, 1 << 16, mut found)
+            2 => for z in 0..16u64 { m.scan_columns(nodes, rules, c, z, 0x8000, there, sides | z << 16 | 2 << 8, 0, mut found) }
+            _ => for z in 0..16u64 { m.scan_columns(nodes, rules, c, z, 1, there, sides | z << 16 | 3 << 8, 0, mut found) }
+        }
+    }
+    found.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<Pos> = []
+    for (_, p) in found { out.push(p) }
+    out
+}

@@ -47,7 +47,7 @@ local core = {}
 E.core = core
 -- Which kind of Lua state this is. See states.lua.
 E.env = E.info(6)
-for _, file in ipairs({ "sandbox", "pack", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "translate", "server", "database", "properties", "object", "world", "environment", "meta", "voxel", "seek", "area", "random", "wire", "wire_defs", "clients", "objects_wire", "players", "player_calls", "viewers", "interact", "inventory_actions", "effects", "client_info", "states", "missing" }) do
+for _, file in ipairs({ "sandbox", "pack", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "translate", "server", "database", "properties", "object", "world", "environment", "nature", "meta", "voxel", "seek", "area", "random", "wire", "wire_defs", "clients", "objects_wire", "players", "player_calls", "viewers", "interact", "inventory_actions", "effects", "client_info", "states", "missing" }) do
 	assert(loadfile(E.share .. "/engine/" .. file .. ".lua"))(E, core)
 end
 E.close_sandbox()

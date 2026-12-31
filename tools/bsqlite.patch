@@ -1,0 +1,46 @@
+--- a/schema/ddl.blood
++++ b/schema/ddl.blood
+@@ -544,7 +544,7 @@
+     d.at = close + 1
+     ddl_conflict(mut d, to, conflicts)?
+     if primary && d.is_word("AUTOINCREMENT") { fail Error.Sql { at: d.peek().off } }
+-    ddl_end_segment(b, d.at, to)?
++    ddl_end_table_constraint(b, d.at, to)?
+     KeyDef { primary, column_level: false, at, parts }
+ }
+ 
+@@ -591,7 +591,7 @@
+         checks.push(text)
+         d.at = next
+         ddl_conflict(mut d, to, conflicts)?
+-        ddl_end_segment(b, d.at, to)?
++        ddl_end_table_constraint(b, d.at, to)?
+     } else if tok_is(b, kw, "FOREIGN") {
+         d.take()
+         d.expect("KEY")?
+@@ -605,13 +605,24 @@
+         let children: Vec<Token> = if sites.collect { move parts } else { [] }
+         let clause = ddl_reference(mut d, to, move columns, move children)?
+         sites.references.push(move clause)
+-        ddl_end_segment(b, d.at, to)?
++        ddl_end_table_constraint(b, d.at, to)?
+     } else {
+         fail Error.Sql { at: kw.off }
+     }
+     if sites.collect {
+         sites.rules.push(RuleSite { column: .None, name: named, keyword: kw, start: from, end: d.at, next: to, to })
+     }
++    // SQLite's grammar lets the comma between two table constraints be left out.
++    if d.at < to && ddl_table_constraint_start(b, d.peek()) && d.peek().off < to {
++        ddl_table_constraint_in(b, d.peek().off, to, cols, col_idx, conflicts, mut keys, mut checks, mut sites)?
++    }
++}
++
++/// Like [[ddl_end_segment]], but another table constraint may follow.
++priv fn ddl_end_table_constraint(b: [u8], at: u64, to: u64) fails { Error } {
++    let t: Token = lex_at(b, at)
++    if t.kind != TK_END && t.off < to && ddl_table_constraint_start(b, t) { return }
++    ddl_end_segment(b, at, to)?
+ }
+ 
+ priv fn ddl_sig_eq(a: [KeySig], b: [KeySig]) -> bool {

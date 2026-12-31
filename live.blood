@@ -17,10 +17,12 @@ pub struct Live {
     pub audience: Audience = Audience {}
     pub world: World
     pub makers: Vec<Maker>
-    priv day: Relight
+    day: Relight
     priv night: Relight
-    /// Nodes where a liquid may have to flow, oldest first.
-    pub flowing: Vec<Pos>
+    /// Liquids, see `flow.blood`.
+    pub flow: Flow = Flow {}
+    /// What mods want to happen to some kinds of nodes, see `modifiers.blood`.
+    pub mods: Modifiers = Modifiers {}
     /// Blocks to load or generate, first come first served.
     pub wanted: Vec<Wanted> = []
     pub next_wanted: u64 = 0
@@ -78,7 +80,7 @@ pub fn Live.open(dir: str, move world: World, chunk: Pos, limit: i32) -> Live ne
 /// A world that is only in memory.
 pub fn Live.sketch(move world: World, chunk: Pos, limit: i32) -> Live {
     let luck = Pcg.new(world.seed.to_i64().cast_unsigned())
-    Live { map: WorldMap.new(), blanks: Blanks.new(), packer: Packer.new(), world, makers: [], day: Relight.new(), night: Relight.new(), flowing: [], bodies: Bodies.new(), luck, chunk, limit }
+    Live { map: WorldMap.new(), blanks: Blanks.new(), packer: Packer.new(), world, makers: [], day: Relight.new(), night: Relight.new(), bodies: Bodies.new(), luck, chunk, limit }
 }
 
 pub fn Live.close(move w: Live) needs { std.sys.Fs } {
@@ -120,6 +122,7 @@ fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     let slot = w.map.insert(p, move b)
     w.day.joined(mut w.map, w.world.nodes, slot)
     w.note_changes(true)
+    for q in w.map.scan_flow(w.world.nodes, w.flow.rules, p) { w.wet(q) }
     // It is as new as its copy on disk.
     w.map.blocks[slot.to_u64()].dirty = false
     slot
@@ -132,7 +135,7 @@ pub fn Live.fetch_or_make(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
 }
 
 /// Counts the blocks whose light changed as changed. `can_wait` when clients may get them a little later.
-priv fn Live.note_changes(mut w: Live, can_wait: bool) {
+fn Live.note_changes(mut w: Live, can_wait: bool) {
     for list in [std.mem.take(mut w.day.touched), std.mem.take(mut w.night.touched)] {
         for slot in list {
             w.map.blocks[slot.to_u64()].touched = false
@@ -162,20 +165,21 @@ pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8, kind:
         w.map.blocks[s].edition += 1
     } else {
         w.map.blocks[s].light[i] = if new & CLEAR != 0 { 0 } else { param1 }
-        w.day.replaced(mut w.map, w.world.nodes, slot, i, light, old)
+        w.day.replaced_all(mut w.map, w.world.nodes, [Replaced { slot, i, light, optics: old }])
         for slot in std.mem.take(mut w.day.touched) {
             w.map.blocks[slot.to_u64()].touched = false
             w.map.blocks[slot.to_u64()].edition += 1
             w.audience.edited_too(w.map.places[slot.to_u64()])
         }
     }
-    for d in [Pos.at(0, 1, 0), Pos.at(0, 0, 1), Pos.at(1, 0, 0), Pos.at(0, 0, -1), Pos.at(-1, 0, 0), Pos.at(0, -1, 0), Pos {}] {
-        let q = p.plus(d)
-        let near = w.map.find(block_of(q))
+    // Liquids look in this order. The node itself has to come last.
+    for d in [2u64, 1, 0, 3, 4, 5] {
+        let (near, j) = w.map.step(slot, i, d)
         if near == NOWHERE { continue }
-        let there = w.map.blocks[near.to_u64()].ids[within(q)]
-        if there == AIR || w.world.nodes.has(there, LIQUID) { w.flowing.push(q) }
+        let there = w.map.blocks[near.to_u64()].ids[j]
+        if there == AIR || w.world.nodes.has(there, LIQUID) { w.wet(p.plus(AROUND[d])) }
     }
+    if id == AIR || w.world.nodes.has(id, LIQUID) { w.wet(p) }
     true
 }
 
@@ -412,7 +416,7 @@ priv fn has_kind(kinds: [u16], id: u16) -> bool {
 
 /// Bits of the nodes `from` to `to` (within a row of 16) that are of one of the kinds.
 @inline(always)
-priv fn row_hits(ids: [u16], at: u64, kinds: [u16]) -> u32 {
+fn row_hits(ids: [u16], at: u64, kinds: [u16]) -> u32 {
     let row = std.simd.u16x16.load_slice(ids, at)
     let hits: u32 = 0
     for k in kinds { hits = hits | (row == std.simd.u16x16.splat(k)).bitmask() }

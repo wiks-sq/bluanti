@@ -1,0 +1,5 @@
+/// Bluanti and the patched copy of Blood's SQLite package that `./dev setup` makes.
+Workspace {
+    members: [".", "vendor/bsqlite"]
+    toolchain: "0.0.28"
+}

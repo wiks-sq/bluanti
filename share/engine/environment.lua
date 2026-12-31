@@ -41,39 +41,48 @@ local function ring(count)
 	end
 end
 
-local head_type = ffi.typeof("const struct { int32_t x, y, z; uint32_t stamp, away, count; } *")
+local head_type = ffi.typeof("const struct { int32_t x, y, z; uint32_t stamp, away, count, kinds; } *")
 local item_type = ffi.typeof("const struct { uint32_t kind; float x, y, z; uint32_t length; uint8_t data[1]; } *")
 local function wake_blocks()
 	while true do
 		local n = tonumber(E.bl_wake_next(world, E.clock.game, tonumber(E.env_state.last_clear_objects_time) or 0))
 		if n < 0 then return end
 		local head = ffi.cast(head_type, E.mail.p)
-		local x, y, z, away = head.x, head.y, head.z, head.away
-		local sleepers = {}
-		local at = E.mail.p + 24
+		local x, y, z, stamp, away = head.x, head.y, head.z, head.stamp, head.away
+		local sleepers, kinds = {}, {}
+		local at = E.mail.p + 28
 		for i = 1, head.count do
 			local s = ffi.cast(item_type, at)
 			sleepers[i] = { s.kind, s.x, s.y, s.z, ffi.string(s.data, s.length) }
 			at = at + 20 + s.length
 		end
+		for i = 1, head.kinds do kinds[i] = ffi.cast("const uint16_t *", at)[i - 1] end
 		for _, s in ipairs(sleepers) do
 			if not E.wake_object(x, y, z, s[1], s[2], s[3], s[4], s[5], away) then
 				E.log(1, ("failed to create active object from static object in block (%d,%d,%d) type=%d"):format(x, y, z, s[1]))
 				E.bl_sleeper_back(world, x, y, z, s[1], s[2], s[3], s[4], s[5], #s[5])
 			end
 		end
+		if #kinds > 0 then E.run_waking(x, y, z, stamp, away, kinds) end
 		ring(E.bl_run_timers(world, 0, x, y, z, E.clock.game, away))
 	end
 end
 
 local function update_blocks()
 	local at, n = {}, 0
+	local far = tonumber(core.settings:get("active_object_send_range_blocks")) or 8
 	for _, player in pairs(E.players) do
+		local s = E.object_state(player)
 		local p = player:get_pos()
 		at[n + 1], at[n + 2], at[n + 3] = arshift(E.whole(p.x), 4), arshift(E.whole(p.y), 4), arshift(E.whole(p.z), 4)
-		n = n + 3
+		-- Objects further away are awake as well where the player looks.
+		at[n + 4] = math.min(far, s.wanted_range)
+		at[n + 5], at[n + 6], at[n + 7] = E.eyes_of(s)
+		at[n + 8], at[n + 9], at[n + 10] = E.look_of(s)
+		at[n + 11] = s.fov
+		n = n + 11
 	end
-	E.bl_update_active(world, ffi.new("int32_t[?]", n + 1, at), n, tonumber(core.settings:get("active_block_range")) or 4)
+	E.bl_update_active(world, ffi.new("float[?]", n + 1, at), n, tonumber(core.settings:get("active_block_range")) or 4)
 	E.rest_objects(false)
 	wake_blocks()
 	if haste > 1 then haste = haste - 1 end
@@ -115,6 +124,7 @@ function E.step_world(dtime, run)
 			first = 2
 		end
 	end
+	E.step_modifiers(dtime)
 	run(dtime)
 	E.step_objects(dtime, due(tell_timer, dtime))
 	if due(sweep_timer, dtime) then E.sweep_objects() end

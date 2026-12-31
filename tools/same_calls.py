@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares two outputs of the probe mod, line by line. usage: same_calls.py LUANTI BLUANTI [EXAMPLES]
+"""Compares two outputs of the probe mod, line by line. usage: same_calls.py LUANTI BLUANTI LEAST_LINES [EXAMPLES]
 
 Differences are grouped by call, with a few examples each. Exits 1 when there is any, or when too few calls ran.
 """
@@ -10,7 +10,8 @@ import sys
 
 def main():
     luanti, bluanti = (open(path, encoding="utf-8", errors="backslashreplace").read().splitlines() for path in sys.argv[1:3])
-    examples = int(sys.argv[3]) if len(sys.argv) > 3 else 2
+    least = int(sys.argv[3])
+    examples = int(sys.argv[4]) if len(sys.argv) > 4 else 2
     groups = collections.defaultdict(list)
     for number, (a, b) in enumerate(zip(luanti, bluanti), 1):
         if a != b:
@@ -23,7 +24,7 @@ def main():
             print(f"  {number} Luanti  {a[:260]}\n  {number} bluanti {b[:260]}")
     different = sum(map(len, groups.values())) + abs(len(luanti) - len(bluanti))
     print(f"{len(luanti)} calls, {different} with another result")
-    return 1 if different or len(luanti) < 10000 else 0
+    return 1 if different or len(luanti) < least else 0
 
 
 sys.exit(main())

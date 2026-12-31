@@ -25,11 +25,12 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [ ] Unload blocks nobody needs
 - [x] Network: reliable UDP, login (SRP), definitions, media, block sending. A test client logs in, gets the world and
   chats
-- [ ] Network: the same messages as Luanti. `./dev wire` lists what still differs: names of nodes that only modifiers
-  use, clouds, lighting, one HUD message, and what block modifiers and liquids change in the world
+- [x] Network: a client that joins, chats and looks around gets the same messages from Luanti and from here, blocks
+  included, when both start from a world that Luanti saved. Left out: which objects it hears of (0x31, 0x32)
 - [ ] Network: dig, place, move items, craft and use forms with the test client in both servers
 - [ ] A real client joins, walks, digs and places
-- [ ] Active block modifiers, liquids, falling nodes, chests and furnaces in use
+- [x] Active and loading block modifiers, liquids, falling nodes: about 27,000 lines of what happens, step by step, are the same
+- [ ] Chests and furnaces in use
 - [ ] Load test against Luanti: players, blocks per second, step time, memory
 - [ ] Deployment: service file, backups, configuration
 - [ ] Generator with many threads: only 4 times faster than Luanti with 14 threads. It needs less memory traffic

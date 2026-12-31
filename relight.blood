@@ -32,7 +32,7 @@ priv const EDGE: [u64; 6] = [15, 240, 3840, 0, 0, 0]
 /// The slot and index of the neighbour in direction `d`.
 @inline(always)
 @overflow(wrap)
-priv fn WorldMap.step(m: WorldMap, slot: u32, i: u64, d: u64) -> (u32, u64) {
+fn WorldMap.step(m: WorldMap, slot: u32, i: u64, d: u64) -> (u32, u64) {
     if i & AXIS[d] == EDGE[d] { (m.near[slot.to_u64()][d], i ^ AXIS[d]) } else { (slot, (i.cast_signed() + STEP[d]).cast_unsigned()) }
 }
 
@@ -170,54 +170,68 @@ priv fn sun_above(m: WorldMap, nodes: Nodes, slot: u32, i: u64) -> bool {
     m.lit(s, j, 0, m.optics(nodes, s, j)) == 15
 }
 
-/// Corrects the light around a node that was just replaced. `light` and `optics` are those of the node that was there;
-/// the new node must have no light yet.
+/// A node that was just replaced: where it is, and the light and [[Nodes.optics]] of the one that was there.
+@derive(Copy)
+pub struct Replaced { pub slot: u32, pub i: u64, pub light: u8, pub optics: u8 }
+
 @overflow(wrap)
-pub fn Relight.replaced(mut r: Relight, mut m: WorldMap, nodes: Nodes, slot: u32, i: u64, light: u8, optics: u8) {
-    r.touch(mut m, slot)
-    let o = m.optics(nodes, slot, i)
+priv fn Replaced.level(c: Replaced, bank: u8) -> u8 { std.num.max(if c.optics & CLEAR != 0 { c.light >> bank & 15 } else { 0 }, c.optics & 15) }
+
+/// Corrects the light around nodes that were just replaced. The new nodes must have no light yet.
+@overflow(wrap)
+pub fn Relight.replaced_all(mut r: Relight, mut m: WorldMap, nodes: Nodes, list: [Replaced]) {
     for bank in [0u8, 4] {
-        let old = std.num.max(if optics & CLEAR != 0 { light >> bank & 15 } else { 0 }, optics & 15)
-        let new = o & 15
-        if o & CLEAR != 0 {
-            if bank == 0 && o & SUN != 0 && sun_above(m, nodes, slot, i) { new = 15 } else {
-                for d in 0..6u64 {
-                    let (s, j) = m.step(slot, i, d)
-                    if s == NOWHERE { continue }
-                    let near = m.lit(s, j, bank, m.optics(nodes, s, j))
-                    // A neighbour at least as bright as this node was cannot have had its light from here.
-                    if near > new && near >= old { new = near - 1 }
-                }
-            }
-        }
-        if new > 0 { r.bright[new.to_u64()].push(entry(slot, 6, i)) }
-        if new < old {
-            m.set_light(slot, i, bank, o, 0)
-            r.dark[old.to_u64()].push(entry(slot, 6, i))
-        }
-        if new != old && bank == 0 && (old == 15 || new == 15) {
-            // The column below falls into shadow, or comes out of it.
-            let (s, j) = m.step(slot, i, 4)
-            while s != NOWHERE {
-                let below = m.optics(nodes, s, j)
-                let sunny = m.lit(s, j, 0, below) == 15
-                if new < old {
-                    if !sunny { break }
-                    m.set_light(s, j, 0, below, 0)
-                    r.dark[15].push(entry(s, 4, j))
-                } else {
-                    if sunny || below & SUN == 0 { break }
-                    r.bright[15].push(entry(s, 4, j))
-                }
-                r.touch(mut m, s)
-                let (s2, j2) = m.step(s, j, 4)
-                s = s2
-                j = j2
-            }
-        }
+        // Nodes at least this bright cannot have had their light from any of these.
+        let safe: u8 = 0
+        for c in list { safe = std.num.max(safe, c.level(bank)) }
+        if list.len() > 1 { safe += 1 }
+        for c in list { r.begin_at(mut m, nodes, bank, c, safe) }
         r.unspread(mut m, nodes, bank)
         r.settle(mut m, nodes, bank, 15)
         r.spread(mut m, nodes, bank)
+    }
+}
+
+/// Works out the first light of a replaced node, and what becomes of the sunlight below it.
+@overflow(wrap)
+priv fn Relight.begin_at(mut r: Relight, mut m: WorldMap, nodes: Nodes, bank: u8, c: Replaced, safe: u8) {
+    r.touch(mut m, c.slot)
+    let o = m.optics(nodes, c.slot, c.i)
+    let old = c.level(bank)
+    let new = o & 15
+    if o & CLEAR != 0 {
+        if bank == 0 && o & SUN != 0 && sun_above(m, nodes, c.slot, c.i) { new = 15 } else {
+            for d in 0..6u64 {
+                let (s, j) = m.step(c.slot, c.i, d)
+                if s == NOWHERE { continue }
+                let near = m.lit(s, j, bank, m.optics(nodes, s, j))
+                if near > new && near >= safe { new = near - 1 }
+            }
+        }
+    }
+    if new > 0 { r.bright[new.to_u64()].push(entry(c.slot, 6, c.i)) }
+    if new < old {
+        m.set_light(c.slot, c.i, bank, o, 0)
+        r.dark[old.to_u64()].push(entry(c.slot, 6, c.i))
+    }
+    if new == old || bank != 0 || old != 15 && new != 15 { return }
+    // The column below falls into shadow, or comes out of it.
+    let (s, j) = m.step(c.slot, c.i, 4)
+    while s != NOWHERE {
+        let below = m.optics(nodes, s, j)
+        let sunny = m.lit(s, j, 0, below) == 15
+        if new < old {
+            if !sunny { break }
+            m.set_light(s, j, 0, below, 0)
+            r.dark[15].push(entry(s, 4, j))
+        } else {
+            if sunny || below & SUN == 0 { break }
+            r.bright[15].push(entry(s, 4, j))
+        }
+        r.touch(mut m, s)
+        let (s2, j2) = m.step(s, j, 4)
+        s = s2
+        j = j2
     }
 }
 

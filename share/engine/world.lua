@@ -894,5 +894,6 @@ function E.open_world()
 	load_state()
 	E.open_objects(world)
 	E.open_environment(world)
+	E.open_nature(world)
 	E.open_viewers(world)
 end

@@ -27,7 +27,7 @@ pub fn bl_viewer(world: u64, peer: i32, there: i32) {
     })
 }
 
-priv fn in_short(x: f64) -> i32 { std.num.clamp(x, -32768.0, 32767.0).to_i32() }
+fn in_short(x: f64) -> i32 { std.num.clamp(x, -32768.0, 32767.0).to_i32() }
 priv fn in_count(x: f64) -> u32 { std.num.clamp(x, 0.0, 65535.0).to_u32() }
 
 /// Settings about sending, in the order of [[Manners]].

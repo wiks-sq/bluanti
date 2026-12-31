@@ -238,13 +238,28 @@ pub fn bl_force(world: u64, x: i32, y: i32, z: i32, on: i32) {
     std.hot.box_put<Live>(world, move w)
 }
 
-/// Works out which blocks are awake. `players` has the blocks of the players, three numbers each.
+/// Works out which blocks are awake. `players` has eleven numbers for each player: its block, how many blocks far it sees
+/// objects, its eyes, where it looks and its angle of view.
 @c_fn("bl_update_active")
-pub fn bl_update_active(world: u64, players: [i32], range: i32) {
+pub fn bl_update_active(world: u64, players: [f32], range: i32) {
+    for x in players { if !x.is_finite() { return } }
     let w = std.hot.box_take<Live>(world)
+    let near = std.num.clamp(range, 0, 64)
     let places: Vec<Pos> = []
-    for i in 0..players.len() / 3 { places.push(Pos.at(players[3 * i], players[3 * i + 1], players[3 * i + 2])) }
-    w.active.update(places, std.num.clamp(range, 0, 64))
+    let seen: Vec<Pos> = []
+    for i in 0..players.len() / 11 {
+        let one = players[11 * i..11 * i + 11]
+        let at = Pos.at(in_short(one[0].to_f64()), in_short(one[1].to_f64()), in_short(one[2].to_f64()))
+        places.push(at)
+        let far = std.num.clamp(in_short(one[3].to_f64()), 0, 64)
+        if far <= near { continue }
+        let cone = Cone.new([one[4], one[5], one[6]], [one[7], one[8], one[9]], one[10], far.to_f32() * 160.0)
+        for dx in -far..=far { for dy in -far..=far { for dz in -far..=far {
+            let q = Pos.at(at.x + dx, at.y + dy, at.z + dz)
+            if cone.sees(q) is .Some(_) { seen.push(q) }
+        } } }
+    }
+    w.active.update(places, near, seen)
     std.hot.box_put<Live>(world, move w)
 }
 
@@ -273,7 +288,8 @@ pub fn bl_block_status(world: u64, x: i32, y: i32, z: i32) -> i32 {
 }
 
 /// Goes to the next block that wakes up and takes its objects out. Leaves in the mailbox: position, time it was last awake,
-/// seconds since then, and the objects with kind, position and data. Returns -1 when all are awake.
+/// seconds since then, how many objects and kinds of nodes follow, the objects with kind, position and data, and the kinds
+/// of nodes that have loading block modifiers. Returns -1 when all are awake.
 @c_fn("bl_wake_next")
 pub fn bl_wake_next(world: u64, now: u32, cleared: u32) -> i64 {
     provide { std.Unsafe, LuaVm, std.sys.Clock.Live, std.sys.SystemStdio } {
@@ -282,13 +298,14 @@ pub fn bl_wake_next(world: u64, now: u32, cleared: u32) -> i64 {
             let .Some(b) = w.wake_next(now, cleared) else { return -1 }
             if std.mem.take(mut w.trouble_soft) is .Some(why) { say_log(1, why) }
             let out: Vec<u8> = []
-            for n in [b.at.x.cast_unsigned(), b.at.y.cast_unsigned(), b.at.z.cast_unsigned(), b.stamp, b.away, b.sleepers.len().to_u32()] { push_number(mut out, n.to_u64()) }
+            for n in [b.at.x.cast_unsigned(), b.at.y.cast_unsigned(), b.at.z.cast_unsigned(), b.stamp, b.away, b.sleepers.len().to_u32(), b.kinds.len().to_u32()] { push_number(mut out, n.to_u64()) }
             for s in b.sleepers {
                 push_number(mut out, s.kind.to_u64())
                 for x in s.pos { push_float(mut out, x) }
                 push_number(mut out, s.data.len())
                 out.push_bytes(s.data)
             }
+            for k in b.kinds { push_half(mut out, k.to_u32()) }
             w.answer(out)
         }) ?? -1
     }
