@@ -38,8 +38,9 @@ priv fn Ore.fits(o: Ore, id: u16) -> bool {
     false
 }
 
+/// Whether the ore appears in the biome of column `i`. Without a map of biomes it appears everywhere.
 @inline
-priv fn Ore.lives_in(o: Ore, biome: u16) -> bool { o.biomes.len() == 0 || o.biomes.contains(biome) }
+priv fn Ore.lives_in(o: Ore, biome_of: [u16], i: u64) -> bool { o.biomes.len() == 0 || biome_of.is_empty() || o.biomes.contains(biome_of[i]) }
 
 /// Whether `list` has any biome found in the chunk.
 priv fn any_present(list: [u16], present: [bool]) -> bool {
@@ -62,7 +63,7 @@ pub fn place_ores(w: World, mut vol: Volume, blockseed: u32, lo: Pos, hi: Pos, b
     for o in w.ores {
         let y0 = std.num.max(lo.y, o.y_min)
         let y1 = std.num.min(hi.y, o.y_max)
-        if y0 <= y1 && o.size < y1 - y0 + 1 && any_present(o.biomes, present) {
+        if y0 <= y1 && o.size < y1 - y0 + 1 && (biome_of.is_empty() || any_present(o.biomes, present)) {
             let a = Pos.at(lo.x, y0, lo.z)
             let b = Pos.at(hi.x, y1, hi.z)
             match o.kind {
@@ -97,7 +98,7 @@ priv fn Ore.scatter(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos
         let y0 = r.range(a.y, b.y - n + 1)
         let z0 = r.range(a.z, b.z - n + 1)
         if o.use_noise && o.noise.at3(x0.to_f32(), y0.to_f32(), z0.to_f32(), w.seed) < o.threshold { continue }
-        if !o.lives_in(biome_of[column_of(a, b, x0, z0)]) { continue }
+        if !o.lives_in(biome_of, column_of(a, b, x0, z0)) { continue }
         for z in z0..z0 + n {
             for y in y0..y0 + n {
                 let i = vol.index(x0, y, z)
@@ -139,7 +140,7 @@ priv fn Ore.sheet(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, 
     for z in a.z..=b.z {
         for x in a.x..=b.x {
             let n = noise[i]
-            let here = o.lives_in(biome_of[i])
+            let here = o.lives_in(biome_of, i)
             i += 1
             if n < o.threshold || !here { continue }
             let height = r.range(o.column_min, o.column_max)
@@ -162,7 +163,7 @@ priv fn Ore.puff(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, b
         for x in a.x..=b.x {
             let at = i
             i += 1
-            if noise[at] < o.threshold || !o.lives_in(biome_of[at]) { continue }
+            if noise[at] < o.threshold || !o.lives_in(biome_of, at) { continue }
             if tops.len() == 0 {
                 tops = plane(o.puff_top, 0, a, b, mut s)
                 bottoms = plane(o.puff_bottom, 0, a, b, mut s)
@@ -197,7 +198,7 @@ priv fn Ore.blob(o: Ore, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [
         let x0 = r.range(a.x, b.x - n + 1)
         let y0 = r.range(a.y, b.y - n + 1)
         let z0 = r.range(a.z, b.z - n + 1)
-        if !o.lives_in(biome_of[column_of(a, b, x0, z0)]) { continue }
+        if !o.lives_in(biome_of, column_of(a, b, x0, z0)) { continue }
         let ready = false
         for z in 0..n {
             for y in 0..n {
@@ -240,7 +241,7 @@ priv fn Ore.vein(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, b
             let at = vol.index(a.x, a.y + y.to_i32(), a.z + z.to_i32())
             let filled = false
             for x in 0..nx {
-                if !o.fits(vol.ids[at + x]) || !o.lives_in(biome_of[nx * z + x]) { continue }
+                if !o.fits(vol.ids[at + x]) || !o.lives_in(biome_of, nx * z + x) { continue }
                 if !filled {
                     fa.row(y, z, mut one)
                     fb.row(y, z, mut two)
@@ -264,7 +265,7 @@ priv fn Ore.stratum(o: Ore, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of
         for x in a.x..=b.x {
             let at = i
             i += 1
-            if !o.lives_in(biome_of[at]) { continue }
+            if !o.lives_in(biome_of, at) { continue }
             let y0 = a.y
             let y1 = b.y
             if o.use_noise {

@@ -1,0 +1,74 @@
+/// Lines through the world, ways to walk, and trees.
+namespace bluanti
+
+/// A block with a floor of solid nodes at the bottom, and what `more` puts on it.
+priv fn room(more: [(i32, i32, i32)]) -> WorldMap {
+    let m = WorldMap.new()
+    let b = Block.blank()
+    for i in 0..BLOCK { b.ids[i] = if i.to_u32() >> 4 & 15 == 0 { 200 } else { AIR } }
+    for (x, y, z) in more { b.ids[within(Pos.at(x, y, z))] = 200 }
+    let _ = m.insert(Pos {}, move b)
+    m
+}
+
+test "a ray meets objects and nodes in the order of their distance" {
+    let m = room([(9, 3, 5)])
+    let ray = Ray.new([20.0, 30.0, 50.0], [120.0, 30.0, 50.0], false, [])
+    ray.meet(7, [60.0, 30.0, 50.0], Box { lo: [-5.0; 3], hi: [5.0; 3] }, .None, false)
+    ray.meet(8, [60.0, 90.0, 50.0], Box { lo: [-5.0; 3], hi: [5.0; 3] }, .None, false)
+    let shapes = Shapes.new()
+    let first = ray.next(m, shapes) ?? Hit {}
+    assert first.object == 7 && first.point == [55.0, 30.0, 50.0] && first.normal == [-1.0, 0.0, 0.0]
+    let second = ray.next(m, shapes) ?? Hit { object: 9 }
+    assert second.object == 0 && second.under == Pos.at(9, 3, 5) && second.above == Pos.at(8, 3, 5)
+    assert second.point == [85.0, 30.0, 50.0]
+    assert ray.next(m, shapes) is .None
+}
+
+/// Whether each step of a way goes to a neighbour, at most `jump` up and `drop` down.
+priv fn walkable(way: [Pos], jump: i32, drop: i32) -> bool {
+    for i in 1..way.len() {
+        let (a, b) = (way[i - 1], way[i])
+        if (a.x - b.x).abs() + (a.z - b.z).abs() != 1 || b.y - a.y > jump || a.y - b.y > drop { return false }
+    }
+    true
+}
+
+test "a way leads around a wall or over it" {
+    let n = Nodes.new()
+    n.define("solid", 200, WALKABLE, 0, .None)
+    // A wall two nodes high with a gap at the far end.
+    let wall: Vec<(i32, i32, i32)> = []
+    for z in 0..12i32 {
+        wall.push((8, 1, z))
+        wall.push((8, 2, z))
+    }
+    let m = room(wall)
+    let (from, to) = (Pos.at(5, 1, 5), Pos.at(11, 1, 5))
+    for dijkstra in [false, true] {
+        let around = find_path(m, n, from, to, 10, 1, 1, dijkstra)
+        assert around.len() == 21 && around[0] == from && around[20] == to && walkable(around, 1, 1)
+        let over = find_path(m, n, from, to, 10, 2, 2, dijkstra)
+        assert over.len() == 7 && over[3] == Pos.at(8, 3, 5) && walkable(over, 2, 2)
+        assert find_path(m, n, from, to, 2, 1, 1, dijkstra).is_empty()
+        assert find_path(m, n, from, Pos.at(8, 1, 5), 10, 1, 1, dijkstra).is_empty()
+    }
+}
+
+/// The nodes of a block of air after a tree grew near its top, and whether its rules made sense.
+priv fn grown(axiom: str) -> (Vec<u16>, bool) {
+    let tree = Tree { axiom: std.bytes.of_str(axiom), rules: [[], [], [], []], trunk: 300, leaves: 301, angle: 90, iterations: 2, seed: .Some(1) }
+    let ids: Vec<u16> = Vec.filled(BLOCK, AIR)
+    let light: Vec<u8> = Vec.filled(BLOCK, 0)
+    let param2: Vec<u8> = Vec.filled(BLOCK, 0)
+    let ok = tree.grow(Box3.over(Pos {}, Pos {}), mut ids, mut light, mut param2, Pos.at(8, 12, 8))
+    (ids, ok)
+}
+
+test "a tree grows by its rules and stays inside the box" {
+    let (ids, ok) = grown("TTTTTTTT")
+    assert ok
+    for y in 0..16i32 { assert (ids[within(Pos.at(8, y, 8))] == 300) == (y >= 12) }
+    let (_, closed) = grown("T]")
+    assert !closed
+}

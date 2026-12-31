@@ -298,17 +298,24 @@ function core.decode_base64(s)
 	if #s % 4 > 1 and not s:find("=", 1, true) then s = s .. ("="):rep(4 - #s % 4) end
 	return convert(3, 0, s)
 end
+local METHODS = { deflate = 0, raw_deflate = 1, zstd = 2 }
+local function read_method(name)
+	if name == nil then return "deflate" end
+	name = text(name, 2, 3)
+	if METHODS[name] then return name end
+	E.deprecated('Unknown compression method "' .. name .. '", defaulting to "deflate". You should pass a valid value.', 3)
+	return "deflate"
+end
 function core.compress(s, method, level)
-	method = method or "deflate"
-	if method == "deflate" then return convert(4, level and level >= 0 and level or 6, text(s, 1)) end
-	if method == "zstd" then return convert(6, level or 3, text(s, 1)) end
-	error("Invalid or unsupported compression method '" .. tostring(method) .. "'", 2)
+	method = read_method(method)
+	if method == "deflate" or method == "raw_deflate" then
+		return convert(method == "deflate" and 4 or 8, level and level >= 0 and level or 6, text(s, 1))
+	end
+	return convert(6, level or 3, text(s, 1))
 end
 function core.decompress(s, method)
-	method = method or "deflate"
-	local what = method == "deflate" and 5 or method == "zstd" and 7
-	if not what then error("Invalid or unsupported compression method '" .. tostring(method) .. "'", 2) end
-	return convert(what, 0, text(s, 1)) or error("decompress: the data is damaged or too large", 2)
+	method = read_method(method)
+	return convert(method == "deflate" and 5 or method == "zstd" and 7 or 9, 0, text(s, 1)) or error("decompress: the data is damaged or too large", 2)
 end
 local crc_table = E.ffi.new("uint32_t[256]")
 for i = 0, 255 do

@@ -1,0 +1,29 @@
+# A comment
+msgid ""
+msgstr ""
+"Language: xx\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+msgid "Good day"
+msgstr "Hyvää "
+"päivää"
+
+msgctxt "menu"
+msgid "Good day"
+msgstr "Valikon päivä"
+
+#, fuzzy
+msgid "Fuzzy"
+msgstr "Sumea"
+
+msgid "Escaped"
+msgstr "\ttab \"quoted\" \x41\101\u00e4\U0001F600\q end"
+
+msgid "@1 apple"
+msgid_plural "@1 apples"
+msgstr[0] "@1 omena"
+msgstr[1] "@1 omenaa"
+msgstr[2] "@1 omenoita"
+
+msgid "Menu" excess
+msgstr "Lista"

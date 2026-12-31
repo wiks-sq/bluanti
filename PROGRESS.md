@@ -10,9 +10,12 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] Item stacks, inventories, crafting, tools, settings, schematics, JSON, colours, checked by calling them in both servers
 - [x] The world as mods see it: nodes, light after every change, metadata, timers, searches, VoxelManip, noise and random
   numbers
-- [x] Entities, dropped items, collisions, attachments, active blocks and node timers. With the two lines above, 36,783 calls
-  give Luanti's results; 260 entities on an obstacle course are in the same place to the last bit for 45 steps
-- [ ] Raycasts, placing schematics and trees, path finding; pass devtest's unit tests
+- [x] Entities, dropped items, collisions, attachments, active blocks and node timers: 260 entities on an obstacle course
+  are in the same place to the last bit for 45 steps
+- [x] Raycasts, node boxes, path finding, placing and saving schematics, growing trees, ores and decorations on a
+  VoxelManip, climate, AreaStore, translations (.tr, .po, .mo). With the three lines above, over 40,000 calls give Luanti's
+  results
+- [ ] Pass devtest's unit tests: needs async jobs and map generator scripts in Lua states of their own
 - [x] The map's own settings (`map_meta.txt`), also when mods change them
 - [ ] Mod storage on disk, scripts for map generator threads
 - [x] Block format 29, zstd, `map.sqlite`: every block of the four reference worlds is unchanged after bluanti rewrites it

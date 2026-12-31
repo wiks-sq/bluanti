@@ -1,0 +1,177 @@
+/// Trees that grow by rules for rewriting text (L-systems), ported from Luanti's `treegen.cpp`.
+namespace bluanti
+
+@derive(Copy, Eq)
+pub enum Trunk { Single, Double, Crossed }
+
+pub struct Tree {
+    pub axiom: Vec<u8> = []
+    /// What `A` to `D` turn into.
+    pub rules: Vec<Vec<u8>> = []
+    pub trunk: u16 = IGNORE
+    pub leaves: u16 = IGNORE
+    pub leaves2: u16 = IGNORE
+    pub fruit: u16 = IGNORE
+    pub leaves2_chance: i32 = 0
+    pub fruit_chance: i32 = 0
+    /// In degrees.
+    pub angle: i32 = 0
+    pub iterations: i32 = 0
+    pub random_level: i32 = 0
+    pub kind: Trunk = .Single
+    /// Branches are one node thick, whatever the trunk is.
+    pub thin: bool = false
+    /// Without one, the place of the tree decides.
+    pub seed: Option<i32> = .None
+}
+
+pub fn Tree.read(nodes: Nodes, v: view Value) -> Tree {
+    let leaves = v.get("leaves").text("")
+    let leaves2 = v.get("leaves2").text(leaves)
+    let chance = if leaves2 == "" { 0 } else { v.get("leaves2_chance").int(0) }
+    let fruit = v.get("fruit").text("air")
+    let rules: Vec<Vec<u8>> = []
+    for name in ["rules_a", "rules_b", "rules_c", "rules_d"] { rules.push(std.bytes.of_str(v.get(name).text(""))) }
+    Tree {
+        axiom: std.bytes.of_str(v.get("axiom").text("")), rules, trunk: nodes.id(v.get("trunk").text("")), leaves: nodes.id(leaves)
+        leaves2: if chance != 0 { nodes.id(leaves2) } else { IGNORE }, fruit: nodes.id(fruit), leaves2_chance: chance
+        fruit_chance: if fruit == "" { 0 } else { v.get("fruit_chance").int(0) }, angle: v.get("angle").int(0), iterations: v.get("iterations").int(0)
+        random_level: v.get("random_level").int(0)
+        kind: match v.get("trunk_type").text("") {
+            "double" => .Double
+            "crossed" => .Crossed
+            _ => .Single
+        }
+        thin: v.get("thin_branches").flag(false), seed: if v.get("seed") is .Num(_) { .Some(v.get("seed").int(0)) } else { .None }
+    }
+}
+
+/// A turn about an axis of length one as a matrix, column by column.
+priv fn about(angle: f32, axis: [f32; 3]) -> [[f32; 3]; 3] {
+    let c = std.f32.cos(angle)
+    let s = std.f32.sin(angle)
+    let t = 1.0 - c
+    let x = axis[0]
+    let y = axis[1]
+    let z = axis[2]
+    [[t * x * x + c, t * x * y + s * z, t * x * z - s * y], [t * y * x - s * z, t * y * y + c, t * y * z + s * x], [t * z * x + s * y, t * z * y - s * x, t * z * z + c]]
+}
+
+priv fn combined(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let out = a
+    for i in 0..3u64 { for k in 0..3u64 { out[i][k] = a[0][k] * b[i][0] + a[1][k] * b[i][1] + a[2][k] * b[i][2] } }
+    out
+}
+
+@inline
+priv fn rounded(v: f32) -> i32 { (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i32() << 16 >> 16 }
+@inline
+priv fn node_of(p: [f32; 3], x: i32, y: i32, z: i32) -> Pos { Pos.at(rounded(p[0] + x.to_f32()), rounded(p[1] + y.to_f32()), rounded(p[2] + z.to_f32())) }
+
+/// Length of a text as Luanti counts it, in 16 bits. Longer ones lose their end, or everything.
+@inline
+@overflow(wrap)
+priv fn short_length(text: Vec<u8>) -> u64 { std.num.max((text.len() & 0xffff).to_i32() << 16 >> 16, 0).to_u64() }
+
+/// Rewrites the axiom as often as the tree says.
+priv fn Tree.rewrite(t: Tree, rounds: i32, mut r: Lcg) -> Vec<u8> {
+    let text = t.axiom.clone()
+    for _ in 0..rounds {
+        let out: Vec<u8> = []
+        for i in 0..short_length(text) {
+            let c = text[i]
+            if c >= 65 && c <= 68 { out.push_bytes(t.rules[(c - 65).to_u64()]) } else if c >= 97 && c <= 100 {
+                // Nine times out of ten for `a`, down to six for `d`.
+                if 106 - c.to_i32() >= r.range(1, 10) { out.push_bytes(t.rules[(c - 97).to_u64()]) }
+            } else { out.push(c) }
+        }
+        text = out
+    }
+    text
+}
+
+@inline
+priv fn put_plain(mut ids: [u16], mut light: [u8], mut param2: [u8], i: u64, id: u16) {
+    ids[i] = id
+    light[i] = 0
+    param2[i] = 0
+}
+@inline
+priv fn is_free(id: u16) -> bool { id == AIR || id == IGNORE }
+
+priv fn Tree.put_trunk(t: Tree, area: Box3, mut ids: [u16], mut light: [u8], mut param2: [u8], p: Pos) {
+    if !area.holds(p) { return }
+    let i = area.index(p)
+    if is_free(ids[i]) || ids[i] == t.leaves || ids[i] == t.leaves2 || ids[i] == t.fruit { put_plain(mut ids, mut light, mut param2, i, t.trunk) }
+}
+
+/// One of many leaves, which can be missing or a fruit instead. `r` is a generator of its own.
+priv fn Tree.put_leaf(t: Tree, area: Box3, mut ids: [u16], mut light: [u8], mut param2: [u8], p: Pos, move r: Lcg, alone: bool) {
+    let id = if r.range(1, 100) > 100 - t.leaves2_chance { t.leaves2 } else { t.leaves }
+    if !area.holds(p) { return }
+    let i = area.index(p)
+    if !is_free(ids[i]) { return }
+    if !alone {
+        if t.fruit_chance > 0 { if r.range(1, 100) > 100 - t.fruit_chance { id = t.fruit } } else if r.range(1, 100) <= 20 { return }
+    }
+    put_plain(mut ids, mut light, mut param2, i, id)
+}
+
+/// Grows the tree at `p` inside a box of nodes. False when the rules close a bracket that they did not open.
+@overflow(wrap)
+pub fn Tree.grow(t: Tree, area: Box3, mut ids: [u16], mut light: [u8], mut param2: [u8], p: Pos) -> bool {
+    let r = Lcg.new((if t.seed is .Some(s) { s + 14002 } else { p.x * 2 + p.y * 4 + p.z }).cast_unsigned())
+    let rounds = t.iterations << 16 >> 16
+    if t.random_level > 0 { rounds -= r.range(0, t.random_level) }
+    let angle = (t.angle.to_f64() * std.f64.PI / 180.0).to_f32()
+    let wide = angle + (r.range(0, 1).to_f64() * std.f64.PI / 180.0).to_f32()
+    let text = t.rewrite(std.num.max(rounds, 2), mut r)
+    let facing = about((std.f64.PI / 2.0).to_f32(), [0.0, 0.0, 1.0])
+    let at = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+    let saved: Vec<([[f32; 3]; 3], [f32; 3])> = []
+    let sides: Vec<(i32, i32)> = match t.kind {
+        .Single => []
+        .Double => [(1, 0), (0, 1), (1, 1)]
+        .Crossed => [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    }
+    for (x, z) in sides { t.put_trunk(area, mut ids, mut light, mut param2, node_of(at, x, -1, z)) }
+    for i in 0..short_length(text) {
+        let sign = text[i]
+        if sign == 84 || sign == 70 {
+            // `T` and `F` draw the trunk, and branches of `F` have leaves around them.
+            let branch = sign == 70 && !saved.is_empty()
+            t.put_trunk(area, mut ids, mut light, mut param2, node_of(at, 0, 0, 0))
+            if !t.thin || sign == 70 && !branch { for (x, z) in sides { t.put_trunk(area, mut ids, mut light, mut param2, node_of(at, x, 0, z)) } }
+            if branch {
+                let around: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                for corner in 0..8i32 {
+                    let near = [at[0] + ((corner >> 2) * 2 - 1).to_f32(), at[1] + ((corner >> 1 & 1) * 2 - 1).to_f32(), at[2] + ((corner & 1) * 2 - 1).to_f32()]
+                    for (x, z) in around { t.put_leaf(area, mut ids, mut light, mut param2, node_of(near, x, 0, z), Lcg.new(r.next()), false) }
+                }
+            }
+        } else if sign == 102 { t.put_leaf(area, mut ids, mut light, mut param2, node_of(at, 0, 0, 0), Lcg.new(r.next()), true) } else if sign == 82 {
+            let q = node_of(at, 0, 0, 0)
+            if area.holds(q) && is_free(ids[area.index(q)]) { put_plain(mut ids, mut light, mut param2, area.index(q), t.fruit) }
+        }
+        match sign {
+            // G, T, F, f and R go one node ahead.
+            71 | 84 | 70 | 102 | 82 => at = [at[0] + facing[0][0], at[1] + facing[0][1], at[2] + facing[0][2]]
+            91 => saved.push((facing, at))
+            93 => {
+                if saved.is_empty() { return false }
+                let (f, a) = saved[saved.len() - 1]
+                facing = f
+                at = a
+                saved.truncate(saved.len() - 1)
+            }
+            43 => facing = combined(facing, about(wide, [0.0, 0.0, 1.0]))
+            45 => facing = combined(facing, about(wide, [0.0, 0.0, -1.0]))
+            38 => facing = combined(facing, about(wide, [0.0, 1.0, 0.0]))
+            94 => facing = combined(facing, about(wide, [0.0, -1.0, 0.0]))
+            42 => facing = combined(facing, about(angle, [1.0, 0.0, 0.0]))
+            47 => facing = combined(facing, about(angle, [-1.0, 0.0, 0.0]))
+            _ => {}
+        }
+    }
+    true
+}

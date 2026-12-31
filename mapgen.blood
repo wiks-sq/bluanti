@@ -175,6 +175,14 @@ pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
     } else if i == 11 && v.lit { spread(mut m.vol, 0, mut m.flood) } else if i == 12 && v.lit && m.glowing { spread(mut m.vol, 4, mut m.flood) }
 }
 
+/// Places the ores of the game, or the decorations when `what` is not 0, in another box of nodes. Only with `what` 2 do the
+/// biomes and heights of this chunk count.
+pub fn Maker.strew(mut m: Maker, w: World, mut vol: Volume, what: i32, seed: u32, lo: Pos, hi: Pos) {
+    if what == 0 { place_ores(w, mut vol, seed, lo, hi, [], mut m.scratch, mut m.field_a, mut m.field_b) } else if what == 1 || m.flat { place_decorations(w, mut vol, seed, lo, hi, [], []) } else {
+        place_decorations(w, mut vol, seed, lo, hi, m.biome_of, m.height)
+    }
+}
+
 /// Fills what is empty with one kind of node.
 priv fn Maker.fill(mut m: Maker, w: World) {
     m.vol.notes.clear()
@@ -515,4 +523,36 @@ priv fn Maker.dust(mut m: Maker, w: World) {
             if w.nodes.has(id, DUSTY) && w.nodes.has(id, WALKABLE) && id != dust { m.vol.put(i + nx, dust, 0) }
         }
     }
+}
+
+/// A height where players can start, or 31007 where they should not, such as in rivers and the sea.
+@overflow(wrap)
+pub fn V7.spawn_level(v: V7, seed: i32, x: i32, z: i32) -> i32 {
+    if v.single { return 0 }
+    let fx = x.to_f32()
+    let fz = z.to_f32()
+    if v.ridges && std.f32.abs(v.ridge_uwater.at2(fx, fz, seed) * 2.0) <= 0.2 { return 31007 }
+    let highest = std.num.max(std.num.max(v.terrain_alt.offset, v.terrain_base.offset), (v.water_level + 16).to_f32()).to_i32()
+    let y = v.base_level(seed, fx, fz).to_i32()
+    if !v.mountains { return if y < v.water_level || y > highest { 31007 } else { y + 2 } }
+    let mountain = std.num.max(v.mount_height.at2(fx, fz, seed), 1.0)
+    for _ in 0..256 {
+        if y > highest { break }
+        let solid = v.mountain.at3(fx, (y + 1).to_f32(), fz, seed) - (y + 1 - v.mount_zero).to_f32() / mountain >= 0.0
+        if !solid { return if y <= v.water_level { 31007 } else { y + 1 } }
+        y += 1
+    }
+    31007
+}
+
+/// Height of the ground without mountains.
+priv fn V7.base_level(v: V7, seed: i32, x: f32, z: f32) -> f32 {
+    let mix = std.num.max(std.num.min(v.height_select.at2(x, z, seed), 1.0), 0.0)
+    let base = v.terrain_base
+    let alt = v.terrain_alt
+    base.persist = v.terrain_persist.at2(x, z, seed)
+    alt.persist = base.persist
+    let low = base.at2(x, z, seed)
+    let high = alt.at2(x, z, seed)
+    if high > low { high } else { low * mix + high * (1.0 - mix) }
 }

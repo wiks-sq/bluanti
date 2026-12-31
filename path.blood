@@ -1,0 +1,280 @@
+/// Finding a way for something that walks, ported from Luanti's `pathfinder.cpp`. Ways of the same length are as good as
+/// each other, so everything that decides between them has to happen in the same order.
+namespace bluanti
+
+/// What it takes to go one node to the side.
+@derive(Copy)
+priv struct Cost { known: bool = false, valid: bool = false, value: i32 = 0, rise: i32 = 0 }
+
+@derive(Copy)
+priv struct Spot {
+    /// Something can stand here.
+    valid: bool = false
+    target: bool = false
+    source: bool = false
+    closed: bool = false
+    open: bool = false
+    total: i32 = -1
+    estimate: i32 = -1
+    /// The way back.
+    from: Pos = Pos {}
+}
+
+pub struct Finder {
+    priv lo: Pos
+    priv hi: Pos
+    priv goal: Pos
+    priv jump: i32
+    priv drop: i32
+    priv spots: Vec<Spot> = []
+    priv costs: Vec<[Cost; 4]> = []
+    /// Place in `spots` by position.
+    priv places: Map<Pos, u64> = Map.new()
+}
+
+/// Longer ways are cut off.
+priv const LONGEST_WAY: u64 = 699
+priv const WAYS: [Pos; 4] = [Pos { x: 1, y: 0, z: 0 }, Pos { x: -1, y: 0, z: 0 }, Pos { x: 0, y: 0, z: 1 }, Pos { x: 0, y: 0, z: -1 }]
+
+@inline
+@overflow(wrap)
+priv fn cut_short(v: i64) -> i32 { (v << 48 >> 48).to_i32() }
+
+priv fn kind_at(m: WorldMap, p: Pos) -> u16 {
+    let slot = m.find(block_of(p))
+    if slot == NOWHERE { IGNORE } else { m.blocks[slot.to_u64()].ids[within(p)] }
+}
+priv fn blocks_way(n: Nodes, id: u16) -> bool { n.has(id, WALKABLE) }
+
+/// Finds a way from `source` to `target`, at most `around` nodes outside the box between them. Empty when there is none.
+pub fn find_path(m: WorldMap, n: Nodes, source: Pos, target: Pos, around: i64, jump: i32, drop: i32, dijkstra: bool) -> Vec<Pos> {
+    let f = Finder {
+        lo: Pos.at(cut_short(std.num.min(source.x, target.x).to_i64() - around), cut_short(std.num.min(source.y, target.y).to_i64() - around), cut_short(std.num.min(source.z, target.z).to_i64() - around))
+        hi: Pos.at(cut_short(std.num.max(source.x, target.x).to_i64() + around), cut_short(std.num.max(source.y, target.y).to_i64() + around), cut_short(std.num.max(source.z, target.z).to_i64() + around))
+        goal: target, jump, drop
+    }
+    if blocks_way(n, kind_at(m, target)) || blocks_way(n, kind_at(m, source)) { return [] }
+    let start = f.ground_below(m, n, source, drop)
+    let end = f.ground_below(m, n, target, jump)
+    let first = f.spot(m, n, start)
+    let last = f.spot(m, n, end)
+    if !f.spots[first].valid || !f.spots[last].valid { return [] }
+    f.spots[last].target = true
+    f.spots[first].source = true
+    f.spots[first].total = 0
+    let found = if dijkstra { f.all_costs(m, n, start) } else { f.best_first(m, n, start, end) }
+    if !found { return [] }
+    let back: Vec<Pos> = []
+    let at = end
+    while back.len() < LONGEST_WAY {
+        let i = f.spot(m, n, at)
+        if !f.spots[i].valid { break }
+        back.push(at)
+        if f.spots[i].source { break }
+        at = at.plus(f.spots[i].from)
+    }
+    let out: Vec<Pos> = []
+    if start != source { out.push(source) }
+    for i in 0..back.len() { out.push(back[back.len() - 1 - i]) }
+    if end != target { out.push(target) }
+    out
+}
+
+/// The place in the list for a position. New ones are looked at first.
+priv fn Finder.spot(mut f: Finder, m: WorldMap, n: Nodes, p: Pos) -> u64 {
+    if f.places.get_view(p) is .Some(i) { return i }
+    let i = f.spots.len()
+    let here = kind_at(m, p)
+    let below = kind_at(m, Pos.at(p.x, p.y - 1, p.z))
+    f.spots.push(Spot { valid: here != IGNORE && below != IGNORE && !blocks_way(n, here) && blocks_way(n, below) })
+    f.costs.push([Cost {}; 4])
+    f.places.insert(p, i)
+    i
+}
+
+/// Stands on the first ground at most `most` nodes below, if there is any.
+priv fn Finder.ground_below(f: Finder, m: WorldMap, n: Nodes, p: Pos, most: i32) -> Pos {
+    if most == 0 { return p }
+    let at = p
+    let here = kind_at(m, at)
+    let down: u32 = 0
+    while here != IGNORE && !blocks_way(n, here) && at.y > f.lo.y && down <= most.cast_unsigned() {
+        at.y -= 1
+        down += 1
+        here = kind_at(m, at)
+    }
+    if at.y < f.lo.y || here == IGNORE || !blocks_way(n, here) { return p }
+    if down == 0 { return at }
+    if down - 1 <= most.cast_unsigned() { Pos.at(at.x, at.y + 1, at.z) } else { p }
+}
+
+/// What it takes to go from `p` one node to the side `d`.
+priv fn Finder.cost(f: Finder, m: WorldMap, n: Nodes, p: Pos, d: Pos) -> Cost {
+    let none = Cost { known: true }
+    let to = p.plus(d)
+    if to.x < f.lo.x || to.y < f.lo.y || to.z < f.lo.z || to.x > f.hi.x || to.y > f.hi.y || to.z > f.hi.z { return none }
+    let there = kind_at(m, to)
+    if there == IGNORE { return none }
+    if !blocks_way(n, there) {
+        let at = Pos.at(to.x, to.y - 1, to.z)
+        let id = kind_at(m, at)
+        if id == IGNORE { return none }
+        if blocks_way(n, id) { return Cost { known: true, valid: true, value: 1, rise: 0 } }
+        while id != IGNORE && !blocks_way(n, id) && at.y > f.lo.y {
+            at.y -= 1
+            id = kind_at(m, at)
+        }
+        if at.y >= f.lo.y && id != IGNORE && blocks_way(n, id) && to.y - at.y - 1 <= f.drop {
+            return Cost { known: true, valid: true, value: 2, rise: at.y - to.y + 1 }
+        }
+        return none
+    }
+    // Jumping needs room above both nodes.
+    let up = p
+    let at = to
+    let id = there
+    let over = kind_at(m, up)
+    while id != IGNORE && blocks_way(n, id) && at.y < f.hi.y {
+        if over == IGNORE || blocks_way(n, over) { return none }
+        at.y += 1
+        up.y += 1
+        id = kind_at(m, at)
+        over = kind_at(m, up)
+    }
+    if over == IGNORE || blocks_way(n, over) || at.y > f.hi.y || blocks_way(n, id) || at.y - to.y > f.jump { return none }
+    Cost { known: true, valid: true, value: 2, rise: at.y - to.y }
+}
+
+/// The cost of going from `p`, which is number `i`, in one of the four directions.
+priv fn Finder.cost_from(mut f: Finder, m: WorldMap, n: Nodes, i: u64, p: Pos, way: u64) -> Cost {
+    if !f.costs[i][way].known { f.costs[i][way] = f.cost(m, n, p, WAYS[way]) }
+    f.costs[i][way]
+}
+
+priv fn Finder.holds(f: Finder, p: Pos) -> bool {
+    p.x >= f.lo.x && p.y >= f.lo.y && p.z >= f.lo.z && p.x <= f.hi.x && p.y <= f.hi.y && p.z <= f.hi.z
+}
+
+/// A place on the way of [[Finder.all_costs]], with the next direction to try.
+@derive(Copy)
+priv struct Visit { at: Pos, i: u64, from: Pos, cost: i32, way: u64, found: bool }
+
+/// Follows every way as long as it is the shortest so far. Luanti calls itself for each step, this keeps a list.
+priv fn Finder.all_costs(mut f: Finder, m: WorldMap, n: Nodes, start: Pos) -> bool {
+    let shortest: i32 = -1
+    let first = f.spot(m, n, start)
+    if f.spots[first].target { return true }
+    let visits: Vec<Visit> = [Visit { at: start, i: first, from: Pos {}, cost: 0, way: 0, found: false }]
+    while !visits.is_empty() {
+        let top = visits.len() - 1
+        let v = visits[top]
+        if v.way == 4 {
+            if top == 0 { return v.found }
+            visits.truncate(top)
+            if v.found { visits[top - 1].found = true }
+            continue
+        }
+        visits[top].way += 1
+        if WAYS[v.way] == v.from { continue }
+        let cost = f.cost_from(m, n, v.i, v.at, v.way)
+        if !cost.valid { continue }
+        let d = Pos.at(WAYS[v.way].x, cost.rise, WAYS[v.way].z)
+        let to = v.at.plus(d)
+        if !f.holds(to) { continue }
+        let i = f.spot(m, n, to)
+        if !f.spots[i].valid { continue }
+        let total = v.cost + cost.value
+        if shortest > 0 && shortest < total {
+            // Gives up on this place, and forgets what was already found from it, as Luanti does.
+            visits[top].way = 4
+            visits[top].found = false
+            continue
+        }
+        if f.spots[i].total >= 0 && f.spots[i].total <= total { continue }
+        let back = Pos.at(-d.x, -d.y, -d.z)
+        f.spots[i].total = total
+        f.spots[i].from = back
+        if f.spots[i].target {
+            shortest = total
+            visits[top].found = true
+        } else { visits.push(Visit { at: to, i, from: back, cost: total, way: 0, found: false }) }
+    }
+    false
+}
+
+@inline
+priv fn Finder.is_worse(f: Finder, a: (Pos, u64), b: (Pos, u64)) -> bool {
+    f.spots[a.1].valid && f.spots[b.1].valid && f.spots[a.1].estimate > f.spots[b.1].estimate
+}
+
+/// Adds to a heap as the C++ library does.
+priv fn Finder.heap_push(f: Finder, mut heap: Vec<(Pos, u64)>, x: (Pos, u64)) {
+    heap.push(x)
+    let hole = heap.len() - 1
+    while hole > 0 {
+        let above = (hole - 1) / 2
+        if !f.is_worse(heap[above], x) { break }
+        heap[hole] = heap[above]
+        hole = above
+    }
+    heap[hole] = x
+}
+
+/// Takes the best from a heap that is not empty, also as the C++ library does: the gap goes all the way down first.
+priv fn Finder.heap_pop(f: Finder, mut heap: Vec<(Pos, u64)>) -> (Pos, u64) {
+    let best = heap[0]
+    let x = heap[heap.len() - 1]
+    let n = heap.len() - 1
+    heap.truncate(n)
+    if n == 0 { return best }
+    let hole: u64 = 0
+    while 2 * hole + 2 < n {
+        let child = 2 * hole + 2
+        if f.is_worse(heap[child], heap[child - 1]) { child -= 1 }
+        heap[hole] = heap[child]
+        hole = child
+    }
+    if n % 2 == 0 && 2 * hole + 2 == n {
+        heap[hole] = heap[n - 1]
+        hole = n - 1
+    }
+    while hole > 0 {
+        let above = (hole - 1) / 2
+        if !f.is_worse(heap[above], x) { break }
+        heap[hole] = heap[above]
+        hole = above
+    }
+    heap[hole] = x
+    best
+}
+
+priv fn Finder.to_go(f: Finder, p: Pos) -> i32 { (p.x - f.goal.x).abs() + (p.z - f.goal.z).abs() }
+
+/// Looks first where the rest of the way seems shortest.
+priv fn Finder.best_first(mut f: Finder, m: WorldMap, n: Nodes, start: Pos, end: Pos) -> bool {
+    let first = f.spot(m, n, start)
+    f.spots[first].estimate = f.to_go(end)
+    let heap: Vec<(Pos, u64)> = [(start, first)]
+    while !heap.is_empty() {
+        let (at, i) = f.heap_pop(mut heap)
+        if !f.holds(at) { continue }
+        f.spots[i].closed = true
+        f.spots[i].open = false
+        if !f.spots[i].valid { continue }
+        if at == end { return true }
+        for way in 0..4u64 {
+            let cost = f.cost_from(m, n, i, at, way)
+            if !cost.valid { continue }
+            let d = Pos.at(WAYS[way].x, cost.rise, WAYS[way].z)
+            let to = at.plus(d)
+            let j = f.spot(m, n, to)
+            if f.spots[j].closed || f.spots[j].open { continue }
+            f.spots[j].from = Pos.at(-d.x, -d.y, -d.z)
+            f.spots[j].total = f.spots[i].total + cost.value
+            f.spots[j].estimate = f.spots[j].total + f.to_go(to)
+            f.spots[j].open = true
+            f.heap_push(mut heap, (to, j))
+        }
+    }
+    false
+}

@@ -21,7 +21,7 @@ pub fn Registry.node(mut r: Registry, id: u16, name: str, def: Value) {
         r.nodes.define(name, id, node_flags(def), node_glow(def), node_turn(def))
         let form = Form.read(def, node_turn(def))
         if form.joins { r.joins.push((id, def.get("connects_to"))) }
-        r.shapes.define(id, move form)
+        r.shapes.define(id, node_point(def), move form)
     }
     let groups = def.get("groups")
     for group in groups.keys() {
@@ -47,6 +47,12 @@ priv fn node_flags(def: Value) -> u8 {
     if drawn == "airlike" || drawn == "liquid" || !ground { flags = flags | HOLLOW }
     if drawn == "normal" || drawn == "allfaces" || drawn == "allfaces_optional" || drawn.starts_with("glasslike") { flags = flags | DUSTY }
     flags
+}
+
+priv fn node_point(def: Value) -> u8 {
+    let how = def.get("pointable")
+    let point = if how.text("") == "blocking" { POINT_BLOCKING } else if how.flag(true) { POINTABLE } else { POINT_THROUGH }
+    if def.get("liquidtype").text("none") != "none" { point | POINT_LIQUID } else { point }
 }
 
 priv fn node_glow(def: Value) -> u8 { std.num.max(std.num.min(def.get("light_source").int(0), 14), 0).to_u8() }
@@ -171,7 +177,9 @@ priv fn Registry.make_schematic(r: Registry, d: view Value, replace: view Value)
         let name = n.get("name").text("")
         name = replace.get(name).text(name)
         let odds = (n.get("param1").int(n.get("prob").int(255)) & 255) >> 1
-        s.ids.push(r.nodes.id(name))
+        let id = r.nodes.id(name)
+        // Luanti takes air for names it does not know.
+        s.ids.push(if id == IGNORE && name != "ignore" { AIR } else { id })
         s.chance.push((odds | (if n.get("force_place").flag(false) { 128 } else { 0 })).to_u8())
         s.param2.push((n.get("param2").int(0) & 255).to_u8())
     }
@@ -199,6 +207,7 @@ priv fn Registry.make_decoration(r: Registry, d: Value, biomes: [Biome]) -> Deco
         nodes: if d.get("deco_type").text("") == "simple" { r.lookup_all(d.get("decoration")) } else { [] }
         height: std.num.max(d.get("height").int(1), 1), height_max: d.get("height_max").int(0), param2: d.get("param2").int(0) & 255, param2_max: d.get("param2_max").int(0) & 255
         schematic: if d.get("deco_type").text("") == "schematic" { r.make_schematic(d.get("schematic"), d.get("replacements")) } else { .None }
+        tree: if d.get("deco_type").text("") == "lsystem" { .Some(Tree.read(r.nodes, d.get("treedef"))) } else { .None }
         turn: if turn == "random" { 4 } else if turn == "90" { 1 } else if turn == "180" { 2 } else if turn == "270" { 3 } else { 0 }
     }
 }

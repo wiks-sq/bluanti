@@ -93,6 +93,11 @@ function core.get_dig_params(groups, caps, wear)
 	return best
 end
 
+function core.get_tool_wear_after_use(uses, wear)
+	uses, wear = E.wrap(number(uses, 1), 32), wear == nil and 0 or E.wrap(number(wear, 2), 16)
+	return E.wear_per_use(uses, wear)
+end
+
 -- Capabilities kept in a stack's metadata are JSON, where `times` is a list from level 0 up.
 local function caps_from_json(s)
 	local t = core.parse_json(s)

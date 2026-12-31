@@ -86,7 +86,7 @@ function core.register_decoration(def)
 	if offset < -1 or offset > 1 then error("register_decoration: check_offset out of range!  Allowed values: [-1, 0, 1]", 2) end
 	local copy = plain(def, 0)
 	if def.deco_type == "schematic" then
-		local schematic = E.load_schematic(def.schematic, def.replacements)
+		local schematic = E.get_schematic(def.schematic, def.replacements)
 		if not schematic then return nil end
 		copy.schematic = E.schematic_table(schematic, "all")
 	elseif def.deco_type == "simple" then

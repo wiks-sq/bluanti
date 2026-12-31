@@ -151,7 +151,7 @@ priv fn gather_form(m: WorldMap, shapes: Shapes, at: Pos, id: u16, param2: u8, m
     let f: view Form = shapes.form(shapes.which[id.to_u64()])
     if !f.walkable { return }
     boxes.clear()
-    f.boxes(param2, if f.joins { joined_sides(m, shapes, at, id) } else { 0 }, mut boxes)
+    f.boxes(f.solid, param2, if f.joins { joined_sides(m, shapes, at, id) } else { 0 }, mut boxes)
     let middle = [at.x.to_f32() * 10.0, at.y.to_f32() * 10.0, at.z.to_f32() * 10.0]
     for b in boxes { out.push(Obstacle { box: b.shifted(middle), at, bounce: f.bounce, is_object: false, unknown: false, climbed: false }) }
 }

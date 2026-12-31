@@ -30,6 +30,10 @@ pub struct Live {
     pub trouble_soft: Option<str> = .None
     pub bodies: Bodies
     pub active: Active = Active {}
+    /// Lines that mods are following. Their numbers are places in this list.
+    pub rays: Vec<Option<Ray>> = []
+    /// For the odds inside schematics that mods place.
+    pub luck: Pcg
     /// How many sleeping objects a block may hold.
     pub crowd: u64 = 256
     /// Version of the map that Lua was last shown.
@@ -49,8 +53,9 @@ pub fn Live.open(dir: str, move world: World, chunk: Pos, limit: i32) -> Live ne
             fail BadWorld { why: "too many open worlds" }
         }
     }
+    let world_seed = world.seed
     let maker = Maker.new(chunk.x * 16, chunk.y * 16, chunk.z * 16)
-    Live { map: WorldMap.new(), file, packer: Packer.new(), world, makers: [move maker], day: Relight.new(), night: Relight.new(), flowing: [], bodies: Bodies.new(), chunk, limit }
+    Live { map: WorldMap.new(), file, packer: Packer.new(), world, makers: [move maker], day: Relight.new(), night: Relight.new(), flowing: [], bodies: Bodies.new(), luck: Pcg.new(world_seed.to_i64().cast_unsigned()), chunk, limit }
 }
 
 pub fn Live.close(move w: Live) needs { std.sys.Fs } { MapFile.close(std.hot.box_into_inner<MapFile>(w.file)) }

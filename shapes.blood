@@ -1,4 +1,4 @@
-/// The boxes that nodes consist of, for everything that bumps into them.
+/// The boxes that nodes consist of, for everything that bumps into them or points at them.
 namespace bluanti
 
 /// A box in tenths of a node, the unit Luanti calculates in.
@@ -29,6 +29,10 @@ pub struct NodeBox {
 pub struct Form {
     /// The boxes that stop objects.
     pub solid: NodeBox
+    /// The boxes it is drawn with.
+    pub drawn: NodeBox
+    /// The boxes that can be pointed at.
+    pub seen: NodeBox
     pub walkable: bool = true
     /// Reaches out to its neighbours.
     pub joins: bool = false
@@ -50,14 +54,26 @@ pub const PASSABLE: u16 = 0
 pub const CUBE: u16 = 1
 
 pub struct Shapes {
-    /// [[PASSABLE]], [[CUBE]], or 2 and more for an entry in `forms`, by node id.
+    /// [[PASSABLE]], [[CUBE]], or 2 and more for an entry in `forms`, by node id. This is all that movement needs.
     pub which: Vec<u16>
+    /// The same for everything else: [[CUBE]] or the entry in `forms`, also for nodes that stop nothing.
+    pub full: Vec<u16>
+    /// Whether nodes can be pointed at: one of the constants below, plus [[POINT_LIQUID]].
+    pub point: Vec<u8>
+    /// A box around the selection boxes of all nodes, whichever way they are turned.
+    pub reach: Box
     pub forms: Vec<Form>
 }
 
+pub const POINT_THROUGH: u8 = 0
+pub const POINTABLE: u8 = 1
+pub const POINT_BLOCKING: u8 = 2
+pub const POINT_LIQUID: u8 = 4
+
 pub fn Shapes.new() -> Shapes {
-    let s = Shapes { which: Vec.filled(65536, CUBE), forms: [] }
+    let s = Shapes { which: Vec.filled(65536, CUBE), full: Vec.filled(65536, CUBE), point: Vec.filled(65536, POINTABLE), reach: Box { lo: [-5.0; 3], hi: [5.0; 3] }, forms: [] }
     s.which[AIR.to_u64()] = PASSABLE
+    for id in [AIR, IGNORE] { s.point[id.to_u64()] = POINT_THROUGH }
     s
 }
 
@@ -129,7 +145,8 @@ pub fn Form.read(def: Value, turn: Turn) -> Form {
     let level_kind: u8 = if liquid == "source" { 1 } else if liquid == "flowing" || kind == "flowingliquid" { 2 } else if kind == "leveled" { 4 } else { 0 }
     let bounce = std.num.clamp(def.get("groups").get("bouncy").int(0).to_i64(), -100_000, 100_000)
     Form {
-        joins: drawn == "nodebox" && own.kind == .Connected, solid: if solid.fixed.is_empty() { own } else { solid }
+        joins: drawn == "nodebox" && own.kind == .Connected, solid: if solid.fixed.is_empty() { own.clone() } else { solid }
+        drawn: own, seen: NodeBox.read(def.get("selection_box"))
         walkable: def.get("walkable").flag(true), sides, turn, level_kind
         on_floor: drawn == "signlike" || drawn == "torchlike" || drawn == "plantlike" || drawn == "plantlike_rooted"
         level: std.num.clamp(std.num.min(def.get("leveled").int(0), def.get("leveled_max").int(127)), 0, 127).to_u8()
@@ -137,12 +154,61 @@ pub fn Form.read(def: Value, turn: Turn) -> Form {
     }
 }
 
+/// Whether objects meet a plain cube, and neighbours have nothing special to connect to.
 priv fn Form.is_cube(f: Form) -> bool { f.walkable && f.solid.kind == .Regular && f.bounce == 0 && !f.joins && f.sides == 0 }
 
-pub fn Shapes.define(mut s: Shapes, id: u16, move f: Form) {
-    s.which[id.to_u64()] = if f.is_cube() { CUBE } else if !f.walkable && !f.joins && f.sides == 0 { PASSABLE } else {
+pub fn Shapes.define(mut s: Shapes, id: u16, point: u8, move f: Form) {
+    let i = id.to_u64()
+    s.point[i] = point
+    s.reach.cover(f.seen, f.turn == .Facedir || f.turn == .FourDir)
+    let cube = f.is_cube()
+    let passable = !f.walkable && !f.joins && f.sides == 0
+    if f.seen.kind != .Regular || f.drawn.kind != .Regular || f.solid.kind != .Regular || !cube && !passable {
         s.forms.push(f)
-        s.forms.len().to_u16() + 1
+        s.full[i] = s.forms.len().to_u16() + 1
+    }
+    s.which[i] = if cube { CUBE } else if passable { PASSABLE } else { s.full[i] }
+}
+
+/// Makes a box large enough for others as well.
+priv fn Box.include(mut b: Box, more: [Box]) {
+    for m in more {
+        for i in 0..3u64 {
+            b.lo[i] = std.num.min(b.lo[i], m.lo[i])
+            b.hi[i] = std.num.max(b.hi[i], m.hi[i])
+        }
+    }
+}
+
+/// Makes a box large enough for a node with the boxes `n`, whichever way it is turned.
+priv fn Box.cover(mut b: Box, n: NodeBox, turns: bool) {
+    match n.kind {
+        .Regular => {}
+        .Fixed | .Leveled => {
+            let own = Box { lo: [0.0; 3], hi: [0.0; 3] }
+            own.include(n.fixed)
+            if n.kind == .Leveled { own.hi[1] = 5.0 }
+            if turns {
+                let far: f32 = 0.0
+                for i in 0..3u64 { far = std.num.max(far, std.num.max(std.f32.abs(own.lo[i]), std.f32.abs(own.hi[i]))) }
+                own = Box { lo: [-far; 3], hi: [far; 3] }
+            }
+            b.include([own])
+        }
+        .Wallmounted => {
+            let far: f32 = 0.0
+            for i in [0u64, 2u64] { far = std.num.max(far, std.num.max(std.f32.abs(n.side.lo[i]), std.f32.abs(n.side.hi[i]))) }
+            b.include([n.top, n.bottom, Box { lo: [-far, n.side.lo[1], -far], hi: [far, n.side.hi[1], far] }])
+        }
+        .Connected => {
+            b.include(n.fixed)
+            b.include(n.alone)
+            b.include(n.no_sides)
+            for i in 0..n.joined.len() {
+                b.include(n.joined[i])
+                b.include(n.apart[i])
+            }
+        }
     }
 }
 
@@ -211,9 +277,10 @@ priv fn Box.repaired(b: Box) -> Box {
 /// The facedir value that each wallmounted one amounts to.
 priv const WALL_FACES: [u8; 8] = [20, 0, 17, 15, 8, 6, 21, 1]
 
-/// Adds the boxes of a node with the given form. `near` has a bit for each side where a neighbour connects.
-pub fn Form.boxes(f: Form, param2: u8, near: u8, mut out: Vec<Box>) {
-    match f.solid.kind {
+/// Adds the boxes that `n`, one of the three kinds of boxes in the form, has for a node with this `param2`. `near` has a bit
+/// for each side where a neighbour connects.
+pub fn Form.boxes(f: Form, n: NodeBox, param2: u8, near: u8, mut out: Vec<Box>) {
+    match n.kind {
         .Regular => out.push(Box { lo: [-5.0; 3], hi: [5.0; 3] })
         .Fixed | .Leveled => {
             let face = match f.turn {
@@ -222,9 +289,9 @@ pub fn Form.boxes(f: Form, param2: u8, near: u8, mut out: Vec<Box>) {
                 .Wallmounted => WALL_FACES[(param2 & 7).to_u64()]
                 .None => 0
             }
-            for b in f.solid.fixed {
+            for b in n.fixed {
                 let c = b
-                if f.solid.kind == .Leveled { c.hi[1] = (-0.5 + f.level_of(param2).to_f32() / 64.0) * 10.0 }
+                if n.kind == .Leveled { c.hi[1] = (-0.5 + f.level_of(param2).to_f32() / 64.0) * 10.0 }
                 c = match face & 3 {
                     1 => c.spin(0, 2, -1)
                     2 => c.spin(0, 2, 2)
@@ -245,24 +312,24 @@ pub fn Form.boxes(f: Form, param2: u8, near: u8, mut out: Vec<Box>) {
         .Wallmounted => {
             let wall = if f.turn == .Wallmounted { param2 & 7 } else if f.on_floor { 1 } else { 0 }
             match wall {
-                0 => out.push(f.solid.top)
-                1 => out.push(f.solid.bottom)
-                6 => out.push(f.solid.top.spin(0, 2, 1).repaired())
-                7 => out.push(f.solid.bottom.spin(0, 2, -1).repaired())
-                2 => out.push(f.solid.side.spin(0, 2, 2).repaired())
-                4 => out.push(f.solid.side.spin(0, 2, -1).repaired())
-                5 => out.push(f.solid.side.spin(0, 2, 1).repaired())
-                _ => out.push(f.solid.side.repaired())
+                0 => out.push(n.top)
+                1 => out.push(n.bottom)
+                6 => out.push(n.top.spin(0, 2, 1).repaired())
+                7 => out.push(n.bottom.spin(0, 2, -1).repaired())
+                2 => out.push(n.side.spin(0, 2, 2).repaired())
+                4 => out.push(n.side.spin(0, 2, -1).repaired())
+                5 => out.push(n.side.spin(0, 2, 1).repaired())
+                _ => out.push(n.side.repaired())
             }
         }
         .Connected => {
-            for b in f.solid.fixed { out.push(b) }
+            for b in n.fixed { out.push(b) }
             for i in 0..6u64 {
-                let list: view Vec<Box> = if near >> i.to_u8() & 1 != 0 { f.solid.joined[i] } else { f.solid.apart[i] }
+                let list: view Vec<Box> = if near >> i.to_u8() & 1 != 0 { n.joined[i] } else { n.apart[i] }
                 for b in list { out.push(b) }
             }
-            if near == 0 { for b in f.solid.alone { out.push(b) } }
-            if near < 4 { for b in f.solid.no_sides { out.push(b) } }
+            if near == 0 { for b in n.alone { out.push(b) } }
+            if near < 4 { for b in n.no_sides { out.push(b) } }
         }
     }
 }

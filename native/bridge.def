@@ -73,3 +73,19 @@ BL(int32_t, bl_block_status, (uint64_t, int32_t, int32_t, int32_t))
 BL(int64_t, bl_wake_next, (uint64_t, uint32_t, uint32_t))
 BL(void, bl_sleeper_back, (uint64_t, int32_t, int32_t, int32_t, uint8_t, float, float, float, const char *, size_t))
 BL(int32_t, bl_run_timers, (uint64_t, int32_t, int32_t, int32_t, int32_t, uint32_t, float))
+
+/* Finding things: lines through the world, boxes of nodes, ways to walk. */
+BL(int32_t, bl_ray_new, (uint64_t, float, float, float, float, float, float, int32_t, const uint8_t *, size_t))
+BL(void, bl_ray_free, (uint64_t, int32_t))
+BL(void, bl_ray_meet, (uint64_t, int32_t, uint32_t, float, float, float, float, float, float, int32_t, int32_t))
+BL(int32_t, bl_ray_next, (uint64_t, int32_t))
+BL(int64_t, bl_node_boxes, (uint64_t, int32_t, int32_t, int32_t, int32_t, uint16_t, uint8_t))
+BL(int64_t, bl_find_path, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, int32_t, int32_t, int32_t))
+
+/* Larger things in a box of nodes, and what the generator says about a place. */
+BL(void, bl_stamp, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint16_t *, size_t, uint8_t *, size_t, uint8_t *, size_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, const uint16_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t))
+BL(uint32_t, bl_roll, (uint64_t, uint32_t))
+BL(int32_t, bl_grow_tree, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint16_t *, size_t, uint8_t *, size_t, uint8_t *, size_t, int32_t, int32_t, int32_t, const char *, size_t))
+BL(int32_t, bl_strew, (uint64_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint16_t *, size_t, uint8_t *, size_t, uint8_t *, size_t))
+BL(int32_t, bl_climate, (uint64_t, int32_t, int32_t, int32_t, float *, size_t))
+BL(int32_t, bl_spawn_level, (uint64_t, int32_t, int32_t))

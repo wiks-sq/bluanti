@@ -222,10 +222,11 @@ function E.chunk_made()
 	local n = ffi.cast(ints, data)
 	local x1, y1, z1, x2, y2, z2, seed = n[0], n[1], n[2], n[3], n[4], n[5], ffi.cast(words, data)[6]
 	made, cached = { x1 = x1, y1 = y1, z1 = z1, x2 = x2, y2 = y2, z2 = z2 }, {}
+	E.making = made
 	core.run_callbacks(core.registered_on_generateds, 0, E.push_vector(x1, y1, z1), E.push_vector(x2, y2, z2), seed)
 	-- Objects that mods kept stop working, like in Luanti.
 	if cached.voxelmanip then empty(cached.box) end
-	made, cached = nil, nil
+	made, cached, E.making = nil, nil, nil
 end
 
 local KINDS = { [0] = "dungeon", "temple", "cave_begin", "cave_end", "large_cave_begin", "large_cave_end" }

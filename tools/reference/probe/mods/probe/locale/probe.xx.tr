@@ -1,0 +1,15 @@
+# textdomain: probe
+Hello=Terve
+Hello @1=Terve, @1!
+Hello @1 and @2=@2 ja @1, terve
+Two@nlines=Kaksi@nriviä
+a@=b=b@=a
+100@@ sure=100 @@ varma@
+ ja jatkuu
+Swap @1 @2=@2@1@3@x
+Continued=Jat@
+kuu
+not a line
+Empty=
+# textdomain:other
+Hello=Muu

@@ -19,6 +19,8 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `relight.blood` | Light after changes, ported from `voxelalgorithms.cpp` |
 | `bodies.blood`, `shapes.blood`, `collide.blood` | Where objects are and how they move, boxes of nodes, collisions from `collision.cpp` |
 | `active.blood`, `object_calls.blood` | Awake blocks, node timers, objects saved in blocks; what Lua calls for all of these |
+| `ray.blood`, `path.blood`, `seek_calls.blood` | Raycasts, ways to walk, and what Lua calls for them and for node boxes |
+| `tree.blood`, `build_calls.blood` | L-system trees; schematics, trees, ores, decorations and climate for Lua |
 | `block.blood`, `wire.blood`, `storage.blood` | One block and its disk and network formats, big-endian reading and writing, `map.sqlite` |
 | `mapgen.blood` | v7 stages in order: terrain, heights, biomes, dust |
 | `biome.blood`, `caves.blood`, `ores.blood`, `dungeon.blood`, `decorations.blood`, `light.blood` | The other stages |

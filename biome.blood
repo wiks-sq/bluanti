@@ -60,6 +60,33 @@ pub fn Biomes.next_step(b: Biomes, y: i32) -> i32 {
     -32768
 }
 
+/// The biome at one place with the given climate. The generator uses [[Climate]] instead, which is faster for many.
+@overflow(wrap)
+pub fn Biomes.at(all: Biomes, heat: f32, humidity: f32, p: Pos) -> u16 {
+    let best = std.f32.MAX
+    let best_above = std.f32.MAX
+    let pick: u16 = 0
+    let pick_above: u16 = 0
+    for i in 1..all.list.len() {
+        let b: view Biome = all.list[i]
+        if p.y < b.min.y || p.y > b.max.y + b.blend || p.x < b.min.x || p.x > b.max.x || p.z < b.min.z || p.z > b.max.z { continue }
+        let dh = heat - b.heat
+        let dw = humidity - b.humidity
+        let d = dh * dh + dw * dw
+        if b.weight > 0.0 { d /= b.weight }
+        if p.y > b.max.y {
+            if d < best_above {
+                best_above = d
+                pick_above = i.to_u16()
+            }
+        } else if d < best {
+            best = d
+            pick = i.to_u16()
+        }
+    }
+    if pick_above != 0 && best_above <= best && blends(all, pick_above, heat, humidity, p.y) { pick_above } else { pick }
+}
+
 /// A biome that is possible at some height.
 @derive(Copy)
 priv struct Candidate { heat: f32 = 0.0, humidity: f32 = 0.0, weight: f32 = 1.0, id: u16 = 0, above: bool = false }

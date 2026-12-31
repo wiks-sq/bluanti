@@ -345,6 +345,22 @@ end
 local runners, items, trail = {}, {}, {}
 local steps, running = {}, false
 local STEPS = 45
+local boxes = {}
+-- The object that was hit. When another one nearby has its side at the same place, both are hit at the same moment, and which
+-- one Luanti names depends on nothing but the order in its search tree.
+local function name_of_hit(c)
+	local o, axis = c.object, c.axis
+	local box = o ~= nil and o:is_valid() and boxes[o]
+	if not box then return name_of(o) end
+	local k, p = axis == "x" and 1 or axis == "y" and 2 or 3, o:get_pos()
+	for other, b in pairs(boxes) do
+		if other ~= o and other:is_valid() then
+			local q = other:get_pos()
+			if vector.distance(p, q) < 4 and (math.abs(p[axis] + box[k] - q[axis] - b[k]) < 1e-3 or math.abs(p[axis] + box[k + 3] - q[axis] - b[k + 3]) < 1e-3) then return "one of several" end
+		end
+	end
+	return name_of(o)
+end
 core.register_entity("probe:runner", {
 	initial_properties = { static_save = false },
 	on_activate = function(self, state) self.label, self.log = state, {} end,
@@ -355,7 +371,7 @@ core.register_entity("probe:runner", {
 		if moved then
 			parts[#parts + 1] = tostring(moved.touching_ground) .. "/" .. tostring(moved.collides) .. "/" .. tostring(moved.standing_on_object)
 			for _, c in ipairs(moved.collisions) do
-				parts[#parts + 1] = table.concat({ c.type, c.axis, c.node_pos and core.pos_to_string(c.node_pos) or name_of(c.object), exact(c.new_pos), exact(c.old_velocity), exact(c.new_velocity) }, " ")
+				parts[#parts + 1] = table.concat({ c.type, c.axis, c.node_pos and core.pos_to_string(c.node_pos) or name_of_hit(c), exact(c.new_pos), exact(c.old_velocity), exact(c.new_velocity) }, " ")
 			end
 		end
 		self.log[#self.log + 1] = table.concat(parts, " | ")
@@ -375,7 +391,7 @@ local function launch()
 		o:set_acceleration(pick({ v(0, -9.81, 0), v(0, -9.81, 0), v(0, 0, 0), v(1, -5, -2), v(-3, 4, 0) }))
 		o:get_luaentity().kick = v(random(1200) / 100 - 6, random(800) / 100, random(1200) / 100 - 6)
 		if i % 13 == 0 then o:set_attach(runners[i - random(12)], "", v(0, 1, 0)) end
-		names[o] = "r" .. i
+		names[o], boxes[o] = "r" .. i, o:get_properties().collisionbox
 		runners[i] = o
 	end
 	for i = 1, 40 do

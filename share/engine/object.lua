@@ -431,6 +431,13 @@ function core.clear_objects(options)
 	E.env_state.last_clear_objects_time = ("%d"):format(E.clock.game)
 end
 
+-- The states of the objects between two corners, in tenths of a node.
+function E.objects_between(x1, y1, z1, x2, y2, z2)
+	local n = E.bl_bodies_in(world, x1, y1, z1, x2, y2, z2, -1)
+	local list, out = ffi.cast("const uint32_t *", E.mail.p), {}
+	for i = 1, tonumber(n) / 4 do out[i] = objects[list[i - 1]] end
+	return out
+end
 local function found(n)
 	local list, out = ffi.cast("const uint32_t *", E.mail.p), {}
 	for i = 1, tonumber(n) / 4 do out[i] = objects[list[i - 1]].ref end

@@ -359,6 +359,37 @@ priv const MAX_UNPACKED: u64 = 1u64 << 30
 @derive(Copy)
 priv struct Damaged {}
 
+/// Unpacks as much as there is: as in Luanti, data that ends early gives what came before, and bytes after the end count
+/// for nothing.
+priv fn unpack_deflate(text: [u8], with_header: bool) -> Vec<u8> fails { std.compress.deflate.Error, Damaged } {
+    let out: Vec<u8> = []
+    if text.is_empty() { return out }
+    let options = std.compress.deflate.Options { max_out: MAX_UNPACKED }
+    let end = if with_header { std.compress.deflate.inflate_zlib_prefix_into(text, options, mut out)? } else {
+        std.compress.deflate.inflate_prefix_into(text, options, 32768, mut out)?
+    }
+    if end is .PrefixReached { .. } { fail Damaged {} }
+    out
+}
+
+/// Length of the first zstd frame in `b`, or all of it when that cannot be told.
+@overflow(wrap)
+priv fn first_frame(b: [u8]) -> u64 {
+    let n = b.len()
+    if n < 6 || b[0] != 0x28 || b[1] != 0xb5 || b[2] != 0x2f || b[3] != 0xfd { return n }
+    let about = b[4]
+    let single = about & 32 != 0
+    let ids: [u64; 4] = [0, 1, 2, 4]
+    let sizes: [u64; 4] = [if single { 1 } else { 0 }, 2, 4, 8]
+    let at = 5 + (if single { 0u64 } else { 1 }) + ids[(about & 3).to_u64()] + sizes[(about >> 6).to_u64()]
+    while at + 3 <= n {
+        let head = b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16
+        at += 3 + (if head >> 1 & 3 == 1 { 1 } else { head >> 3 })
+        if head & 1 != 0 { return std.num.min(n, at + (if about & 4 != 0 { 4u64 } else { 0 })) }
+    }
+    n
+}
+
 priv fn convert(what: i32, level: i32, text: [u8]) -> Vec<u8> fails { Damaged } {
     try {
         match what {
@@ -367,16 +398,18 @@ priv fn convert(what: i32, level: i32, text: [u8]) -> Vec<u8> fails { Damaged } 
             2 => std.bytes.of_str(std.enc.base64_str(text, .Standard)).clone()
             3 => std.enc.base64_decode_vec(text, .Standard)?
             4 => std.compress.deflate.deflate_zlib_level(text, std.num.clamp(level, 0, 9).to_u8())
-            5 => std.compress.deflate.inflate_zlib(text, std.compress.deflate.Options { max_out: MAX_UNPACKED })?
+            5 => unpack_deflate(text, true)?
             6 => std.compress.zstd.compress(text)
-            7 => std.compress.zstd.decompress(text, MAX_UNPACKED)?
+            7 => std.compress.zstd.decompress(text[0..first_frame(text)], MAX_UNPACKED)?
+            8 => std.compress.deflate.deflate_level(text, std.num.clamp(level, 0, 9).to_u8())
+            9 => unpack_deflate(text, false)?
             _ => fail Damaged {}
         }
     } catch { _ => fail Damaged {} }
 }
 
 /// Text in, text out: 0 SHA-1, 1 SHA-256, 2 and 3 to and from base64, 4 and 5 pack and unpack with deflate, 6 and 7 the
-/// same with zstd. `level` is the compression level. Returns -1 for damaged data.
+/// same with zstd, 8 and 9 the same with deflate without a header. `level` is the compression level. Returns -1 for damaged data.
 @c_fn("bl_text")
 pub fn bl_text(engine: u64, what: i32, level: i32, text: [u8]) -> i64 {
     provide { std.Unsafe, LuaVm } {

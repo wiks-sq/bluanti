@@ -45,7 +45,7 @@ end
 
 local core = {}
 E.core = core
-for _, file in ipairs({ "sandbox", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "players", "server", "properties", "object", "world", "environment", "meta", "voxel", "random", "missing" }) do
+for _, file in ipairs({ "sandbox", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "translate", "players", "server", "properties", "object", "world", "environment", "meta", "voxel", "seek", "area", "random", "missing" }) do
 	assert(loadfile(E.share .. "/engine/" .. file .. ".lua"))(E, core)
 end
 E.close_sandbox()
@@ -58,6 +58,9 @@ local function run(path, mod)
 	chunk()
 	E.current_mod = before
 end
+
+local about = E.globals_settings(E.game_path .. "/game.conf")
+E.game_title, E.game_author = about:get("title") or about:get("name"), about:get("author")
 
 run(E.share .. "/builtin/init.lua", "*builtin*")
 for _, name in ipairs(E.mods) do

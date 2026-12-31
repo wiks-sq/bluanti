@@ -14,8 +14,65 @@ local function is_file(path)
 	return problem == nil
 end
 
+-- Files that come with the game and its mods, by name, once somebody asks. What is found first stays, so the order says
+-- which file wins: the engine's own, the user's, the game's, and then those of mods that load later before earlier ones.
+local collected
 local KINDS = {}
 for ending in ("png jpg tga ogg x b3d obj gltf glb tr po mo ttf woff"):gmatch("%S+") do KINDS[ending] = true end
+
+local function accepted(name) return name:match("^[%w_.%-]+$") and KINDS[(name:match("%.([^.]*)$") or ""):lower()] end
+local LARGEST = 16700000
+local function collect()
+	collected = {}
+	local function add_folder(dir, deep)
+		local inside = E.answer(E.bl_list(E.engine, dir, #dir))
+		if not inside then return end
+		local folders = {}
+		for kind, name in inside:gmatch("([df])(%Z+)%z") do
+			local path = dir .. "/" .. name
+			if kind == "d" then
+				if deep and not name:match("^[_.]") then folders[#folders + 1] = path end
+			elseif accepted(name) and not collected[name] then
+				local file = E.raw.open(path, "rb")
+				local size = file and file:seek("end") or 0
+				if file then file:close() end
+				if size > 0 and size <= LARGEST then collected[name] = path end
+			end
+		end
+		for _, path in ipairs(folders) do add_folder(path, true) end
+	end
+	add_folder(E.share .. "/builtin/locale")
+	if E.file(6, E.user .. "/textures/server") then add_folder(E.user .. "/textures/server", true) end
+	if E.file(6, E.game_path .. "/textures") then add_folder(E.game_path .. "/textures", true) end
+	for i = #E.mods, 1, -1 do
+		for _, kind in ipairs({ "textures", "sounds", "media", "models", "locale", "fonts" }) do
+			local dir = E.mod_paths[E.mods[i]] .. "/" .. kind
+			if E.file(6, dir) then add_folder(dir, true) end
+		end
+	end
+end
+-- The names of all files that match a pattern, in order.
+function E.media_named(pattern)
+	if not collected and not E.loading then collect() end
+	local out = {}
+	for name in pairs(collected or {}) do if name:match(pattern) and not E.dynamic_media[name] then out[#out + 1] = name end end
+	for name in pairs(E.dynamic_media) do if name:match(pattern) then out[#out + 1] = name end end
+	table.sort(out)
+	return out
+end
+-- What is in a file.
+function E.media_data(name)
+	local added = E.dynamic_media[name]
+	if added and added.data then return added.data end
+	local file = E.raw.open(added and added.path or collected[name], "rb")
+	local data = file and file:read("*a")
+	if file then file:close() end
+	if not data then
+		E.log(1, "Server: cannot read the file " .. name)
+		return ""
+	end
+	return data
+end
 
 function core.dynamic_add_media(options, callback)
 	if type(options) ~= "table" then
@@ -40,7 +97,7 @@ function core.dynamic_add_media(options, callback)
 		data = text(data, 1)
 	end
 	name = name and text(name, 1) or path:match("[^/]*$")
-	if not name:match("^[%w_.%-]+$") or not KINDS[(name:match("%.([^.]*)$") or ""):lower()] then
+	if not accepted(name) then
 		E.log(1, 'Server: file "' .. name .. '" has a name or a kind that clients do not accept')
 		return false
 	end
@@ -52,5 +109,6 @@ function core.dynamic_add_media(options, callback)
 		E.log(2, 'Server: file "' .. name .. '" is replaced')
 	end
 	E.dynamic_media[name] = { path = path, data = data, to = options.to_player, ephemeral = options.ephemeral and true or false }
+	if name:match("%.[tpm][ro]$") then E.forget_translations() end
 	return true
 end

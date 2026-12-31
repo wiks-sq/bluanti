@@ -14,6 +14,35 @@ core.set_push_moveresult1 = function(f) E.push_moveresult = f end
 
 function core.is_singleplayer() return false end
 function core.get_server_uptime() return E.uptime or 0 end
+-- The longest step lately. It fades by half each minute.
+local lag, until_fade = 0, 0.5
+local function note_lag(dtime)
+	until_fade = until_fade - dtime
+	if until_fade <= 0 then
+		until_fade = math.max(until_fade + 0.5, 0)
+		lag = lag * 0.99425
+	end
+	lag = math.max(lag, dtime)
+end
+function core.get_server_max_lag()
+	if E.world_handle then return lag end
+end
+local function duration(seconds)
+	local minutes, out = math.floor(seconds / 60), {}
+	for _, part in ipairs({ { math.floor(minutes / 1440), "d" }, { math.floor(minutes / 60) % 24, "h" }, { minutes % 60, "min" }, { seconds % 60, "s" } }) do
+		if part[1] > 0 or part[2] == "s" and #out == 0 then out[#out + 1] = part[1] .. part[2] end
+	end
+	return table.concat(out, " ")
+end
+function core.get_server_status()
+	local names = {}
+	for name in pairs(E.players) do names[#names + 1] = name end
+	table.sort(names)
+	local status = ("# Server: version: %s | game: %s | uptime: %s | max lag: %.3gs | clients: %s"):format(
+		core.get_version().string, E.game_title or E.game_id, duration(math.floor(E.uptime or 0)), lag, table.concat(names, ", "))
+	local motd = core.settings:get("motd") or ""
+	return motd == "" and status or status .. "\n# Server: " .. motd
+end
 function core.request_shutdown(message, reconnect, delay)
 	E.shutdown = { message = message or "", reconnect = reconnect and true or false, delay = tonumber(delay) or 0 }
 end
@@ -145,6 +174,7 @@ local function step_mods(dtime)
 end
 events[1] = function(dtime)
 	E.uptime = (E.uptime or 0) + dtime
+	note_lag(dtime)
 	E.step_world(dtime, step_mods)
 	return E.shutdown and 1 or 0
 end

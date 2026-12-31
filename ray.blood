@@ -1,0 +1,306 @@
+/// Finding what a line through the world hits first, ported from Luanti's `environment.cpp` and `raycast.cpp`. Distances
+/// are in tenths of a node and in single precision.
+namespace bluanti
+
+/// Something a line goes through.
+@derive(Copy)
+pub struct Hit {
+    /// Number of the object, or 0 for a node.
+    pub object: u32 = 0
+    pub under: Pos = Pos {}
+    pub above: Pos = Pos {}
+    pub point: [f32; 3] = [0.0; 3]
+    /// The way the side that was hit faces.
+    pub normal: [f32; 3] = [0.0; 3]
+    /// Which box of the node.
+    pub box_id: u32 = 0
+    /// Square of the distance from the start.
+    pub far: f32 = 0.0
+    pub blocking: bool = false
+}
+
+/// Goes from node to node along a line. Works in nodes, not tenths.
+priv struct Track { at: Pos, first: Pos, index: i32, last: i32, next: [f32; 3], step: [f32; 3], way: [i32; 3] }
+
+pub struct Ray {
+    priv start: [f32; 3]
+    priv way: [f32; 3]
+    priv track: Track
+    priv before: Pos
+    /// Everything seen so far that was not returned yet.
+    priv found: Vec<Hit> = []
+    /// Whether liquids count.
+    priv liquids: bool
+    /// By node id, 0 or one more than what replaces [[Shapes.point]]. Empty when nothing does.
+    priv rules: Vec<u8>
+}
+
+/// Cuts to 16 bits, as Luanti does with positions and distances.
+@inline
+@overflow(wrap)
+priv fn short(v: i32) -> i32 { v << 16 >> 16 }
+@inline
+priv fn nearest(v: f32) -> i32 { short((v + (if v > 0.0 { 0.5 } else { -0.5 })).to_i32()) }
+@inline
+priv fn minus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+@inline
+priv fn plus(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] + b[0], a[1] + b[1], a[2] + b[2]] }
+@inline
+priv fn length_squared(v: [f32; 3]) -> f32 { v[0] * v[0] + v[1] * v[1] + v[2] * v[2] }
+@inline
+priv fn middle_of(p: Pos) -> [f32; 3] { [p.x.to_f32() * 10.0, p.y.to_f32() * 10.0, p.z.to_f32() * 10.0] }
+
+/// How many steps away from the first node `p` is.
+@inline
+@overflow(wrap)
+priv fn Track.index_of(w: Track, p: Pos) -> i32 { short((p.x - w.first.x).abs() + (p.y - w.first.y).abs() + (p.z - w.first.z).abs()) }
+
+priv fn Track.new(start: [f32; 3], line: [f32; 3]) -> Track {
+    let at = Pos.at(nearest(start[0]), nearest(start[1]), nearest(start[2]))
+    let w = Track { at, first: at, index: 0, last: 0, next: [10000.0; 3], step: [10000.0; 3], way: [1; 3] }
+    w.last = w.index_of(Pos.at(nearest(start[0] + line[0]), nearest(start[1] + line[1]), nearest(start[2] + line[2])))
+    let here: [i32; 3] = [at.x, at.y, at.z]
+    for i in 0..3u64 {
+        if line[i] > 0.0 {
+            w.next[i] = (here[i].to_f32() + 0.5 - start[i]) / line[i]
+            w.step[i] = 1.0 / line[i]
+        } else if line[i] < 0.0 {
+            w.next[i] = (here[i].to_f32() - 0.5 - start[i]) / line[i]
+            w.step[i] = -1.0 / line[i]
+            w.way[i] = -1
+        }
+    }
+    w
+}
+
+@overflow(wrap)
+priv fn Track.advance(mut w: Track) {
+    w.index += 1
+    if w.next[0] < w.next[1] && w.next[0] < w.next[2] {
+        w.next[0] += w.step[0]
+        w.at.x = short(w.at.x + w.way[0])
+    } else if w.next[1] < w.next[2] {
+        w.next[1] += w.step[1]
+        w.at.y = short(w.at.y + w.way[1])
+    } else {
+        w.next[2] += w.step[2]
+        w.at.z = short(w.at.z + w.way[2])
+    }
+}
+
+/// Where a line enters a box, and which way that side faces.
+priv fn Box.hit_by(b: Box, start: [f32; 3], way: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let inside = true
+    for i in 0..3u64 { if !(start[i] >= b.lo[i] && start[i] <= b.hi[i]) { inside = false } }
+    if inside { return .Some((start, [0.0; 3])) }
+    for (a, c, d) in [(0u64, 1u64, 2u64), (1u64, 0u64, 2u64), (2u64, 0u64, 1u64)] {
+        if way[a] == 0.0 { continue }
+        let m = ((if way[a] > 0.0 { b.lo[a] } else { b.hi[a] }) - start[a]) / way[a]
+        if !(m >= 0.0 && m <= 1.0) { continue }
+        let p = [start[0] + way[0] * m, start[1] + way[1] * m, start[2] + way[2] * m]
+        if p[c] >= b.lo[c] && p[c] <= b.hi[c] && p[d] >= b.lo[d] && p[d] <= b.hi[d] {
+            let normal: [f32; 3] = [0.0; 3]
+            normal[a] = if way[a] > 0.0 { -1.0 } else { 1.0 }
+            return .Some((p, normal))
+        }
+    }
+    .None
+}
+
+/// Whether `a` comes after `b`. Objects count as one node closer than they are.
+priv fn Hit.is_behind(a: Hit, b: Hit) -> bool {
+    let far = a.far
+    if (a.object == 0) != (b.object == 0) { far += if a.object != 0 { -100.0 } else { 100.0 } }
+    if far < b.far { return false }
+    if far == b.far {
+        if a.object != 0 { return b.object != 0 && a.object < b.object }
+        return b.object != 0 || (a.under.x, a.under.y, a.under.z) < (b.under.x, b.under.y, b.under.z)
+    }
+    true
+}
+
+/// A line from one place to another, both in tenths of a node.
+pub fn Ray.new(from: [f32; 3], to: [f32; 3], liquids: bool, move rules: Vec<u8>) -> Ray {
+    let way = minus(to, from)
+    let track = Track.new([from[0] / 10.0, from[1] / 10.0, from[2] / 10.0], [way[0] / 10.0, way[1] / 10.0, way[2] / 10.0])
+    let before = track.at
+    Ray { start: from, way, track, before, liquids, rules }
+}
+
+/// Tests an object at `pos`. With `turn`, its box is turned that way.
+pub fn Ray.meet(mut r: Ray, id: u32, pos: [f32; 3], b: Box, turn: Option<Quaternion>, blocking: bool) {
+    let start = minus(r.start, pos)
+    let hit: Option<([f32; 3], [f32; 3])> = .None
+    if turn is .Some(q) {
+        let back = q.inverse()
+        if b.hit_by(back.turn(start), back.turn(r.way)) is .Some(h) { hit = .Some((q.turn(h.0), q.turn(h.1))) }
+    } else { hit = b.hit_by(start, r.way) }
+    if hit is .Some(h) {
+        let point = plus(h.0, pos)
+        r.found.push(Hit { object: id, point, normal: h.1, far: length_squared(minus(point, r.start)), blocking })
+    }
+}
+
+/// Place in `found` of what comes next.
+priv fn Ray.closest(r: Ray) -> Option<u64> {
+    if r.found.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..r.found.len() { if r.found[best].is_behind(r.found[i]) { best = i } }
+    .Some(best)
+}
+
+/// How a node can be pointed at.
+@inline
+priv fn Ray.point_of(r: Ray, shapes: Shapes, id: u16) -> u8 {
+    let i = id.to_u64()
+    if i < r.rules.len() && r.rules[i] != 0 { return r.rules[i] - 1 }
+    let point = shapes.point[i]
+    if point & POINT_LIQUID == 0 { point } else if r.liquids { POINTABLE } else { point & 3 }
+}
+
+/// The next thing on the line, or nothing at its end or behind something that blocks it.
+@overflow(wrap)
+pub fn Ray.next(mut r: Ray, m: WorldMap, shapes: Shapes) -> Option<Hit> {
+    // Boxes can reach into neighbours, so those are looked at too.
+    let low: [i32; 3] = [0; 3]
+    let high: [i32; 3] = [0; 3]
+    for i in 0..3u64 {
+        low[i] = -std.f32.ceil(shapes.reach.hi[i] / 10.0 - 0.5).to_i32()
+        high[i] = -std.f32.floor(shapes.reach.lo[i] / 10.0 + 0.5).to_i32()
+    }
+    let last = r.track.last
+    if r.closest() is .Some(i) {
+        let p = r.found[i].point
+        last = r.track.index_of(Pos.at(node_near(p[0]), node_near(p[1]), node_near(p[2])))
+    }
+    let boxes: Vec<Box> = []
+    while r.track.index <= last {
+        let at = r.track.at
+        let lo = Pos.at(at.x + low[0], at.y + low[1], at.z + low[2])
+        let hi = Pos.at(at.x + high[0], at.y + high[1], at.z + high[2])
+        // Only the side that the last node did not see yet.
+        let d = Pos.at(at.x - r.before.x, at.y - r.before.y, at.z - r.before.z)
+        if d.x > 0 { lo.x = hi.x } else if d.x < 0 { hi.x = lo.x } else if d.y > 0 { lo.y = hi.y } else if d.y < 0 { hi.y = lo.y } else if d.z > 0 { lo.z = hi.z } else if d.z < 0 { hi.z = lo.z }
+        if hi.x >= 32767 || hi.y >= 32767 || hi.z >= 32767 { break }
+        for z in lo.z..=hi.z { for y in lo.y..=hi.y { for x in lo.x..=hi.x {
+            if r.look_at(m, shapes, Pos.at(x, y, z), mut boxes) is .Some(index) { last = std.num.min(last, index) }
+        } } }
+        r.before = at
+        r.track.advance()
+    }
+    let .Some(i) = r.closest() else { return .None }
+    let hit = r.found.swap_remove(i) ?? Hit { blocking: true }
+    if hit.blocking { .None } else { .Some(hit) }
+}
+
+/// Tests one node. Returns how far along the line it is when it was hit.
+priv fn Ray.look_at(mut r: Ray, m: WorldMap, shapes: Shapes, at: Pos, mut boxes: Vec<Box>) -> Option<i32> {
+    let slot = m.find(block_of(at))
+    if slot == NOWHERE { return .None }
+    let b: view Block = m.blocks[slot.to_u64()]
+    let id = b.ids[within(at)]
+    let point = r.point_of(shapes, id)
+    if point == POINT_THROUGH { return .None }
+    boxes.clear()
+    let which = shapes.full[id.to_u64()]
+    if which == CUBE { boxes.push(Box { lo: [-5.0; 3], hi: [5.0; 3] }) } else {
+        let f: view Form = shapes.form(which)
+        f.boxes(f.seen, b.param2[within(at)], if f.joins { joined_sides(m, shapes, at, id) } else { 0 }, mut boxes)
+    }
+    let middle = middle_of(at)
+    let start = minus(r.start, middle)
+    let best = Hit { under: at, far: 10_000_000.0, blocking: point == POINT_BLOCKING }
+    let center: [f32; 3] = [0.0; 3]
+    let any = false
+    for i in 0..boxes.len() {
+        let .Some(hit) = boxes[i].hit_by(start, r.way) else { continue }
+        let p = plus(hit.0, middle)
+        let far = length_squared(minus(p, r.start))
+        if best.far > far {
+            best.far = far
+            best.point = p
+            best.normal = hit.1
+            best.box_id = i.to_u32()
+            center = [(boxes[i].lo[0] + boxes[i].hi[0]) * 0.5, (boxes[i].lo[1] + boxes[i].hi[1]) * 0.5, (boxes[i].lo[2] + boxes[i].hi[2]) * 0.5]
+            any = true
+        }
+    }
+    if !any { return .None }
+    // The node in front is the one next to where the box was hit, a little further in.
+    center = plus(center, middle)
+    let p = best.point
+    for i in 0..3u64 { p[i] += if p[i] < center[i] { 0.02 } else { -0.02 } }
+    let real = Pos.at(node_near(p[0]), node_near(p[1]), node_near(p[2]))
+    best.above = real.plus(Pos.at(best.normal[0].to_i32(), best.normal[1].to_i32(), best.normal[2].to_i32()))
+    r.found.push(best)
+    .Some(r.track.index_of(real))
+}
+
+/// A rotation, from Irrlicht's `quaternion.h`.
+@derive(Copy)
+pub struct Quaternion { x: f32, y: f32, z: f32, w: f32 }
+
+/// From angles about the three axes, in radians.
+priv fn Quaternion.of(a: [f32; 3]) -> Quaternion {
+    let (sr, cr) = std.f64.sin_cos(a[0].to_f64() * 0.5)
+    let (sp, cp) = std.f64.sin_cos(a[1].to_f64() * 0.5)
+    let (sy, cy) = std.f64.sin_cos(a[2].to_f64() * 0.5)
+    let x = (sr * (cp * cy) - cr * (sp * sy)).to_f32()
+    let y = (cr * (sp * cy) + sr * (cp * sy)).to_f32()
+    let z = (cr * (cp * sy) - sr * (sp * cy)).to_f32()
+    let w = (cr * (cp * cy) + sr * (sp * sy)).to_f32()
+    let k = (1.0 / std.f64.sqrt((x * x + y * y + z * z + w * w).to_f64())).to_f32()
+    Quaternion { x: x * k, y: y * k, z: z * k, w: w * k }
+}
+
+priv fn Quaternion.times(a: Quaternion, b: Quaternion) -> Quaternion {
+    Quaternion {
+        w: b.w * a.w - b.x * a.x - b.y * a.y - b.z * a.z
+        x: b.w * a.x + b.x * a.w + b.y * a.z - b.z * a.y
+        y: b.w * a.y + b.y * a.w + b.z * a.x - b.x * a.z
+        z: b.w * a.z + b.z * a.w + b.x * a.y - b.y * a.x
+    }
+}
+
+priv fn Quaternion.inverse(q: Quaternion) -> Quaternion { Quaternion { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+
+priv fn crossed(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+priv fn Quaternion.turn(q: Quaternion, v: [f32; 3]) -> [f32; 3] {
+    let axis = [q.x, q.y, q.z]
+    let a = crossed(axis, v)
+    let b = crossed(axis, a)
+    let k = 2.0 * q.w
+    [v[0] + a[0] * k + b[0] * 2.0, v[1] + a[1] * k + b[1] * 2.0, v[2] + a[2] * k + b[2] * 2.0]
+}
+
+priv fn one_over(a: f32, b: f32, c: f32) -> f64 { 1.0 / std.f32.sqrt(a * a + b * b + c * c).to_f64() }
+
+priv const TO_RADIANS: f32 = 0.017453292
+
+/// How an object with the rotation `turned` faces that also spun by `spun`, both in degrees.
+pub fn total_turn(turned: [f32; 3], spun: f32) -> Quaternion {
+    let (s1, c1) = std.f64.sin_cos((-turned[2] * TO_RADIANS).to_f64())
+    let (s2, c2) = std.f64.sin_cos((-turned[0] * TO_RADIANS).to_f64())
+    let (s3, c3) = std.f64.sin_cos((-turned[1] * TO_RADIANS).to_f64())
+    let m0 = (s1 * s2 * s3 + c1 * c3).to_f32()
+    let m1 = (s1 * c2).to_f32()
+    let m2 = (s1 * s2 * c3 - c1 * s3).to_f32()
+    let m4 = (c1 * s2 * s3 - s1 * c3).to_f32()
+    let m5 = (c1 * c2).to_f32()
+    let m6 = (c1 * s2 * c3 + s1 * s3).to_f32()
+    let m8 = (c2 * s3).to_f32()
+    let m9 = (-s2).to_f32()
+    let m10 = (c2 * c3).to_f32()
+    // Back to angles, as Irrlicht reads them from a matrix.
+    let kx = one_over(m0, m1, m2)
+    let ky = one_over(m4, m5, m6)
+    let kz = one_over(m8, m9, m10)
+    let a = std.num.clamp(m2.to_f64() * kx, -1.0, 1.0)
+    let angles: [f32; 3] = [0.0, (-std.f64.asin(a)).to_f32(), 0.0]
+    if std.f64.abs(std.f64.abs(a) - 1.0) > 0.00000001 {
+        angles[0] = std.f64.atan2(m6.to_f64() * ky, m10.to_f64() * kz).to_f32()
+        angles[2] = std.f64.atan2(m1.to_f64() * kx, m0.to_f64() * kx).to_f32()
+    } else { angles[2] = std.f64.atan2(-m4.to_f64(), m5.to_f64()).to_f32() }
+    Quaternion.of([0.0, -spun * TO_RADIANS, 0.0]).times(Quaternion.of(angles))
+}

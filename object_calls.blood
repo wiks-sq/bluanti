@@ -51,7 +51,7 @@ pub fn bl_bodies_in(world: u64, x1: f32, y1: f32, z1: f32, x2: f32, y2: f32, z2:
     }
 }
 
-priv fn push_float(mut out: Vec<u8>, x: f32) { push_number(mut out, x.to_bits().to_u64()) }
+fn push_float(mut out: Vec<u8>, x: f32) { push_number(mut out, x.to_bits().to_u64()) }
 
 /// Moves an object for one step, without callbacks. Returns -1 when nothing can stop it. Otherwise bit 0 says that it stands
 /// on something, bit 1 on an object, and the rest is the number of collisions, which are in the mailbox: axis, whether it is
