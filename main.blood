@@ -11,7 +11,7 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
         if args.len() >= 5 && args[0] == "crowd" { return provide { std.Unsafe, LuaGate } { run_crowd(args[1], args[2], (std.num.parse_i64(args[3]) ?? 4).to_i32(), args[4..])? } }
         if args.len() >= 4 && args[0] == "serve" {
             let paths = Paths { share: args[3].clone(), user: "${args[2]}/user", world: args[2].clone() }
-            return provide { std.Unsafe, LuaGate, LuaVm, StopSignals } { serve(args[1], paths, if args.len() > 4 { args[4].clone() } else { "" })? }
+            return provide { std.Unsafe, LuaGate, LuaVm, Mailmen, StopSignals } { serve(args[1], paths, if args.len() > 4 { args[4].clone() } else { "" })? }
         }
         if args.len() == 2 && args[0] == "resave" { return run_resave(args[1])? }
     } catch {
@@ -84,7 +84,7 @@ priv fn run_resave(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
 }
 
 /// Loads a game and its mods and runs the world until something asks to stop.
-priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGate, LuaVm, StopSignals, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { BadWorld } {
+priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGate, LuaVm, Mailmen, StopSignals, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { BadWorld } {
     try {
         let game = Game.open(game_dir)?
         let own = if config == "" { Settings.new() } else { Settings.read(config)? }

@@ -44,7 +44,10 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] Choosing blocks for clients: what was found out about a place is remembered until something changes, and rays are
   followed eight at a time. The search costs a fifth of the processor time it took before, and its choices are the same as
   those of Luanti's method, step by step
-- [ ] Many players: only about 2.5 times less processor time than Luanti. Sending is the largest part now
+- [x] Many datagrams in one system call (`mailbag.blood`, `native/post.c`), rounds at least 1 ms apart, and more room for
+  what waits. The network's thread needs less than half of the time it took, and no answers of clients get lost. Before,
+  the system dropped 800 of them a second with 80 players
+- [ ] Many players: about 3 times less processor time than Luanti. Three quarters of it is the server's own thread now
 - [x] Deployment (`tools/deploy`): systemd services that start again after a crash or a hang, access to their own files
   only, backups while the server runs, restoring, updating and going back. `./dev service` tries it all
 - [ ] Generator with many threads: only 4 times faster than Luanti with 14 threads. It needs less memory traffic

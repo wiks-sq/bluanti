@@ -2,7 +2,7 @@
 namespace bluanti
 
 /// Starts to listen where the settings say. Without `bind_address` only this computer can connect.
-pub fn open_post(mut e: Engine) -> u16 needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads } fails { BadWorld } {
+pub fn open_post(mut e: Engine) -> u16 needs { Mailmen, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads } fails { BadWorld } {
     let port = e.config.int("port")
     if port < 0 || port > 65535 { fail BadWorld { why: "port = ${port} is not a port" } }
     let address = e.config.get("bind_address")

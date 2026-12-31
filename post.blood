@@ -35,9 +35,12 @@ priv const ORDERS: u64 = 1
 priv const NEW_PEERS: u32 = 30
 /// How much news may wait for the server.
 priv const BACKLOG: u64 = 100_000
+/// Rounds begin at least this many nanoseconds apart. With many clients something arrives all the time, and taking care of
+/// what came in a millisecond at once is much cheaper than waking up for every datagram.
+priv const ROUND: u64 = MS
 
 /// Listens on `address`, or on all of the computer's IPv4 addresses when it is empty. Port 0 takes any free one.
-pub fn Post.open(address: str, port: u16) -> Post needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads } fails { BadWorld } {
+pub fn Post.open(address: str, port: u16) -> Post needs { Mailmen, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads } fails { BadWorld } {
     let at = if address == "" { std.sys.SocketAddr.unspecified(port) } else {
         try { std.sys.SocketAddr.parse_ip(address, port)? } catch { std.Malformed { .. } => fail BadWorld { why: "bind_address is not an address: ${address}" } }
     }
@@ -108,7 +111,7 @@ pub fn Post.close(move p: Post) {
 }
 
 /// A client with its address.
-priv struct Caller { peer: Peer, address: std.sys.SocketAddr, out: Outbox, leaving: Option<u64>, measured: u64 }
+priv struct Caller { peer: Peer, address: Stamp, out: Outbox, leaving: Option<u64>, measured: u64 }
 
 priv struct Desk {
     callers: Vec<Caller> = []
@@ -119,7 +122,7 @@ priv struct Desk {
     strangers: u32 = 0
 }
 
-priv fn Desk.add(mut d: Desk, address: std.sys.SocketAddr, now: u64) -> Option<u64> {
+priv fn Desk.add(mut d: Desk, address: Stamp, now: u64) -> Option<u64> {
     if now - d.second > 1000 * MS {
         d.second = now
         d.strangers = 0
@@ -144,12 +147,16 @@ priv fn Desk.remove(mut d: Desk, i: u64) {
     if i < d.callers.len() { d.index.insert(d.callers[i].peer.id, i) }
 }
 
-priv fn work(move kit: PostKit) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn work(move kit: PostKit) needs { Mailmen, std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let PostKit { fd, poller, orders, news, seed } = move kit
     let desk = Desk { dice: Pcg.new(seed) }
     let events: Vec<std.sys.PollEvent> = []
-    let datagram = std.bytes.Bytes.new()
+    let socket = fd.borrow().raw_fd()
+    Mailmen.make_room(socket)
+    let tray = Tray.new()
+    let bag = Bag {}
     let got: Vec<Vec<u8>> = []
+    let began: u64 = 0
     let open = true
     while open {
         let now = std.sys.Clock.now()
@@ -162,15 +169,15 @@ priv fn work(move kit: PostKit) needs { std.sys.Clock, std.sys.Net, std.sys.Poll
             break
         }
         now = std.sys.Clock.now()
-        for _ in 0..1024 {
-            datagram.clear()
-            match try std.sys.Net.recv_from(fd, mut datagram, 65_536) {
-                .Ok(info) => desk.arrived(info.addr, datagram.view_of(), now, mut got, news)
-                .Err(e) => {
-                    if e.kind == .WouldBlock { break }
-                    // Others tell of datagrams that somebody did not want. Those clients time out.
-                }
-            }
+        if now - began < ROUND {
+            std.sys.Clock.sleep(std.time.nanos(ROUND - (now - began)))
+            now = std.sys.Clock.now()
+        }
+        began = now
+        for _ in 0..16 {
+            let more = tray.fill(socket)
+            for i in 0..tray.len() { desk.arrived(tray.sender(i), tray.datagram(i), now, mut got, news) }
+            if !more { break }
         }
         loop {
             match orders.try_recv() {
@@ -185,10 +192,10 @@ priv fn work(move kit: PostKit) needs { std.sys.Clock, std.sys.Net, std.sys.Poll
         while i < desk.callers.len() {
             let alive = desk.callers[i].peer.pump(now, mut desk.callers[i].out)
             let address = desk.callers[i].address
-            send_all(fd, address, mut desk.callers[i].out)
+            bag.put(address, mut desk.callers[i].out)
             let done = false
             if desk.callers[i].leaving is .Some(until) { done = now > until || desk.callers[i].peer.is_done() }
-            if done { let _ = throw_to(fd, desk.callers[i].address, farewell()) }
+            if done { bag.put(address, mut goodbye()) }
             if !alive || done {
                 let _ = news.send(News.Left { peer: desk.callers[i].peer.id, silent: !alive })
                 desk.remove(i)
@@ -201,25 +208,20 @@ priv fn work(move kit: PostKit) needs { std.sys.Clock, std.sys.Net, std.sys.Poll
             }
             i += 1
         }
+        bag.send(socket)
     }
-    for c in desk.callers { let _ = throw_to(fd, c.address, farewell()) }
+    for c in desk.callers { bag.put(c.address, mut goodbye()) }
+    bag.send(socket)
     PostKit.drop(PostKit { fd: move fd, poller, orders: move orders, news: move news, seed })
 }
 
-/// Whether the system took the datagram. One that it did not take counts as lost and is repeated later.
-priv fn throw_to(fd: std.os.Fd, address: std.sys.SocketAddr, data: [u8]) -> bool needs { std.sys.Net } { (try std.sys.Net.send_to(fd, address, data)) is .Ok(_) }
-
-priv fn send_all(fd: std.os.Fd, address: std.sys.SocketAddr, mut out: Outbox) needs { std.sys.Net } {
-    if out.ends.is_empty() { return }
-    let from: u64 = 0
-    for end in out.ends {
-        let _ = throw_to(fd, address, out.bytes[from..end])
-        from = end
-    }
-    out.clear()
+priv fn goodbye() -> Outbox {
+    let out = Outbox {}
+    out.add(farewell())
+    out
 }
 
-priv fn Desk.arrived(mut d: Desk, address: std.sys.SocketAddr, data: [u8], now: u64, mut got: Vec<Vec<u8>>, news: std.sync.Sink<News>) {
+priv fn Desk.arrived(mut d: Desk, address: Stamp, data: [u8], now: u64, mut got: Vec<Vec<u8>>, news: std.sync.Sink<News>) {
     if data.len() < HEAD || std.bytes.load_u32_be(data, 0) != PROTOCOL { return }
     let id = std.bytes.load_u16_be(data, 4)
     let lane = data[6].to_u64()
@@ -231,7 +233,7 @@ priv fn Desk.arrived(mut d: Desk, address: std.sys.SocketAddr, data: [u8], now: 
         if i == std.u64.MAX {
             let .Some(k) = d.add(address, now) else { return }
             i = k
-            let _ = news.send(News.Joined { peer: d.callers[i].peer.id, address: address.ip().text() })
+            let _ = news.send(News.Joined { peer: d.callers[i].peer.id, address: address.text() })
         } else {
             if d.callers[i].peer.open { return }
             d.callers[i].peer.remind(mut d.callers[i].out)

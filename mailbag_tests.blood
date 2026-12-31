@@ -1,0 +1,119 @@
+/// Bags of datagrams through real sockets of this computer.
+namespace bluanti
+
+priv fn outbox(sizes: [u64], mut dice: Pcg) -> Outbox {
+    let out = Outbox {}
+    for n in sizes {
+        let d: Vec<u8> = []
+        for _ in 0..n { d.push_byte(dice.range(0, 255).to_u8()) }
+        out.add(d)
+    }
+    out
+}
+priv fn local(port: u16) -> Stamp { Stamp { low: 0x7f00_0001, port, kind: 4 } }
+
+test "datagrams of one size for one client share a parcel" {
+    let dice = Pcg.new(1)
+    let bag = Bag {}
+    let out = outbox([500, 500, 120, 500, 11, 11, 11, 40], mut dice)
+    bag.put(local(1), mut out)
+    assert out.ends.is_empty()
+    bag.put(local(1), mut outbox([40], mut dice))
+    bag.put(local(2), mut outbox([40, 40], mut dice))
+    let seen: Vec<(u64, u32, u32)> = []
+    for p in bag.parcels { seen.push((p.from, p.size, p.step)) }
+    // A shorter one ends its parcel, a longer one begins another.
+    assert seen == [(0, 1120, 500), (1120, 511, 500), (1631, 22, 11), (1653, 40, 40), (1693, 40, 40), (1733, 80, 40)]
+
+    // The kernel cuts at most 64 out of one parcel.
+    let many = Bag {}
+    let same: Vec<u64> = Vec.filled(130, 11)
+    many.put(local(1), mut outbox(same, mut dice))
+    let sizes: Vec<u32> = []
+    for p in many.parcels { sizes.push(p.size) }
+    assert sizes == [704, 704, 22]
+
+    let plain = Bag { single: true }
+    plain.put(local(1), mut outbox([11, 11], mut dice))
+    assert plain.parcels.len() == 2
+}
+
+/// Sends datagrams of these sizes from two sockets to a third, and checks what arrives there.
+priv fn check_way(from: std.sys.SocketAddr, single: bool) needs { Mailmen, std.os.Libc, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let hall = std.sys.bind_udp(from)?
+    defer std.sys.Net.close_quiet(move hall)
+    let ann = std.sys.bind_udp(from)?
+    defer std.sys.Net.close_quiet(move ann)
+    let bob = std.sys.bind_udp(from)?
+    defer std.sys.Net.close_quiet(move bob)
+    let ports = [std.sys.Net.local_port(ann)?, std.sys.Net.local_port(bob)?]
+    let base = if from.is_v4() { local(0) } else { Stamp { low: 1, kind: 6 } }
+    let to = base
+    to.port = std.sys.Net.local_port(hall)?
+    let dice = Pcg.new(7)
+    let sizes: Vec<u64> = []
+    for k in 0..150u64 { sizes.push(if k < 70 { 512 } else if k == 70 { 100 } else if k < 140 { 11 } else { k }) }
+    let expected: Vec<Vec<Vec<u8>>> = [[], []]
+    let got: Vec<Vec<Vec<u8>>> = [[], []]
+    let tray = Tray.new()
+    for who in 0..2u64 {
+        let out = outbox(sizes, mut dice)
+        let at: u64 = 0
+        for end in out.ends {
+            expected[who].push(out.bytes[at..end].to_vec())
+            at = end
+        }
+        let bag = Bag { single }
+        bag.put(to, mut out)
+        bag.send(if who == 0 { ann.borrow().raw_fd() } else { bob.borrow().raw_fd() })
+        assert bag.parcels.is_empty()
+        assert bag.single == single
+        // Before the next one sends, because the system keeps only about 200 datagrams.
+        for _ in 0..100 {
+            while tray.fill(hall.borrow().raw_fd()) { sort_mail(tray, base, ports, mut got) }
+            sort_mail(tray, base, ports, mut got)
+            if got[who].len() >= sizes.len() { break }
+            std.sys.Clock.sleep(std.time.nanos(MS))
+        }
+    }
+    assert got == expected
+    assert !tray.fill(hall.borrow().raw_fd())
+    assert tray.len() == 0
+
+    // One that is too large comes as nothing, and the next one is whole again.
+    let large = Bag { single: true }
+    large.put(to, mut outbox([3000, 9], mut dice))
+    large.send(ann.borrow().raw_fd())
+    let lengths: Vec<u64> = []
+    for _ in 0..100 {
+        let _ = tray.fill(hall.borrow().raw_fd())
+        for i in 0..tray.len() { lengths.push(tray.datagram(i).len()) }
+        if lengths.len() >= 2 { break }
+        std.sys.Clock.sleep(std.time.nanos(MS))
+    }
+    assert lengths == [0, 9]
+}
+priv fn sort_mail(tray: Tray, base: Stamp, ports: [u16; 2], mut got: Vec<Vec<Vec<u8>>>) {
+    for i in 0..tray.len() {
+        let from = tray.sender(i)
+        let sender = base
+        sender.port = from.port
+        assert from == sender
+        assert from.port == ports[0] || from.port == ports[1]
+        got[if from.port == ports[0] { 0 } else { 1 }].push(tray.datagram(i).to_vec())
+    }
+}
+
+test "what is put in a bag arrives as single datagrams, in order and with its sender" {
+    provide { Mailmen, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live } {
+        check_way(std.sys.SocketAddr.localhost(0), false)?
+        check_way(std.sys.SocketAddr.localhost(0), true)?
+        check_way(std.sys.SocketAddr.localhost_v6(0), false)?
+    }
+}
+
+test "addresses are written as people write them" {
+    assert Stamp { low: 0xc000_0207, port: 5, kind: 4 }.text() == "192.0.2.7"
+    assert Stamp { low: 1, port: 5, kind: 6 }.text() == "::1"
+    assert Stamp { high: 0x2001_0db8_0000_0000, low: 0xff, kind: 6 }.text() == "2001:db8::ff"
+}

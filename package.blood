@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["bl_*", "lu_*"]
         linux: Link {
-            c_sources: ["native/lua.c", "native/lstrpack.c"]
+            c_sources: ["native/lua.c", "native/post.c", "native/lstrpack.c"]
             include_dirs: ["native", "vendor/luajit/include"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
             libs: ["luajit-5.1", "m", "dl"]

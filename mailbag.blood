@@ -1,0 +1,96 @@
+/// Many datagrams in one system call. The other half is in `native/post.c`.
+namespace bluanti
+
+/// An address as Blood and C both read it. The number of an IPv4 address is in `low`, and `kind` is 4 or 6.
+@repr(C)
+@derive(Copy, Eq)
+pub struct Stamp { high: u64 = 0, low: u64 = 0, scope: u32 = 0, port: u16 = 0, kind: u16 = 0 }
+
+/// Datagrams to one address, all of `step` bytes except that the last may be shorter.
+@repr(C)
+@derive(Copy)
+struct Parcel { to: Stamp, from: u64, size: u32, step: u32 }
+
+/// A datagram that came. `size` is 0 when it was too large.
+@repr(C)
+@derive(Copy)
+struct Arrival { from: Stamp = Stamp {}, size: u32 = 0, spare: u32 = 0 }
+
+pub shareable extern service Mailmen {
+    fn make_room(fd: i32) = "lu_make_room"
+    fn send(fd: i32, bytes: [u8], parcels: [Parcel]) -> i32 = "lu_send_many"
+    fn receive(fd: i32, mut room: [u8], mut list: [Arrival]) -> i32 = "lu_receive_many"
+}
+
+/// How many datagrams come with one call, and the room for each. Clients send at most 512 bytes.
+priv const HANDFUL: u64 = 64
+priv const ROOM: u64 = 2048
+/// How many datagrams the kernel cuts a parcel into at most, and how large it can be.
+priv const MOST_CUTS: u32 = 64
+priv const LARGEST_PARCEL: u32 = 65_000
+
+/// The IP address without the port.
+fn Stamp.text(s: Stamp) -> str {
+    if s.kind == 4 { return std.sys.Ipv4Addr.from_bits((s.low & 0xffff_ffff).to_u32()).text() }
+    let bytes: [u8; 16] = [0; 16]
+    for i in 0..8u64 {
+        bytes[i] = (s.high >> (56 - 8 * i).to_u32() & 0xff).to_u8()
+        bytes[8 + i] = (s.low >> (56 - 8 * i).to_u32() & 0xff).to_u8()
+    }
+    std.sys.Ipv6Addr.from_octets(bytes).text()
+}
+
+/// Everything that leaves in one round, whoever it is for.
+struct Bag {
+    priv bytes: Vec<u8> = []
+    parcels: Vec<Parcel> = []
+    /// Set once parcels of several datagrams turned out not to work here.
+    single: bool = false
+}
+
+/// Moves datagrams into the bag. Those of one size that follow each other become one parcel.
+fn Bag.put(mut b: Bag, to: Stamp, mut out: Outbox) {
+    if out.ends.is_empty() { return }
+    let from: u64 = 0
+    // Only what this client gets now is in one parcel, so a new one begins here.
+    let first = b.parcels.len()
+    for end in out.ends {
+        let size = (end - from).to_u32()
+        let k = b.parcels.len()
+        if k > first && !b.single {
+            let p = b.parcels[k - 1]
+            if p.size % p.step == 0 && size <= p.step && p.size / p.step < MOST_CUTS && p.size + size <= LARGEST_PARCEL {
+                b.parcels[k - 1].size += size
+                from = end
+                continue
+            }
+        }
+        b.parcels.push(Parcel { to, from: b.bytes.len() + from, size, step: size })
+        from = end
+    }
+    b.bytes.push_bytes(out.bytes)
+    out.clear()
+}
+
+/// Sends what is in the bag and empties it.
+fn Bag.send(mut b: Bag, fd: i32) needs { Mailmen } {
+    if b.parcels.is_empty() { return }
+    if Mailmen.send(fd, b.bytes, b.parcels) == 1 { b.single = true }
+    b.bytes.clear()
+    b.parcels.clear()
+}
+
+/// Where datagrams arrive.
+struct Tray { priv room: Vec<u8>, priv list: Vec<Arrival>, priv count: u64 = 0 }
+fn Tray.new() -> Tray { Tray { room: Vec.filled(HANDFUL * ROOM, 0), list: Vec.filled(HANDFUL, Arrival {}) } }
+
+/// Takes some datagrams from the socket. False when there are no more after these.
+fn Tray.fill(mut t: Tray, fd: i32) -> bool needs { Mailmen } {
+    let n = Mailmen.receive(fd, mut t.room, mut t.list)
+    // An error tells of an earlier datagram that somebody did not want. That client times out.
+    t.count = if n < 0 { 0 } else { n.to_u64() }
+    n < 0 || t.count == HANDFUL
+}
+fn Tray.len(t: Tray) -> u64 { t.count }
+fn Tray.sender(t: Tray, i: u64) -> Stamp { t.list[i].from }
+fn Tray.datagram(t: Tray, i: u64) -> [u8] from { t } { t.room[i * ROOM..i * ROOM + t.list[i].size.to_u64()] }

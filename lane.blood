@@ -37,7 +37,7 @@ priv const LISTED: u64 = 24
 
 /// Datagrams one after another, and where each of them ends.
 pub struct Outbox { pub bytes: Vec<u8> = [], pub ends: Vec<u64> = [] }
-priv fn Outbox.add(mut o: Outbox, datagram: [u8]) {
+fn Outbox.add(mut o: Outbox, datagram: [u8]) {
     o.bytes.push_bytes(datagram)
     o.ends.push(o.bytes.len())
 }

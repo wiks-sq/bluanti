@@ -33,6 +33,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `map_settings.blood`, `share/map_defaults.conf` | `map_meta.txt` and what the generator reads from it |
 | `noise_calls.blood` | Noise for mods |
 | `lane.blood`, `post.blood`, `net_calls.blood` | One client's reliable and split messages; the thread that owns the socket; what Lua calls to send |
+| `mailbag.blood`, `native/post.c` | Many datagrams in one system call. Both declare the same structs |
 | `srp.blood`, `sql.blood` | Logins without sending passwords; SQLite for Lua (players, accounts, mod storage) |
 | `viewers.blood`, `viewer_calls.blood` | Which block each client gets next, and node changes for those who have them |
 | `sight.blood`, `recall.blood` | What hides a block from a camera; what is remembered about the places around each client |
