@@ -108,8 +108,6 @@ where everybody is, and most networks end before that.
 - Rollback recording. Functions about it answer as in a server that has it turned off.
 - Schematic decorations and the trees of v6 roll their odds from a generator seeded per chunk. Luanti uses one seeded with
   the time, so its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
-- A lamp that lets the sun through, with a second lamp shining on it or standing on it, can give its neighbours one level of
-  light more or less than in Luanti. In the two test games the generators place no such lamps.
 
 ## Running a server
 

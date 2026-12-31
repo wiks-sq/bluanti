@@ -11,6 +11,7 @@ pub struct Flood {
     priv lit: Vec<u8> = []
     /// See [[Flood.find_dim]].
     priv dim: Vec<Lamp> = []
+    priv sky: Sky = Sky { lo: Pos {}, hi: Pos {}, water_level: 0, shadow: true }
 }
 
 pub fn Flood.new() -> Flood {
@@ -81,7 +82,8 @@ priv const ASSUMED: u8 = 254
 struct Sky { lo: Pos, hi: Pos, water_level: i32, shadow: bool }
 
 /// Full sunlight in slice `z`, straight down through everything that lets it pass, then fading by one per node through
-/// what is merely clear. [[Flood.spread]] would find the faded part too, but far more slowly over open water.
+/// what is merely clear. [[Flood.spread]] would find the faded part too, but far more slowly over open water. As in the
+/// original, nodes in direct sunlight forget the light that lamps gave them before.
 /// Needs what [[classify]] noted. `level` is for its own use, with a number for each column that the sun shines on. Returns
 /// between which rows of the box it noted the light already, as [[Flood.survey]] does.
 @overflow(wrap)
@@ -116,15 +118,12 @@ fn Flood.sunlight(mut f: Flood, nodes: Nodes, mut vol: Volume, slice: u64, sky: 
     // Rows with lamps change once more, so their light cannot be noted yet.
     while sunny && y >= lo.y && vol.rows[row].all & SUN != 0 && vol.rows[row].glow == 0 {
         at -= nx
-        let lamps = zero
         let x: u64 = 0
         while x < n {
-            let old = std.simd.u8x16.load_slice(vol.light, at + x) & night
-            lamps = lamps | old
-            std.simd.u8x16.store_slice(old | full, mut vol.light, at + x)
+            std.simd.u8x16.store_slice(full, mut vol.light, at + x)
             x += 16
         }
-        f.lit[row] = if (lamps == zero).all() { BRIGHT } else { BRIGHT | SOME << 4 }
+        f.lit[row] = BRIGHT
         y -= 1
         row -= 1
     }
@@ -142,7 +141,7 @@ fn Flood.sunlight(mut f: Flood, nodes: Nodes, mut vol: Volume, slice: u64, sky: 
             let lit = ((marks & sun) == sun) & (above >= assumed)
             let now = std.simd.u8x16.select(lit, full, faded)
             std.simd.u8x16.store_slice(std.simd.u8x16.select(lit, direct, faded), mut level, x)
-            std.simd.u8x16.store_slice((old & night) | std.simd.u8x16.select(now == zero, old & full, now), mut vol.light, at + x)
+            std.simd.u8x16.store_slice(std.simd.u8x16.select(lit, full, (old & night) | std.simd.u8x16.select(now == zero, old & full, now)), mut vol.light, at + x)
             left = left | now
             x += 16
         }
@@ -260,7 +259,7 @@ fn Flood.spread(mut f: Flood, mut vol: Volume, bank: u32) {
     }
 }
 
-/// Gives a box its first light, all but what then has to spread.
+/// Gives a box its first light, all but what then has to spread. Where lamps are [[tangled]] it gets all of its light.
 @overflow(wrap)
 fn Flood.begin(mut f: Flood, nodes: Nodes, mut vol: Volume, sky: Sky) {
     let level: Vec<u8> = Vec.filled((sky.hi.x - sky.lo.x + 1).to_u64(), 0)
@@ -268,7 +267,13 @@ fn Flood.begin(mut f: Flood, nodes: Nodes, mut vol: Volume, sky: Sky) {
     let count = vol.nz.to_u64()
     f.lit = Vec.filled(ny * count, 0)
     if !vol.marked { for z in 0..count { classify(nodes, mut vol, z) } }
+    if tangled(nodes, vol, sky) {
+        f.dim.clear()
+        light_plainly(nodes, mut vol, sky)
+        return
+    }
     f.find_dim(nodes, vol)
+    f.sky = sky
     for z in 0..count {
         let (from, to) = f.sunlight(nodes, mut vol, z, sky, mut level)
         seed_glow(nodes, mut vol, z)
@@ -309,9 +314,8 @@ priv fn Flood.find_dim(mut f: Flood, nodes: Nodes, vol: Volume) {
 /// Luanti goes through all nodes from south to north, from below and from west to east. Each gives its light to those around
 /// it, and a lamp first forgets what it got before its turn. Nodes that were given light give it again at the end, but those
 /// that had it from the start, such as sunlit ones, do not. So a lamp stays darker than a node without light would be in its
-/// place, if only a sunlit node to the west, below or to the south is that bright. What the lamp gives to others is not affected.
-/// One thing is not always as in the original: what a sunlit lamp gives to others when a second lamp shines on it or stands on
-/// it, or when it is in the highest row. The original may then count it as one level brighter or darker.
+/// place, if only a sunlit node to the west, below or to the south is that bright. What the lamp gives to others is not affected,
+/// unless lamps are [[tangled]].
 @overflow(wrap)
 fn Flood.dim_lamps(f: Flood, nodes: Nodes, mut vol: Volume) {
     let nx = vol.nx.to_u64()
@@ -338,7 +342,8 @@ fn Flood.dim_lamps(f: Flood, nodes: Nodes, mut vol: Volume) {
             if k < 3 {
                 let own = nodes.glow[vol.ids[n].to_u64()]
                 let old_sun = if own != 0 { own } else if sun == 15 { 15 } else { lamp.old[k] & 15 }
-                let old_lamps = if own != 0 { own } else { lamp.old[k] >> 4 }
+                // Direct sunlight wiped the light of lamps, so all of that is new.
+                let old_lamps = if own != 0 { own } else if sun == 15 && f.sky.reaches(vol, vol.place_of(n)) { 0 } else { lamp.old[k] >> 4 }
                 if sun <= old_sun && lamps <= old_lamps { continue }
             }
             if sun > day { day = std.num.max(day, sun - 1) }
@@ -454,26 +459,197 @@ priv fn can_spread(vol: Volume, i: u64, plane: u64) -> bool {
     false
 }
 
-/// What `VoxelManip:calc_lighting` does: sunlight from the top of an area downwards, then light spreads through the whole
-/// box. `shadow` says whether what is above the area keeps the sun out.
+/// Whether the sun gets to the highest row of a column.
+@inline
 @overflow(wrap)
-pub fn light_box(nodes: Nodes, mut vol: Volume, lo: Pos, hi: Pos, water_level: i32, shadow: bool) {
+priv fn Sky.opens(sky: Sky, vol: Volume, x: i32, z: i32) -> bool {
+    // Above the box is nothing that could be known.
+    if !vol.contains(x, sky.hi.y + 1, z) { return sky.water_level < sky.hi.y }
+    let i = vol.index(x, sky.hi.y + 1, z)
+    if vol.ids[i] == IGNORE { sky.water_level < sky.hi.y } else { vol.light[i] & 15 == 15 || !sky.shadow }
+}
+
+/// `Mapgen::propagateSunlight`: the light of the sun, straight down. Needs what [[classify]] noted.
+@overflow(wrap)
+priv fn shine(mut vol: Volume, sky: Sky) {
     let nx = vol.nx.to_u64()
-    let count = vol.nz.to_u64()
-    for z in 0..count { classify(nodes, mut vol, z) }
-    let f = Flood.new()
-    f.find_dim(nodes, vol)
-    for z in lo.z..=hi.z { for x in lo.x..=hi.x {
-        let i = vol.index(x, hi.y, z)
-        // Above the box is nothing that could be known.
-        let above = if hi.y + 1 < vol.min.y + vol.ny { vol.ids[i + nx] } else { IGNORE }
-        if above == IGNORE { if water_level >= hi.y { continue } } else if vol.light[i + nx] & 15 != 15 && shadow { continue }
-        for _ in lo.y..=hi.y {
+    for z in sky.lo.z..=sky.hi.z { for x in sky.lo.x..=sky.hi.x {
+        if !sky.opens(vol, x, z) { continue }
+        let i = vol.index(x, sky.hi.y, z)
+        for _ in sky.lo.y..=sky.hi.y {
             if vol.mark[i] & SUN == 0 { break }
             vol.light[i] = 15
             i -= nx
         }
     } }
+}
+
+/// Whether some lamp stands where the order in which the original goes through the nodes decides what others get from it.
+/// Then only the original's way gives its light, see [[light_plainly]]. A lamp forgets what it got before its turn, so
+/// that is the case for
+/// - lamps next to each other that other light makes brighter
+/// - lamps that had more light than their own before, when something next to them is still darker than that makes it
+/// - lamps with direct sunlight when another lamp shines on them, or when they are in the highest row.
+///
+/// Needs what [[classify]] noted, and the light that was there before.
+@overflow(wrap)
+fn tangled(nodes: Nodes, vol: Volume, sky: Sky) -> bool {
+    let nx = vol.nx.to_u64()
+    let ny = vol.ny.to_u64()
+    let steps = [1u64, nx, nx * ny]
+    // Lamps that the sun may shine on, and those that others can see.
+    let sunny: Vec<Pos> = []
+    let bright: Vec<Pos> = []
+    for r in 0..vol.rows.len() {
+        if vol.rows[r].glow == 0 || vol.rows[r].any & CLEAR == 0 { continue }
+        for i in r * nx..(r + 1) * nx {
+            let glow = lamp_at(nodes, vol, i)
+            if glow == 0 { continue }
+            let p = Pos.at((i - r * nx).to_i32(), (r % ny).to_i32(), (r / ny).to_i32())
+            if vol.mark[i] & SUN != 0 { sunny.push(p) }
+            if glow > 1 { bright.push(p) }
+            if gives_old_light(vol, p, glow) { return true }
+            let inside = [p.x + 1 < vol.nx, p.y + 1 < vol.ny, p.z + 1 < vol.nz]
+            for k in 0..3u64 {
+                if !inside[k] { continue }
+                let other = lamp_at(nodes, vol, i + steps[k])
+                if other == 0 { continue }
+                let least = std.num.min(glow, other)
+                if least < 13 { return true }
+                // Only the sun itself is brighter than these.
+                if least == 13 && (touches_sun(vol, sky, p) || touches_sun(vol, sky, p.plus(ONWARD[k]))) { return true }
+            }
+        }
+    }
+    if sunny.is_empty() { return false }
+    // How many lamps are in and around each part of the box, 16 nodes wide. Light goes less far than that.
+    let (wx, wy, wz) = (vol.nx / 16 + 1, vol.ny / 16 + 1, vol.nz / 16 + 1)
+    let seen: Vec<u32> = Vec.filled((wx * wy * wz).to_u64(), 0)
+    for p in bright {
+        for z in p.z / 16 - 1..p.z / 16 + 2 { for y in p.y / 16 - 1..p.y / 16 + 2 { for x in p.x / 16 - 1..p.x / 16 + 2 {
+            if x >= 0 && y >= 0 && z >= 0 && x < wx && y < wy && z < wz { seen[((z * wy + y) * wx + x).to_u64()] += 1 }
+        } } }
+    }
+    for p in sunny {
+        let own: u32 = if lamp_at(nodes, vol, p.z.to_u64() * nx * ny + p.y.to_u64() * nx + p.x.to_u64()) > 1 { 1 } else { 0 }
+        let alone = seen[((p.z / 16 * wy + p.y / 16) * wx + p.x / 16).to_u64()] == own
+        if alone && vol.min.y + p.y < sky.hi.y { continue }
+        if has_sun(vol, sky, p) { return true }
+    }
+    false
+}
+
+/// Whether a lamp has light that is not its own, and a neighbour that would get some of that.
+@overflow(wrap)
+priv fn gives_old_light(vol: Volume, p: Pos, glow: u8) -> bool {
+    let at = vol.min.plus(p)
+    let light = vol.light[vol.index(at.x, at.y, at.z)]
+    let (day, night) = (light & 15, light >> 4)
+    if day <= glow && night <= glow { return false }
+    for d in SIX_SIDES {
+        let q = at.plus(d)
+        if !vol.contains(q.x, q.y, q.z) { continue }
+        let i = vol.index(q.x, q.y, q.z)
+        if vol.mark[i] & CLEAR == 0 { continue }
+        if day > glow && vol.light[i] & 15 < day - 1 || night > glow && vol.light[i] >> 4 < night - 1 { return true }
+    }
+    false
+}
+
+/// Where the node with this index is.
+@overflow(wrap)
+priv fn Volume.place_of(v: Volume, i: u64) -> Pos {
+    let row = i / v.nx.to_u64()
+    v.min.plus(Pos.at((i % v.nx.to_u64()).to_i32(), (row % v.ny.to_u64()).to_i32(), (row / v.ny.to_u64()).to_i32()))
+}
+
+/// The light that a node gives to others.
+@inline
+priv fn lamp_at(nodes: Nodes, vol: Volume, i: u64) -> u8 { if vol.mark[i] & CLEAR != 0 { nodes.glow[vol.ids[i].to_u64()] } else { 0 } }
+
+priv const ONWARD: [Pos; 3] = [Pos { x: 1, y: 0, z: 0 }, Pos { x: 0, y: 1, z: 0 }, Pos { x: 0, y: 0, z: 1 }]
+
+/// Whether the sun shines on a node next to this one. Both count from the corner of the box.
+@overflow(wrap)
+priv fn touches_sun(vol: Volume, sky: Sky, p: Pos) -> bool {
+    for d in SIX_SIDES { if has_sun(vol, sky, p.plus(d)) { return true } }
+    false
+}
+
+/// Whether a node has direct sunlight or will get it.
+@overflow(wrap)
+priv fn has_sun(vol: Volume, sky: Sky, p: Pos) -> bool {
+    let at = vol.min.plus(p)
+    if !vol.contains(at.x, at.y, at.z) { return false }
+    let i = vol.index(at.x, at.y, at.z)
+    if vol.mark[i] & CLEAR == 0 { return false }
+    vol.light[i] & 15 == 15 || sky.reaches(vol, at)
+}
+
+/// Whether the sun shines on a node.
+@overflow(wrap)
+priv fn Sky.reaches(sky: Sky, vol: Volume, p: Pos) -> bool {
+    if p.x < sky.lo.x || p.x > sky.hi.x || p.y < sky.lo.y || p.y > sky.hi.y || p.z < sky.lo.z || p.z > sky.hi.z { return false }
+    for y in p.y..=sky.hi.y { if vol.mark[vol.index(p.x, y, p.z)] & SUN == 0 { return false } }
+    sky.opens(vol, p.x, p.z)
+}
+
+/// `Mapgen::propagateSunlight` and `Mapgen::spreadLight` as they are in the original, node by node. That takes several times as long
+/// as [[Flood]] and is right for all lamps. Needs what [[classify]] noted.
+@overflow(wrap)
+fn light_plainly(nodes: Nodes, mut vol: Volume, sky: Sky) {
+    shine(mut vol, sky)
+    let queue: Vec<(Pos, u8)> = []
+    for z in 0..vol.nz { for y in 0..vol.ny { for x in 0..vol.nx {
+        let p = vol.min.plus(Pos.at(x, y, z))
+        let i = vol.index(p.x, p.y, p.z)
+        let id = vol.ids[i]
+        if id == IGNORE || vol.mark[i] & CLEAR == 0 { continue }
+        let glow = nodes.glow[id.to_u64()]
+        if glow != 0 { vol.light[i] = glow | glow << 4 }
+        if vol.light[i] != 0 { for d in SIX_SIDES { spread_plainly(mut vol, mut queue, p.plus(d), vol.light[i]) } }
+    } } }
+    let next: u64 = 0
+    while next < queue.len() {
+        let (p, light) = queue[next]
+        next += 1
+        for d in SIX_SIDES { spread_plainly(mut vol, mut queue, p.plus(d), light) }
+    }
+}
+
+priv const SIX_SIDES: [Pos; 6] = [Pos { x: 0, y: 0, z: 1 }, Pos { x: 0, y: 1, z: 0 }, Pos { x: 1, y: 0, z: 0 }, Pos { x: 0, y: 0, z: -1 }, Pos { x: 0, y: -1, z: 0 }, Pos { x: -1, y: 0, z: 0 }]
+
+/// `Mapgen::lightSpread`.
+@overflow(wrap)
+priv fn spread_plainly(mut vol: Volume, mut queue: Vec<(Pos, u8)>, p: Pos, light: u8) {
+    if light <= 1 || !vol.contains(p.x, p.y, p.z) { return }
+    let i = vol.index(p.x, p.y, p.z)
+    let day = light & 15
+    if day > 0 { day -= 1 }
+    let night = light & 0xf0
+    if night > 0 { night -= 16 }
+    let have = vol.light[i]
+    if day <= have & 15 && night <= have & 0xf0 || vol.mark[i] & CLEAR == 0 { return }
+    let now = std.num.max(day, have & 15) | std.num.max(night, have & 0xf0)
+    vol.light[i] = now
+    queue.push((p, now))
+}
+
+/// What `VoxelManip:calc_lighting` does: sunlight from the top of an area downwards, then light spreads through the whole
+/// box. `shadow` says whether what is above the area keeps the sun out.
+@overflow(wrap)
+pub fn light_box(nodes: Nodes, mut vol: Volume, lo: Pos, hi: Pos, water_level: i32, shadow: bool) {
+    let count = vol.nz.to_u64()
+    let sky = Sky { lo, hi, water_level, shadow }
+    for z in 0..count { classify(nodes, mut vol, z) }
+    if tangled(nodes, vol, sky) {
+        light_plainly(nodes, mut vol, sky)
+        return
+    }
+    let f = Flood.new()
+    f.find_dim(nodes, vol)
+    f.sky = sky
+    shine(mut vol, sky)
     f.lit = Vec.filled(vol.rows.len(), 0)
     for z in 0..count { seed_glow(nodes, mut vol, z) }
     f.survey(vol, 0, vol.rows.len())
