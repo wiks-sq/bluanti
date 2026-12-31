@@ -28,15 +28,25 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = std.sys.Stdio.write_out("${line}\n") ?? () }
 
 priv fn run_parity(dir: str, seed: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
-    let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32(), V7 {})?
+    let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32())?
     let r = compare(w, read_order(read_text(dir, "order.txt")?), read_bytes(dir, "blocks.bin")?)
-    say("${r.chunks} chunks, ${r.blocks} blocks: ${r.missing} missing, wrong nodes ${r.bad_ids}, light ${r.bad_light}, param2 ${r.bad_param2}; ${r.ns / 1000 / std.num.max(r.chunks, 1)} us per chunk")
+    let starts = read_order(read_text(dir, "spawn.txt")?)
+    let bad: u64 = 0
+    for p in starts {
+        let level = w.v7.spawn_level(w.seed, p.x, p.y)
+        // The file has what Lua gets, and `l_get_spawn_level` adds 1 to heights where players can start.
+        let got = if level == NO_SPAWN { level } else { level + 1 }
+        if got == p.z { continue }
+        bad += 1
+        if bad < 5 { r.samples.push("spawn at ${p.x},${p.y}: want ${p.z}, got ${got}") }
+    }
+    say("${r.chunks} chunks, ${r.blocks} blocks: ${r.missing} missing, wrong nodes ${r.bad_ids}, light ${r.bad_light}, param2 ${r.bad_param2}, ${bad} of ${starts.len()} spawn heights wrong; ${r.ns / 1000 / std.num.max(r.chunks, 1)} us per chunk")
     for s in r.samples { say("  ${s}") }
-    if r.missing + r.bad_ids + r.bad_light + r.bad_param2 == 0 && r.blocks > 0 { 0 } else { 1 }
+    if r.missing + r.bad_ids + r.bad_light + r.bad_param2 + bad == 0 && r.blocks > 0 && starts.len() > 0 { 0 } else { 1 }
 }
 
 priv fn run_speed(dir: str, seed: str, rounds: u64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
-    let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32(), V7 {})?
+    let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32())?
     let best = time_chunks(w, read_order(read_text(dir, "order.txt")?), rounds)
     let n = STAGES.len()
     let chunks = std.num.max(best.len() / n, 1)
@@ -54,7 +64,7 @@ priv fn run_speed(dir: str, seed: str, rounds: u64) -> u8 needs { std.sys.Clock,
 
 /// Generates a square of chunks with different numbers of threads.
 priv fn run_crowd(dir: str, seed: str, side: i32, threads: [str]) -> u8 needs { LuaGate, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { BadWorld } {
-    let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32(), V7 {})?
+    let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32())?
     let order = read_order(read_text(dir, "order.txt")?)
     let failed: u8 = 0
     for n in threads {
@@ -66,7 +76,7 @@ priv fn run_crowd(dir: str, seed: str, side: i32, threads: [str]) -> u8 needs { 
 }
 
 priv fn run_resave(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { BadWorld } {
-    let w = load_world(dir, 0, V7 {})?
+    let w = load_world(dir, 0)?
     let r = resave(dir, mut w.nodes)?
     let n = 1000 * std.num.max(r.blocks, 1)
     say("${r.blocks} blocks, us each: load ${r.load / n}, unpack ${r.unpack / n}, pack ${r.pack / n}, save ${r.save / n}")

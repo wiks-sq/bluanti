@@ -3,7 +3,7 @@ namespace bluanti
 
 /// How long the steps of a ray are, and how far from the camera each one begins, as `Map::isOccluded` adds it up.
 priv const STRIDES: [f32; 128] = steps(true)
-priv const STEPS: [f32; 128] = steps(false)
+priv const MARKS: [f32; 128] = steps(false)
 priv fn steps(lengths: bool) -> [f32; 128] {
     let out: [f32; 128] = [0.0; 128]
     let at: f32 = 10.0
@@ -20,14 +20,14 @@ priv fn steps(lengths: bool) -> [f32; 128] {
 priv const SHORT: f32 = 160.0 * 1.732
 
 /// Every eighth step.
-priv const EIGHTHS: [f32; 8] = [STEPS[8], STEPS[16], STEPS[24], STEPS[32], STEPS[40], STEPS[48], STEPS[56], STEPS[64]]
+priv const EIGHTHS: [f32; 8] = [MARKS[8], MARKS[16], MARKS[24], MARKS[32], MARKS[40], MARKS[48], MARKS[56], MARKS[64]]
 
 /// In the dense way of looking, this much at both ends of a ray counts, and the number of steps in the first part.
 priv const DENSE: f32 = 2.0 * 16.0 * 1.732 * 10.0
 priv const DENSE_STEPS: u64 = dense_steps()
 priv fn dense_steps() -> u64 {
     let n: u64 = 0
-    while STEPS[n] < DENSE { n += 1 }
+    while MARKS[n] < DENSE { n += 1 }
     n
 }
 
@@ -145,7 +145,7 @@ priv fn Outlook.stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, from: Pos
     distance -= short
     let ways = Eight { x: std.simd.f32x8.splat(way[0]), y: std.simd.f32x8.splat(way[1]), z: std.simd.f32x8.splat(way[2]) }
     if dense {
-        let at = STEPS[DENSE_STEPS]
+        let at = MARKS[DENSE_STEPS]
         if at < distance {
             at = std.num.max(at, distance - DENSE)
             let i: u64 = 0
@@ -166,7 +166,7 @@ priv fn Outlook.stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, from: Pos
     }
     // The last eight steps that begin before the end.
     let last = 8 * (std.simd.f32x8.from_array(EIGHTHS) < std.simd.f32x8.splat(distance)).bitmask().popcount().to_u64()
-    while last < 120 && STEPS[last + 8] < distance { last += 8 }
+    while last < 120 && MARKS[last + 8] < distance { last += 8 }
     let likely = std.num.min(o.hint & ~7u64, last)
     let solid = o.solid_steps(mut m, nodes, ways, from, likely, distance)
     let first = last
@@ -181,7 +181,7 @@ priv fn Outlook.stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, from: Pos
 /// How many of the eight steps from `first` on are solid, of those that begin before `end`.
 @overflow(wrap)
 priv fn Outlook.solid_steps(mut o: Outlook, mut m: WorldMap, nodes: Nodes, ways: Eight, from: Pos, first: u64, end: f32) -> u32 {
-    let at = std.simd.f32x8.load_slice(STEPS, first)
+    let at = std.simd.f32x8.load_slice(MARKS, first)
     let met = o.solid_at(mut m, nodes, ways.along(from, at), (at < std.simd.f32x8.splat(end)).bitmask(), false)
     if met != 0 { o.hint = first + std.u32.trailing_zeros(met).to_u64() }
     met.popcount()
@@ -202,7 +202,7 @@ priv fn Outlook.corners_stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, f
     let end = length - std.simd.f32x8.splat(SHORT)
     let stopped: u32 = 0
     if dense {
-        let at = std.simd.f32x8.splat(STEPS[DENSE_STEPS])
+        let at = std.simd.f32x8.splat(MARKS[DENSE_STEPS])
         let open = (at < end).bitmask()
         at = std.simd.f32x8.max(at, end - std.simd.f32x8.splat(DENSE))
         let i: u64 = 0
@@ -220,7 +220,7 @@ priv fn Outlook.corners_stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, f
     let k = begin
     let up = true
     loop {
-        let at = std.simd.f32x8.splat(STEPS[k])
+        let at = std.simd.f32x8.splat(MARKS[k])
         let open = (at < end).bitmask() & ~stopped
         if open != 0 {
             let met = o.solid_at(mut m, nodes, ways.along(from, at), open, false)

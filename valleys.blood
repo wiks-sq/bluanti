@@ -1,0 +1,165 @@
+/// The ground of the generator valleys: rivers first, with the land rising from their banks. The land's height also
+/// changes heat and humidity.
+namespace bluanti
+
+pub struct ValleysLand {
+    pub altitude_chill: f32 = 90.0
+    /// Depth of the riverbeds, one node included for the bed itself.
+    pub river_bed: f32 = 5.0
+    pub river_size: f32 = 0.05
+    /// Heat falls with height; so does humidity; it rises near rivers; and how deep these are depends on both.
+    pub chills: bool = true
+    pub dries: bool = true
+    pub humid_rivers: bool = true
+    pub depth_varies: bool = true
+    pub fill: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 256.0, sy: 512.0, sz: 256.0, seed: 1993, octaves: 6, persist: 0.8 }
+    pub slope: NoiseParams = NoiseParams { offset: 0.5, scale: 0.5, sx: 128.0, sy: 128.0, sz: 128.0, seed: 746, octaves: 1, persist: 1.0 }
+    pub rivers: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 256.0, sy: 256.0, sz: 256.0, seed: -6050, octaves: 5, persist: 0.6 }
+    pub height: NoiseParams = NoiseParams { offset: -10.0, scale: 50.0, sx: 1024.0, sy: 1024.0, sz: 1024.0, seed: 5202, octaves: 6, persist: 0.4 }
+    pub depth: NoiseParams = NoiseParams { offset: 5.0, scale: 4.0, sx: 512.0, sy: 512.0, sz: 512.0, seed: -1914, octaves: 1, persist: 1.0 }
+    pub profile: NoiseParams = NoiseParams { offset: 0.6, scale: 0.5, sx: 512.0, sy: 512.0, sz: 512.0, seed: 777, octaves: 1, persist: 1.0 }
+}
+
+/// A column: the level of the river banks, the ground above it, how rough that is, and the distance from the river's edge.
+@derive(Copy)
+priv struct Bank { base: f32, surface: f32, slope: f32, river: f32 }
+
+priv fn ValleysLand.bank(l: ValleysLand, slope: f32, river: f32, height: f32, depth: f32, profile: f32) -> Bank {
+    let deep = depth * depth
+    let base = height + deep
+    let from = river.abs() - l.river_size
+    let t = std.f32.max(from / profile, 0.0)
+    let rise = deep * (1.0 - c_exp(-t * t))
+    Bank { base, surface: base + rise, slope: slope * rise, river: from }
+}
+
+/// The noise maps in the order that [[Maker.valleys_ground]] draws them. It replaces the first four with what it needs per
+/// node: the slope, the height of the ground, the banks' level.
+priv const SLOPES: u64 = 0
+priv const GROUNDS: u64 = 1
+priv const BANKS: u64 = 2
+priv const DEPTHS: u64 = 3
+priv const PROFILES: u64 = 4
+
+@overflow(wrap)
+fn Maker.valleys_ground(mut m: Maker, w: World, l: ValleysLand) -> i32 {
+    let v: view V7 = w.v7
+    let sea = v.water_level.to_f32()
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    m.climate.prepare(v, w.seed, m.lo, m.hi.x - m.lo.x + 1, m.hi.y - m.lo.y + 1, m.hi.z - m.lo.z + 1, mut m.scratch)
+    m.need_maps(PROFILES + 1)
+    m.draw(SLOPES, l.slope, w.seed)
+    m.draw(GROUNDS, l.rivers, w.seed)
+    m.draw(BANKS, l.height, w.seed)
+    m.draw(DEPTHS, l.depth, w.seed)
+    m.draw(PROFILES, l.profile, w.seed)
+    let limit = l.fill.limit()
+    let ready = false
+    let top = NO_STONE
+    let part: [f32; 16] = [0.0; 16]
+    let river_top: [i32; 16] = [0; 16]
+    let highest: [i32; 16] = [0; 16]
+    for z in 0..sz {
+        let g: u64 = 0
+        while g < sx {
+            let col = z * sx + g
+            // Below `low` everything in these 16 columns is stone, above `high` nothing is.
+            let low = std.f32.MAX
+            let high = -std.f32.MAX
+            for k in 0..16u64 {
+                let i = col + k
+                let b = l.bank(m.maps[SLOPES][i], m.maps[GROUNDS][i], m.maps[BANKS][i], m.maps[DEPTHS][i], m.maps[PROFILES][i])
+                if b.river < 0.0 {
+                    let t = b.river / l.river_size + 1.0
+                    let bed = l.river_bed * std.f32.max(0.0, 1.0 - t * t).sqrt()
+                    b.surface = std.f32.min(std.f32.max(b.base - bed, (v.water_level - 3).to_f32()), b.surface)
+                    b.slope = 0.0
+                }
+                let river_y = b.base - 1.0
+                if l.depth_varies {
+                    let heat = m.climate.heat[i]
+                    if l.chills { heat = heat + 5.0 - (b.base - sea) * 20.0 / l.altitude_chill }
+                    let dry = m.climate.humidity[i] - 50.0
+                    if dry < 0.0 { river_y += dry * std.f32.max((heat - 32.0) / 300.0, 0.08) }
+                }
+                river_top[k] = to_short(river_y)
+                highest[k] = to_short(b.surface)
+                m.maps[SLOPES][i] = b.slope
+                m.maps[GROUNDS][i] = b.surface
+                m.maps[BANKS][i] = b.base
+                let rough = b.slope.abs() * limit
+                low = std.num.min(low, b.surface - rough)
+                high = std.num.max(high, b.surface + rough)
+            }
+            for y in m.lo.y - 1..m.hi.y + 2 {
+                let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32()) + g
+                let open = equal16(m.vol.ids, at, IGNORE)
+                if open == 0 { continue }
+                let fy = y.to_f32()
+                let rock: u32 = 0
+                if fy < low - 0.05 { rock = 0xffff } else if fy <= high + 0.05 {
+                    if !ready {
+                        m.prepare_ground(l.fill, w.seed)
+                        ready = true
+                    }
+                    m.field_a.part((y - m.lo.y + 1).to_u64(), z, g, mut part)
+                    for half in 0..2u64 {
+                        let k = half * 8
+                        let over = std.simd.f32x8.splat(fy) - std.simd.f32x8.load_slice(m.maps[GROUNDS], col + k)
+                        let density = std.simd.f32x8.load_slice(m.maps[SLOPES], col + k) * std.simd.f32x8.load_slice(part, k) - over
+                        rock = rock | (density > std.simd.f32x8.splat(0.0)).bitmask() << k.to_u32()
+                    }
+                }
+                let fill = std.simd.u16x16.splat(w.water)
+                if y > v.water_level {
+                    let level = std.simd.i32x8.splat(y)
+                    let river = (std.simd.i32x8.load_slice(river_top, 0) >= level).bitmask() | (std.simd.i32x8.load_slice(river_top, 8) >= level).bitmask() << 8
+                    fill = std.simd.u16x16.select(lanes(river), std.simd.u16x16.splat(w.river_water), std.simd.u16x16.splat(AIR))
+                }
+                let placed = rock & open
+                if placed != 0 {
+                    top = std.num.max(top, y)
+                    if fy > low - 1.0 {
+                        while placed != 0 {
+                            let k = placed.trailing_zeros().to_u64()
+                            placed = placed & (placed - 1)
+                            highest[k] = std.num.max(highest[k], y)
+                        }
+                    }
+                }
+                m.vol.lay(at, open, rock, w.stone, fill)
+            }
+            for k in 0..16u64 {
+                let i = col + k
+                let base = m.maps[BANKS][i]
+                let altitude = std.f32.max(base, highest[k].to_f32())
+                if l.humid_rivers {
+                    m.climate.humidity[i] = m.climate.humidity[i] * 0.8
+                    m.climate.humidity[i] = m.climate.humidity[i] * (1.0 + c_pow(0.5, std.f32.max((altitude - base) / 4.0, 1.0)))
+                }
+                if l.dries && altitude > sea { m.climate.humidity[i] = m.climate.humidity[i] - (altitude - sea) * 10.0 / l.altitude_chill }
+                if l.chills {
+                    m.climate.heat[i] = m.climate.heat[i] + 5.0
+                    if altitude > sea { m.climate.heat[i] = m.climate.heat[i] - (altitude - sea) * 20.0 / l.altitude_chill }
+                }
+            }
+            g += 16
+        }
+    }
+    top
+}
+
+fn ValleysLand.spawn_level(l: ValleysLand, seed: i32, water_level: i32, x: f32, z: f32) -> i32 {
+    let river = l.rivers.at2(x, z, seed)
+    if river.abs() <= l.river_size { return NO_SPAWN }
+    let b = l.bank(l.slope.at2(x, z, seed), river, l.height.at2(x, z, seed), l.depth.at2(x, z, seed), l.profile.at2(x, z, seed))
+    let highest = to_short(std.f32.max(l.height.offset + l.depth.offset * l.depth.offset, (water_level + 16).to_f32()))
+    let y = highest + 128
+    while y >= water_level {
+        let density = b.slope * l.fill.at3(x, y.to_f32(), z, seed) - (y.to_f32() - b.surface)
+        if density > 0.0 { return if y > highest || y < to_short(b.base - 1.0) { NO_SPAWN } else { y + 2 } }
+        y -= 1
+    }
+    NO_SPAWN
+}

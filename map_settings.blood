@@ -11,8 +11,8 @@ pub fn read_map_settings(c: Config, defaults: Settings, dir: str) -> Settings ne
     let s = Settings.new()
     let kind = if c.get("mg_name") != "" { c.get("mg_name") } else { defaults.get("mg_name") ?? "v7" }
     for name in defaults.entries.keys() {
-        // Other generators do not know these.
-        if name.starts_with("mgv7_np_") && kind != "v7" { continue }
+        // The settings of the other generators.
+        if name.starts_with("mg") && !name.starts_with("mg_") && !name.starts_with("mg${kind}_") { continue }
         if c.find(name) is .Some(v) { s.entries.insert(name.clone(), v.to_owned()) } else if defaults.entries.get_view(name) is .Some(v) { s.entries.insert(name.clone(), v.to_owned()) }
     }
     let wanted = c.get("fixed_map_seed")
@@ -89,7 +89,17 @@ pub fn Config.find_map(c: Config, name: str) -> Option<view Setting> from { c } 
 
 priv fn Config.map_text(c: Config, name: str) -> str { if c.find_map(name) is .Some(.Text(t)) { t.clone() } else { "" } }
 pub fn Config.map_int(c: Config, name: str) -> i32 { std.num.clamp(leading_int(c.map_text(name)), -2_000_000_000, 2_000_000_000).to_i32() }
-priv fn Config.map_float(c: Config, name: str) -> f32 { leading_float(c.map_text(name)).to_f32() }
+
+// These give `otherwise` when the setting is missing, and keep numbers in the range that the original gives them.
+priv fn Config.short(c: Config, name: str, otherwise: i32) -> i32 { if c.find_map(name) is .Some(.Text(t)) { std.num.clamp(leading_int(t), -32768, 32767).to_i32() } else { otherwise } }
+priv fn Config.count(c: Config, name: str, otherwise: i32) -> i32 { if c.find_map(name) is .Some(.Text(t)) { std.num.clamp(leading_int(t), 0, 65535).to_i32() } else { otherwise } }
+priv fn Config.real(c: Config, name: str, otherwise: f32) -> f32 { if c.find_map(name) is .Some(.Text(t)) { leading_float(t).to_f32() } else { otherwise } }
+
+/// Three numbers such as `(1, 2.5, 3)`, with or without the brackets.
+priv fn triple(text: str) -> Option<[f32; 3]> {
+    let parts = text.replace("(", "").replace(")", "").split(",")
+    if parts.len() == 3 { .Some([leading_float(parts[0]).to_f32(), leading_float(parts[1]).to_f32(), leading_float(parts[2]).to_f32()]) } else { .None }
+}
 
 /// Whether a list of flags such as `caves, nodungeons` turns `flag` on; `otherwise` when it does not say.
 priv fn flag_of(list: str, flag: str, otherwise: bool) -> bool {
@@ -106,13 +116,12 @@ priv fn Settings.float(s: Settings, name: str, otherwise: f32) -> f32 { if s.get
 priv fn Config.map_noise(c: Config, name: str, mut np: NoiseParams) {
     match c.find_map(name) {
         .Some(.Group(g)) => {
-            let spread = (g.get("spread") ?? "").replace("(", "").replace(")", "").split(",")
             np.offset = g.float("offset", np.offset)
             np.scale = g.float("scale", np.scale)
-            if spread.len() == 3 {
-                np.sx = leading_float(spread[0]).to_f32()
-                np.sy = leading_float(spread[1]).to_f32()
-                np.sz = leading_float(spread[2]).to_f32()
+            if triple(g.get("spread") ?? "") is .Some(spread) {
+                np.sx = spread[0]
+                np.sy = spread[1]
+                np.sz = spread[2]
             }
             if g.get("seed") is .Some(t) { np.seed = leading_int(t).to_i32() }
             if g.get("octaves") is .Some(t) { np.octaves = std.num.clamp(leading_int(t), 1, 16).to_u64() }
@@ -128,44 +137,182 @@ priv fn Config.map_noise(c: Config, name: str, mut np: NoiseParams) {
     }
 }
 
+/// What a generator uses for settings that a world does not mention.
+priv fn V7.standard(kind: str) -> V7 fails { BadWorld } {
+    let v = V7 {}
+    match kind {
+        "v7" | "flat" => {}
+        "singlenode" => v.land = Land.Single
+        "v5" => {
+            v.large_cave_depth = -256
+            v.filler_depth = NoiseParams { offset: 0.0, scale: 1.0, sx: 150.0, sy: 150.0, sz: 150.0, seed: 261, octaves: 4, persist: 0.7 }
+        }
+        "carpathian" => v.filler_depth = NoiseParams { offset: 0.0, scale: 1.0, sx: 128.0, sy: 128.0, sz: 128.0, seed: 261, octaves: 3, persist: 0.7 }
+        "valleys" => {
+            v.cavern_taper = 192.0
+            v.cavern_threshold = 0.6
+            v.dungeon_max = 63
+            v.filler_depth = NoiseParams { offset: 0.0, scale: 1.2, sx: 256.0, sy: 256.0, sz: 256.0, seed: 1605, octaves: 3, persist: 0.5 }
+            v.cavern = NoiseParams { offset: 0.0, scale: 1.0, sx: 768.0, sy: 256.0, sz: 768.0, seed: 59033, octaves: 6, persist: 0.63 }
+        }
+        "fractal" => v.caverns = false
+        _ => fail BadWorld { why: "the map was made with the generator ${kind}, which bluanti does not have" }
+    }
+    v
+}
+
 /// The generator's settings. Fails when the world needs something this generator cannot do, because generating it
 /// differently would leave seams in the world.
 pub fn V7.read(c: Config) -> V7 fails { BadWorld } {
     let kind = c.map_text("mg_name")
-    let special = c.map_text("mgv7_spflags")
+    let own = "mg${kind}_"
+    let v = V7.standard(kind)?
     let flags = c.map_text("mg_flags")
-    if flag_of(special, "floatlands", false) { fail BadWorld { why: "the map has floatlands, which bluanti cannot generate yet" } }
-    if kind != "v7" && kind != "singlenode" { fail BadWorld { why: "the map was made with the generator ${kind}; bluanti only has v7 and singlenode" } }
-    let v = V7 {
-        single: kind == "singlenode"
-        water_level: c.map_int("water_level"), mount_zero: c.map_int("mgv7_mount_zero_level"), cave_width: c.map_float("mgv7_cave_width")
-        large_cave_depth: c.map_int("mgv7_large_cave_depth"), small_caves_min: c.map_int("mgv7_small_cave_num_min")
-        small_caves_max: c.map_int("mgv7_small_cave_num_max"), large_caves_min: c.map_int("mgv7_large_cave_num_min")
-        large_caves_max: c.map_int("mgv7_large_cave_num_max"), large_cave_flooded: c.map_float("mgv7_large_cave_flooded")
-        cavern_limit: c.map_float("mgv7_cavern_limit"), cavern_taper: c.map_float("mgv7_cavern_taper")
-        cavern_threshold: c.map_float("mgv7_cavern_threshold"), dungeon_min: c.map_int("mgv7_dungeon_ymin"), dungeon_max: c.map_int("mgv7_dungeon_ymax")
-        mountains: flag_of(special, "mountains", true), ridges: flag_of(special, "ridges", true), caverns: flag_of(special, "caverns", true)
-        caves: flag_of(flags, "caves", true), dungeons: flag_of(flags, "dungeons", true), decorations: flag_of(flags, "decorations", true)
-        ores: flag_of(flags, "ores", true), biomes: flag_of(flags, "biomes", true), lit: flag_of(flags, "light", true)
-    }
-    c.map_noise("mgv7_np_terrain_base", mut v.terrain_base)
-    c.map_noise("mgv7_np_terrain_alt", mut v.terrain_alt)
-    c.map_noise("mgv7_np_terrain_persist", mut v.terrain_persist)
-    c.map_noise("mgv7_np_height_select", mut v.height_select)
-    c.map_noise("mgv7_np_filler_depth", mut v.filler_depth)
-    c.map_noise("mgv7_np_mount_height", mut v.mount_height)
-    c.map_noise("mgv7_np_ridge_uwater", mut v.ridge_uwater)
-    c.map_noise("mgv7_np_mountain", mut v.mountain)
-    c.map_noise("mgv7_np_ridge", mut v.ridge)
-    c.map_noise("mgv7_np_cavern", mut v.cavern)
-    c.map_noise("mgv7_np_cave1", mut v.cave1)
-    c.map_noise("mgv7_np_cave2", mut v.cave2)
-    c.map_noise("mgv7_np_dungeons", mut v.dungeon)
+    let special = c.map_text("${own}spflags")
+    v.water_level = c.short("water_level", v.water_level)
+    v.caves = flag_of(flags, "caves", true)
+    v.dungeons = flag_of(flags, "dungeons", true)
+    v.decorations = flag_of(flags, "decorations", true)
+    v.ores = flag_of(flags, "ores", true)
+    v.biomes = flag_of(flags, "biomes", true)
+    v.lit = flag_of(flags, "light", true)
+    v.cave_width = c.real("${own}cave_width", v.cave_width)
+    v.large_cave_depth = c.short("${own}large_cave_depth", v.large_cave_depth)
+    v.small_caves_min = c.count("${own}small_cave_num_min", v.small_caves_min)
+    v.small_caves_max = c.count("${own}small_cave_num_max", v.small_caves_max)
+    v.large_caves_min = c.count("${own}large_cave_num_min", v.large_caves_min)
+    v.large_caves_max = c.count("${own}large_cave_num_max", v.large_caves_max)
+    v.large_cave_flooded = c.real("${own}large_cave_flooded", v.large_cave_flooded)
+    v.cavern_limit = c.short("${own}cavern_limit", v.cavern_limit.to_i32()).to_f32()
+    v.cavern_taper = c.short("${own}cavern_taper", v.cavern_taper.to_i32()).to_f32()
+    v.cavern_threshold = c.real("${own}cavern_threshold", v.cavern_threshold)
+    v.dungeon_min = c.short("${own}dungeon_ymin", v.dungeon_min)
+    v.dungeon_max = c.short("${own}dungeon_ymax", v.dungeon_max)
+    c.map_noise("${own}np_filler_depth", mut v.filler_depth)
+    c.map_noise("${own}np_cavern", mut v.cavern)
+    c.map_noise("${own}np_cave1", mut v.cave1)
+    c.map_noise("${own}np_cave2", mut v.cave2)
+    c.map_noise("${own}np_dungeons", mut v.dungeon)
     c.map_noise("mg_biome_np_heat", mut v.heat)
     c.map_noise("mg_biome_np_humidity", mut v.humidity)
     c.map_noise("mg_biome_np_heat_blend", mut v.heat_blend)
     c.map_noise("mg_biome_np_humidity_blend", mut v.humidity_blend)
+    match kind {
+        "v7" => c.read_v7(special, mut v)
+        "flat" => {
+            v.caverns = flag_of(special, "caverns", false)
+            v.land = Land.Flat(c.read_flat(special))
+        }
+        "v5" => {
+            v.caverns = flag_of(special, "caverns", true)
+            v.land = Land.V5(c.read_v5())
+        }
+        "carpathian" => {
+            v.caverns = flag_of(special, "caverns", true)
+            v.land = Land.Carpathian(c.read_carpathian(special))
+        }
+        "valleys" => v.land = Land.Valleys(c.read_valleys(special))
+        "fractal" => v.land = Land.Fractal(c.read_fractal(special))
+        _ => {}
+    }
     v
+}
+
+priv fn Config.read_v5(c: Config) -> V5Land {
+    let l = V5Land {}
+    c.map_noise("mgv5_np_factor", mut l.factor)
+    c.map_noise("mgv5_np_height", mut l.height)
+    c.map_noise("mgv5_np_ground", mut l.ground)
+    l
+}
+
+priv fn Config.read_v7(c: Config, special: str, mut v: V7) {
+    v.mountains = flag_of(special, "mountains", true)
+    v.ridges = flag_of(special, "ridges", true)
+    v.floatlands = flag_of(special, "floatlands", false)
+    v.caverns = flag_of(special, "caverns", true)
+    v.mount_zero = c.short("mgv7_mount_zero_level", v.mount_zero)
+    v.float_min = c.short("mgv7_floatland_ymin", v.float_min)
+    v.float_max = c.short("mgv7_floatland_ymax", v.float_max)
+    v.float_taper = c.short("mgv7_floatland_taper", v.float_taper)
+    v.float_taper_power = c.real("mgv7_float_taper_exp", v.float_taper_power)
+    v.float_density = c.real("mgv7_floatland_density", v.float_density)
+    v.float_water = c.short("mgv7_floatland_ywater", v.float_water)
+    c.map_noise("mgv7_np_terrain_base", mut v.terrain_base)
+    c.map_noise("mgv7_np_terrain_alt", mut v.terrain_alt)
+    c.map_noise("mgv7_np_terrain_persist", mut v.terrain_persist)
+    c.map_noise("mgv7_np_height_select", mut v.height_select)
+    c.map_noise("mgv7_np_mount_height", mut v.mount_height)
+    c.map_noise("mgv7_np_ridge_uwater", mut v.ridge_uwater)
+    c.map_noise("mgv7_np_mountain", mut v.mountain)
+    c.map_noise("mgv7_np_ridge", mut v.ridge)
+    c.map_noise("mgv7_np_floatland", mut v.floatland)
+}
+
+priv fn Config.read_flat(c: Config, special: str) -> FlatLand {
+    let l = FlatLand {}
+    l.lakes = flag_of(special, "lakes", false)
+    l.hills = flag_of(special, "hills", false)
+    l.level = c.short("mgflat_ground_level", l.level)
+    l.lake_threshold = c.real("mgflat_lake_threshold", l.lake_threshold)
+    l.lake_steepness = c.real("mgflat_lake_steepness", l.lake_steepness)
+    l.hill_threshold = c.real("mgflat_hill_threshold", l.hill_threshold)
+    l.hill_steepness = c.real("mgflat_hill_steepness", l.hill_steepness)
+    c.map_noise("mgflat_np_terrain", mut l.terrain)
+    l
+}
+
+priv fn Config.read_carpathian(c: Config, special: str) -> CarpathianLand {
+    let l = CarpathianLand {}
+    l.rivers = flag_of(special, "rivers", false)
+    l.base = c.real("mgcarpathian_base_level", l.base)
+    l.river_width = c.real("mgcarpathian_river_width", l.river_width)
+    l.river_depth = c.real("mgcarpathian_river_depth", l.river_depth)
+    l.valley_width = c.real("mgcarpathian_valley_width", l.valley_width)
+    c.map_noise("mgcarpathian_np_height1", mut l.height1)
+    c.map_noise("mgcarpathian_np_height2", mut l.height2)
+    c.map_noise("mgcarpathian_np_height3", mut l.height3)
+    c.map_noise("mgcarpathian_np_height4", mut l.height4)
+    c.map_noise("mgcarpathian_np_hills_terrain", mut l.hills_terrain)
+    c.map_noise("mgcarpathian_np_ridge_terrain", mut l.ridge_terrain)
+    c.map_noise("mgcarpathian_np_step_terrain", mut l.step_terrain)
+    c.map_noise("mgcarpathian_np_hills", mut l.hills)
+    c.map_noise("mgcarpathian_np_ridge_mnt", mut l.ridge_mnt)
+    c.map_noise("mgcarpathian_np_step_mnt", mut l.step_mnt)
+    c.map_noise("mgcarpathian_np_rivers", mut l.river)
+    c.map_noise("mgcarpathian_np_mnt_var", mut l.variation)
+    l
+}
+
+priv fn Config.read_valleys(c: Config, special: str) -> ValleysLand {
+    let l = ValleysLand {}
+    l.chills = flag_of(special, "altitude_chill", true)
+    l.dries = flag_of(special, "altitude_dry", true)
+    l.humid_rivers = flag_of(special, "humid_rivers", true)
+    l.depth_varies = flag_of(special, "vary_river_depth", true)
+    l.altitude_chill = c.count("mgvalleys_altitude_chill", 90).to_f32()
+    l.river_bed = c.count("mgvalleys_river_depth", 4).to_f32() + 1.0
+    l.river_size = c.count("mgvalleys_river_size", 5).to_f32() / 100.0
+    c.map_noise("mgvalleys_np_inter_valley_fill", mut l.fill)
+    c.map_noise("mgvalleys_np_inter_valley_slope", mut l.slope)
+    c.map_noise("mgvalleys_np_rivers", mut l.rivers)
+    c.map_noise("mgvalleys_np_terrain_height", mut l.height)
+    c.map_noise("mgvalleys_np_valley_depth", mut l.depth)
+    c.map_noise("mgvalleys_np_valley_profile", mut l.profile)
+    l
+}
+
+priv fn Config.read_fractal(c: Config, special: str) -> FractalLand {
+    let l = FractalLand {}
+    l.terrain = flag_of(special, "terrain", true)
+    l.kind = c.count("mgfractal_fractal", l.kind)
+    l.iterations = std.num.max(c.count("mgfractal_iterations", l.iterations), 1)
+    l.scale = triple(c.map_text("mgfractal_scale")) ?? l.scale
+    l.offset = triple(c.map_text("mgfractal_offset")) ?? l.offset
+    l.slice = c.real("mgfractal_slice_w", l.slice)
+    l.julia = [c.real("mgfractal_julia_x", l.julia[0]), c.real("mgfractal_julia_y", l.julia[1]), c.real("mgfractal_julia_z", l.julia[2]), c.real("mgfractal_julia_w", l.julia[3])]
+    c.map_noise("mgfractal_np_seabed", mut l.seabed)
+    l
 }
 
 priv fn size_in(text: str) -> i32 { std.num.clamp(leading_int(text), 1, 999).to_i32() }

@@ -1,9 +1,8 @@
-/// The v7 map generator. A chunk comes out node for node as Luanti makes it.
+/// The map generators' common stages, and the ground of v7. A chunk comes out node for node as Luanti makes it.
 namespace bluanti
 
 pub struct V7 {
-    /// Fill everything with one kind of node instead.
-    pub single: bool = false
+    pub land: Land = Land.V7
     pub water_level: i32 = 1
     pub mount_zero: i32 = 0
     pub cave_width: f32 = 0.09
@@ -20,6 +19,15 @@ pub struct V7 {
     pub dungeon_max: i32 = 31000
     pub mountains: bool = true
     pub ridges: bool = true
+    pub floatlands: bool = false
+    /// Floatlands lie between these heights, thinning out over `float_taper` nodes at both ends.
+    pub float_min: i32 = 1024
+    pub float_max: i32 = 4096
+    pub float_taper: i32 = 256
+    pub float_taper_power: f32 = 2.0
+    pub float_density: f32 = -0.6
+    pub float_water: i32 = -31000
+    pub floatland: NoiseParams = NoiseParams { offset: 0.0, scale: 0.7, sx: 384.0, sy: 96.0, sz: 384.0, seed: 1009, octaves: 4, persist: 0.75, lacunarity: 1.618 }
     pub caverns: bool = true
     pub caves: bool = true
     pub dungeons: bool = true
@@ -88,6 +96,8 @@ pub struct Maker {
     priv uwater: Vec<f32>
     priv filler: Vec<f32>
     priv rows: Vec<f32>
+    /// More sheets with a number per column, for the generators that need them.
+    maps: Vec<Vec<f32>> = []
     priv field_a: Field
     priv field_b: Field
     priv flood: Flood
@@ -152,8 +162,8 @@ pub fn Maker.make(mut m: Maker, w: World) {
 /// Runs one of [[STAGES]].
 pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
     let v: view V7 = w.v7
-    m.flat = v.single
-    if v.single {
+    m.flat = v.land is .Single
+    if m.flat {
         if i == 0 { m.fill(w) }
         return
     }
@@ -162,10 +172,17 @@ pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
         m.vol.notes.clear()
         m.blockseed = block_seed(m.vol.min, w.seed)
         m.flowing.clear()
-        m.top = m.terrain(w)
-    } else if i == 1 { m.heights(w.nodes) } else if i == 2 && v.biomes {
-        m.climate.prepare(v, w.seed, m.lo, m.hi.x - m.lo.x + 1, m.hi.y - m.lo.y + 1, m.hi.z - m.lo.z + 1, mut m.scratch)
-        m.dress(w)
+        m.top = match v.land {
+            .Flat(l) => m.flat_ground(w, l)
+            .V5(l) => m.v5_ground(w, l)
+            .Carpathian(l) => m.carpathian_ground(w, l)
+            .Valleys(l) => m.valleys_ground(w, l)
+            .Fractal(l) => m.fractal_ground(w, l)
+            _ => m.terrain(w)
+        }
+    } else if i == 1 { m.heights(w.nodes) } else if i == 2 {
+        if !(v.land is .Valleys(_)) { m.climate.prepare(v, w.seed, m.lo, m.hi.x - m.lo.x + 1, m.hi.y - m.lo.y + 1, m.hi.z - m.lo.z + 1, mut m.scratch) }
+        if v.biomes { m.dress(w) } else { for b in mut m.biome_of { b = 0 } }
     } else if i == 3 && v.caves && ground { m.tunnels(w) } else if i == 4 && v.caves && ground {
         let near_cavern = v.caverns && m.caverns(w)
         m.walk_caves(w, m.top, if near_cavern { -31007 } else { v.large_cave_depth })
@@ -175,12 +192,17 @@ pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
         place_decorations(w, mut m.vol, m.blockseed, m.lo, m.hi, m.biome_of, m.height)
     } else if i == 8 && v.biomes { m.dust(w) } else if i == 9 {
         m.glowing = classify(w.nodes, mut m.vol)
-        find_flowing(m.vol, mut m.flowing)
+        if !v.dry() { find_flowing(m.vol, mut m.flowing) }
     } else if i == 10 && v.lit {
-        sunlight(mut m.vol, m.lo, m.hi, v.water_level)
+        // Floatlands do not darken what is below them.
+        let shadow = !v.floatlands || m.hi.y < v.float_min - (m.hi.y - m.lo.y + 1) * 2 || m.lo.y > v.float_max
+        sunlight(mut m.vol, m.lo, m.hi, v.water_level, shadow)
         if m.glowing { seed_glow(w.nodes, mut m.vol) }
     } else if i == 11 && v.lit { spread(mut m.vol, 0, mut m.flood) } else if i == 12 && v.lit && m.glowing { spread(mut m.vol, 4, mut m.flood) }
 }
+
+/// Whether no liquid of this world can start to flow.
+priv fn V7.dry(v: V7) -> bool { if v.land is .Fractal(l) { !l.terrain } else { false } }
 
 /// Places the ores of the game, or the decorations when `what` is not 0, in another box of nodes. Only with `what` 2 do the
 /// biomes and heights of this chunk count.
@@ -219,7 +241,10 @@ priv fn Maker.terrain(mut m: Maker, w: World) -> i32 {
     map2(v.terrain_alt, w.seed, sx, sz, fx, fz, m.persist, mut m.scratch, mut m.alt)
     map2(v.height_select, w.seed, sx, sz, fx, fz, [], mut m.scratch, mut m.select)
     if v.mountains { map2(v.mount_height, w.seed, sx, sz, fx, fz, [], mut m.scratch, mut m.mount) }
-    let rivers = v.ridges && m.hi.y >= v.water_level - 16
+    let floats = v.floatlands && m.hi.y >= v.float_min && m.lo.y <= v.float_max
+    let float_reach = v.floatland.limit()
+    if floats { m.field_b.prepare(v.floatland, w.seed, sx, sy, sz, fx, fy, fz) }
+    let rivers = v.ridges && m.hi.y >= v.water_level - 16 && !floats
     if rivers { map2(v.ridge_uwater, w.seed, sx, sz, fx, fz, [], mut m.scratch, mut m.uwater) }
     let mountain_ready = false
     let ridge_ready = false
@@ -266,7 +291,12 @@ priv fn Maker.terrain(mut m: Maker, w: World) -> i32 {
                 }
                 m.field_b.row(j, z, mut m.rows[sx..2 * sx])
             }
-            let fill = std.simd.u16x16.splat(if y <= v.water_level { w.water } else { AIR })
+            // Floatlands are where their noise is above this.
+            let float_from = if floats { v.float_offset(y) } else { std.f32.MAX }
+            let floating = !solid && floats && float_from <= float_reach + v.float_density
+            if floating { m.field_b.row(j, z, mut m.rows[sx..2 * sx]) }
+            let upper_sea = floats && y >= v.float_max - v.float_taper && y <= v.float_water
+            let fill = std.simd.u16x16.splat(if y <= v.water_level || upper_sea { w.water } else { AIR })
             let stone = std.simd.u16x16.splat(w.stone)
             let altitude = (y - v.water_level).to_f32()
             let above = std.simd.f32x8.splat(std.num.max(altitude, 0.0))
@@ -294,7 +324,11 @@ priv fn Maker.terrain(mut m: Maker, w: World) -> i32 {
                                 bits = bits & (0xff ^ channel)
                                 ground = ground & (0xff ^ channel)
                             }
-                            // Only mountains count here: the ground's height is already known.
+                            if floating {
+                                let n = std.simd.f32x8.load_slice(m.rows, sx + k) + std.simd.f32x8.splat(v.float_density) - std.simd.f32x8.splat(float_from)
+                                bits = bits | (n >= std.simd.f32x8.splat(0.0)).bitmask()
+                            }
+                            // Only mountains and floatlands count here: the ground's height is already known.
                             if y > top && bits & (0xff ^ ground) & (open >> (half * 8).to_u32()) != 0 { top = y }
                             rock = rock | (bits << (half * 8).to_u32())
                         }
@@ -307,6 +341,14 @@ priv fn Maker.terrain(mut m: Maker, w: World) -> i32 {
         }
     }
     top
+}
+
+/// How much floatlands are held back at a height, so that they thin out towards both ends.
+priv fn V7.float_offset(v: V7, y: i32) -> f32 {
+    let upper = v.float_max - v.float_taper
+    let lower = v.float_min + v.float_taper
+    let into = if y > upper { y - upper } else if y < lower { lower - y } else { return 0.0 }
+    c_pow(into.to_f32() / v.float_taper.to_f32(), v.float_taper_power) * 4.0
 }
 
 /// Records the highest walkable node of every column.
@@ -535,9 +577,17 @@ priv fn Maker.dust(mut m: Maker, w: World) {
 /// A height where players can start, or 31007 where they should not, such as in rivers and the sea.
 @overflow(wrap)
 pub fn V7.spawn_level(v: V7, seed: i32, x: i32, z: i32) -> i32 {
-    if v.single { return 0 }
     let fx = x.to_f32()
     let fz = z.to_f32()
+    match v.land {
+        .Single => return 0
+        .Flat(l) => return l.spawn_level(seed, v.water_level, fx, fz)
+        .V5(l) => return l.spawn_level(seed, v.water_level, fx, fz)
+        .Carpathian(l) => return l.spawn_level(seed, v.water_level, fx, fz)
+        .Valleys(l) => return l.spawn_level(seed, v.water_level, fx, fz)
+        .Fractal(l) => return l.spawn_level(seed, v.water_level, fx, fz)
+        .V7 => {}
+    }
     if v.ridges && std.f32.abs(v.ridge_uwater.at2(fx, fz, seed) * 2.0) <= 0.2 { return 31007 }
     let highest = std.num.max(std.num.max(v.terrain_alt.offset, v.terrain_base.offset), (v.water_level + 16).to_f32()).to_i32()
     let y = v.base_level(seed, fx, fz).to_i32()

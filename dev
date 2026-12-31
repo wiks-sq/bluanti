@@ -5,13 +5,14 @@
 #   test        unit tests
 #   build       optimized build to bin/bluanti
 #   reference   build the real Luanti in Docker and generate the comparison worlds (slow, once)
+#   regenerate  generate the comparison worlds again, or only those named: ./dev regenerate flat v5
 #   parity      compare generated worlds with the real Luanti's, node for node
 #   api         run the same Lua calls in the real Luanti and here, and compare every result
 #   nature      let liquids flow, block modifiers act and nodes fall in both servers, and compare every step
 #   defs        load two games and compare every definition with the real Luanti's
 #   resave      let bluanti rewrite the real server's worlds and check that nothing changes
 #   threads     generate with several threads and check that the result is what one thread makes
-#   speed       time the generator on the same chunks, both implementations
+#   speed       time the generator on the same chunks, both implementations; also for the worlds named: ./dev speed flat v5
 #   explore     time complete servers while a mod has a large area generated
 #   load        let 10, 40 and 80 test clients walk around on each server, and measure what that costs
 #   wire        join both servers with the same client and compare every message they send
@@ -25,14 +26,22 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 export PATH="$HOME/.blood/bin:$PATH"
 cache="${BLUANTI_CACHE:-$HOME/.cache/luanti-ref}"
 worlds=(mtg-surface mtg-far mtg-deep dev-surface)
+# One world for each of the other generators, and v7 with floatlands.
+others=(flat v5 carpathian valleys fractal floatlands)
 seed=1234567
 
-region() { # name -> game, first corner, last corner
+region() { # name -> game, first corner, last corner, settings
+  game=$cache/minetest_game from="(-112,-112,-112)" to="(127,127,127)" plan=()
   case $1 in
     mtg-surface) game=$cache/minetest_game from="(-112,-32,-112)" to="(127,47,127)" ;;
     mtg-far) game=$cache/minetest_game from="(5008,-112,-7152)" to="(5167,47,-6993)" ;;
     mtg-deep) game=$cache/minetest_game from="(-112,-1072,-112)" to="(47,-913,47)" ;;
     dev-surface) game=$cache/src/games/devtest from="(-112,-112,-112)" to="(47,47,47)" ;;
+    flat) plan=(mg_name=flat mgflat_spflags=lakes,hills,caverns) ;;
+    carpathian) plan=(mg_name=carpathian mgcarpathian_spflags=caverns,rivers mgcarpathian_river_width=0.2) from="(2048,-112,-3152)" to="(2207,127,-2993)" ;;
+    v5 | valleys | fractal) plan=("mg_name=$1") ;;
+    floatlands) plan=(mgv7_spflags=mountains,ridges,floatlands,caverns mgv7_floatland_ymin=60 mgv7_floatland_ymax=420 mgv7_floatland_taper=90
+      mgv7_floatland_density=0.1 mgv7_floatland_ywater=380) from="(-112,-32,-112)" to="(47,447,47)" ;;
   esac
 }
 
@@ -55,26 +64,38 @@ reference() {
   docker build -t luanti-ref:parity -f tools/reference/Dockerfile.parity "$empty"
   rmdir "$empty"
   LUANTI_REF=$cache ./tools/defs.sh reference
-  local w; for w in "${worlds[@]}"; do generate "$w" "$cache/out/$w" & done; wait
+  regenerate
+}
+regenerate() { # worlds, or all
+  local w pids=(); [[ $# -gt 0 ]] || set -- "${worlds[@]}" "${others[@]}"
+  for w in "$@"; do renew "$w" & pids+=($!); done
+  for w in "${pids[@]}"; do wait "$w"; done
+}
+renew() { # world; the old one stays until the new one is complete
+  local new=$cache/out/.new-$1
+  rm -rf "$new"; mkdir -p "$new"
+  generate "$1" "$new"
+  rm -rf "${cache:?}/out/$1"; mv "$new" "$cache/out/$1"
 }
 generate() { # world, folder
   region "$1"
-  LUANTI_TAG=parity ./tools/reference/generate.sh "$game" "$2" 1 "oracle_min=$from" "oracle_max=$to"
+  LUANTI_TAG=parity ./tools/reference/generate.sh "$game" "$2" 1 "oracle_min=$from" "oracle_max=$to" "${plan[@]}"
   python3 -I tools/export_world.py "$2/world"
 }
 
 parity() {
   local w failed=0 pids=()
-  for w in "${worlds[@]}"; do ./tools/parity.sh "$cache/out/$w/world" "$seed" & pids+=($!); done
+  for w in "${worlds[@]}" "${others[@]}"; do ./tools/parity.sh "$cache/out/$w/world" "$seed" & pids+=($!); done
   for w in "${pids[@]}"; do wait "$w" || failed=1; done
   return $failed
 }
 
-speed() {
+speed() { # worlds, or the four of v7
   local w tmp; tmp=$(mktemp -d)
-  for w in "${worlds[@]}"; do
+  [[ $# -gt 0 ]] || set -- "${worlds[@]}"
+  for w in "$@"; do
     region "$w"
-    local k; for k in 1 2 3; do LUANTI_TAG=parity ./tools/reference/generate.sh "$game" "$tmp/$w-$k" 1 "oracle_min=$from" "oracle_max=$to" >/dev/null; done
+    local k; for k in 1 2 3; do LUANTI_TAG=parity ./tools/reference/generate.sh "$game" "$tmp/$w-$k" 1 "oracle_min=$from" "oracle_max=$to" "${plan[@]}" >/dev/null; done
     python3 -I - "$w" "$tmp" <<'PY'
 import re, sys
 world, folder = sys.argv[1:]
@@ -126,7 +147,8 @@ together() {
 gate() { setup; together check tests build; together parity resave threads api nature defs; echo "gate: ok"; }
 
 case ${1:-} in
-  setup | check | build | reference | parity | api | nature | defs | resave | threads | speed | explore | load | wire | play | client | service | install | gate) "$1" ;;
+  regenerate | speed) "$@" ;;
+  setup | check | build | reference | parity | api | nature | defs | resave | threads | explore | load | wire | play | client | service | install | gate) "$1" ;;
   test) tests ;;
-  *) sed -n '2,22p' "$0"; exit 2 ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac

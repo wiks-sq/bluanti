@@ -1,0 +1,160 @@
+/// The ground of the generator fractal: a slice of a Mandelbrot or Julia set, with a sea and its bed below if wanted.
+namespace bluanti
+
+pub struct FractalLand {
+    pub terrain: bool = true
+    /// 1 to 18: nine formulas, each as a Mandelbrot set and as a Julia set.
+    pub kind: i32 = 1
+    pub iterations: i32 = 11
+    pub scale: [f32; 3] = [4096.0, 1024.0, 4096.0]
+    pub offset: [f32; 3] = [1.52, 0.0, 0.0]
+    pub slice: f32 = 0.0
+    pub julia: [f32; 4] = [0.267, 0.2, 0.133, 0.067]
+    pub seabed: NoiseParams = NoiseParams { offset: -14.0, scale: 9.0, sx: 600.0, sy: 600.0, sz: 600.0, seed: 41900, octaves: 5, persist: 0.6 }
+}
+
+@inline
+priv fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// Which of 8 points with the same `y` and `z` belong to the set.
+priv fn FractalLand.inside(l: FractalLand, xs: simd<f32, 8>, y: f32, z: f32) -> u32 {
+    let zero = all8(0.0)
+    let two = all8(2.0)
+    let tiny = all8(0.000000001)
+    let px = xs / all8(l.scale[0]) - all8(l.offset[0])
+    let py = all8(y / l.scale[1] - l.offset[1])
+    let pz = all8(z / l.scale[2] - l.offset[2])
+    let julia = l.kind % 2 == 0
+    let cx = if julia { all8(l.julia[0]) } else { px }
+    let cy = if julia { all8(l.julia[1]) } else { py }
+    let cz = if julia { all8(l.julia[2]) } else { pz }
+    let cw = if julia { all8(l.julia[3]) } else { all8(l.slice) }
+    let ox = if julia { px } else { zero }
+    let oy = if julia { py } else { zero }
+    let oz = if julia { pz } else { zero }
+    let ow = if julia { all8(l.slice) } else { zero }
+    let formula = l.kind / 2 + l.kind % 2
+    let left: u32 = 0xff
+    for _ in 0..l.iterations {
+        let nx = zero
+        let ny = zero
+        let nz = zero
+        let nw = zero
+        if formula == 2 {
+            nx = ox * ox - oy * oy - oz * oz - ow * ow + cx
+            ny = two * (ox * oy + oz * ow) + cy
+            nz = two * (ox * oz + oy * ow) + cz
+            nw = two * (ox * ow - oy * oz) + cw
+        } else if formula == 3 {
+            nx = ox * ox - oy * oy - oz * oz + ow * ow + cx
+            ny = two * (ox * oy + oz * ow) + cy
+            nz = two * (ox * oz + oy * ow) + cz
+            nw = two * (ox * ow + oy * oz) + cw
+        } else if formula == 4 {
+            nx = ox * ox - oy * oy - oz * oz - ow * ow + cx
+            ny = two * (ox * oy + oz * ow) + cy
+            nz = two * (ox * oz - oy * ow) + cz
+            nw = two * (ox * ow + oy * oz) + cw
+        } else if formula == 5 {
+            nx = ox * ox - oy * oy - oz * oz + cx
+            ny = two * ox * oy + cy
+            nz = all8(-2.0) * ox * oz + cz
+        } else if formula == 6 {
+            // Where the original avoids a division by zero, it takes the other branch.
+            let flat = oz.abs() < tiny
+            let a = two * ox / (oy * oy + oz * oz).sqrt()
+            nx = ox * ox - oy * oy - oz * oz + cx
+            ny = std.simd.f32x8.select(flat, two * oy * ox + cy, a * (oy * oy - oz * oz) + cy)
+            nz = std.simd.f32x8.select(flat, all8(4.0) * oz * ox + cz, a * two * oy * oz + cz)
+        } else if formula == 7 {
+            let flat = oy.abs() < tiny
+            let a = all8(1.0) - oz * oz / (ox * ox + oy * oy)
+            nx = std.simd.f32x8.select(flat, ox * ox - oz * oz + cx, (ox * ox - oy * oy) * a + cx)
+            ny = std.simd.f32x8.select(flat, cy, two * ox * oy * a + cy)
+            nz = std.simd.f32x8.select(flat, all8(-2.0) * oz * (ox * ox).sqrt() + cz, all8(-2.0) * oz * (ox * ox + oy * oy).sqrt() + cz)
+        } else if formula == 8 {
+            let flat = oy.abs() < tiny
+            let a = two * oz / (ox * ox + oy * oy).sqrt()
+            nx = std.simd.f32x8.select(flat, two * ox * oz + cx, (ox * ox - oy * oy) * a + cx)
+            ny = std.simd.f32x8.select(flat, all8(4.0) * oy * oz + cy, two * ox * oy * a + cy)
+            nz = oz * oz - ox * ox - oy * oy + cz
+        } else if formula == 9 {
+            let flat = (ow.abs() < tiny) & (oz.abs() < tiny)
+            let rxy = (ox * ox + oy * oy).sqrt()
+            let rxyz = (ox * ox + oy * oy + oz * oz).sqrt()
+            let a = all8(1.0) - ow * ow / (rxyz * rxyz)
+            let b = a * (all8(1.0) - oz * oz / (rxy * rxy))
+            nx = std.simd.f32x8.select(flat, ox * ox - oy * oy + cx, (ox * ox - oy * oy) * b + cx)
+            ny = std.simd.f32x8.select(flat, two * ox * oy + cy, two * ox * oy * b + cy)
+            nz = std.simd.f32x8.select(flat, all8(-2.0) * rxy * oz + cz, all8(-2.0) * rxy * oz * a + cz)
+            nw = two * rxyz * ow + cw
+        } else {
+            nx = ox * ox - oy * oy - oz * oz - ow * ow + cx
+            ny = two * (ox * oy + oz * ow) + cy
+            nz = two * (ox * oz + oy * ow) + cz
+            nw = two * (ox * ow + oy * oz) + cw
+        }
+        left = left & ~(nx * nx + ny * ny + nz * nz + nw * nw > all8(4.0)).bitmask()
+        if left == 0 { return 0 }
+        ox = nx
+        oy = ny
+        oz = nz
+        ow = nw
+    }
+    left & 0xff
+}
+
+priv const STEPS: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+
+@overflow(wrap)
+fn Maker.fractal_ground(mut m: Maker, w: World, l: FractalLand) -> i32 {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    m.need_maps(1)
+    if l.terrain { m.draw(0, l.seabed, w.seed) }
+    let bed: Vec<i32> = Vec.filled(sx, NO_STONE)
+    let top = NO_STONE
+    for z in 0..sz {
+        if l.terrain { for x in 0..sx { bed[x] = to_short(m.maps[0][z * sx + x]) } }
+        let fz = (m.lo.z + z.to_i32()).to_f32()
+        for y in m.lo.y - 1..m.hi.y + 2 {
+            let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32())
+            let fill = std.simd.u16x16.splat(if l.terrain && y <= w.v7.water_level { w.water } else { AIR })
+            let level = std.simd.i32x8.splat(y)
+            let i: u64 = 0
+            while i < sx {
+                let open = equal16(m.vol.ids, at + i, IGNORE)
+                if open != 0 {
+                    let rock: u32 = 0
+                    for half in 0..2u64 {
+                        let k = i + half * 8
+                        let bits = if l.terrain { (std.simd.i32x8.load_slice(bed, k) >= level).bitmask() } else { 0u32 }
+                        if bits != 0xff { bits = bits | l.inside(std.simd.f32x8.splat((m.lo.x + k.to_i32()).to_f32()) + std.simd.f32x8.load_slice(STEPS, 0), y.to_f32(), fz) }
+                        rock = rock | bits << (half * 8).to_u32()
+                    }
+                    if rock & open != 0 { top = std.num.max(top, y) }
+                    m.vol.lay(at + i, open, rock, w.stone, fill)
+                }
+                i += 16
+            }
+        }
+    }
+    top
+}
+
+fn FractalLand.spawn_level(l: FractalLand, seed: i32, water_level: i32, x: f32, z: f32) -> i32 {
+    let from: i32 = 0
+    if l.terrain { from = std.num.max(0, std.num.max(to_short(l.seabed.at2(x, z, seed)), water_level)) }
+    let solid_below = false
+    let clear: i32 = 0
+    for y in from..from + 4097 {
+        if l.inside(std.simd.f32x8.splat(x), y.to_f32(), z) != 0 {
+            solid_below = true
+            clear = 0
+        } else if solid_below {
+            clear += 1
+            if clear == 3 { return y - 2 }
+        }
+    }
+    NO_SPAWN
+}

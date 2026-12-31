@@ -54,8 +54,9 @@ priv const ASSUMED: u8 = 254
 
 /// Full sunlight, straight down through everything that lets it pass, then fading by one per node through
 /// what is merely clear. [[spread]] would find the faded part too, but far more slowly over open water.
+/// `shadow` says whether what is above the chunk keeps the sun out.
 @overflow(wrap)
-fn sunlight(mut vol: Volume, lo: Pos, hi: Pos, water_level: i32) {
+fn sunlight(mut vol: Volume, lo: Pos, hi: Pos, water_level: i32, shadow: bool) {
     let n = (hi.x - lo.x + 1).to_u64()
     let nx = vol.nx.to_u64()
     let shaded = water_level >= hi.y + 1
@@ -71,8 +72,9 @@ fn sunlight(mut vol: Volume, lo: Pos, hi: Pos, water_level: i32) {
     for z in lo.z..=hi.z {
         let at = vol.index(lo.x, hi.y + 2, z)
         for x in 0..n {
-            let lit = if vol.ids[at + x] == IGNORE { !shaded } else { vol.light[at + x] & 15 == 15 }
-            level[x] = if !lit { 0 } else if vol.ids[at + x] != IGNORE && vol.mark[at + x] & CLEAR != 0 { DIRECT } else { ASSUMED }
+            let known = vol.ids[at + x] != IGNORE
+            let lit = known && vol.light[at + x] & 15 == 15
+            level[x] = if lit && vol.mark[at + x] & CLEAR != 0 { DIRECT } else if lit || (if known { !shadow } else { !shaded }) { ASSUMED } else { 0 }
         }
         let y = hi.y + 1
         while y >= lo.y - 1 {

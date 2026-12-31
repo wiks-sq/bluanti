@@ -11,7 +11,8 @@ if [[ $status -ne 0 ]]; then
   chests=$(grep -cE '^  \(.*want default:chest [0-9]+ [0-9]+, got air 0 0$' <<<"$out")
   wrong=$(sed -nE '1s/.*wrong nodes ([0-9]+), light 0, .*/\1/p' <<<"$out")
   missing=$(sed -nE '1s/.*: ([0-9]+) missing.*/\1/p' <<<"$out")
-  if [[ $listed -gt 0 && $listed -eq $chests && ${wrong:-x} == "$chests" && ${missing:-x} == 0 ]]; then status=0; fi
+  spawns=$(sed -nE '1s/.*, ([0-9]+) of [0-9]+ spawn heights wrong.*/\1/p' <<<"$out")
+  if [[ $listed -gt 0 && $listed -eq $chests && ${wrong:-x} == "$chests" && ${missing:-x} == 0 && ${spawns:-x} == 0 ]]; then status=0; fi
 fi
 echo "$name: $([[ $status -eq 0 ]] && echo ok || echo DIFFERENT) $(head -1 <<<"$out")"
 [[ $status -eq 0 ]] || sed -n '2,$p' <<<"$out"

@@ -30,10 +30,12 @@ pub fn read_order(text: str) -> Vec<Pos> {
     out
 }
 
-pub fn load_world(dir: str, seed: i32, move v7: V7) -> World needs { std.sys.Fs } fails { BadWorld } {
+/// What a game registered in the real Luanti, with the map settings of the world that it generated.
+pub fn load_world(dir: str, seed: i32) -> World needs { std.sys.Fs } fails { BadWorld } {
     let text = read_text(dir, "defs.json")?
     let json = try { std.json.Value.parse(text)? } catch { e => fail BadWorld { why: "${dir}/defs.json: ${e}" } }
-    Registry.from_oracle(Value.from_json(json)).finish(seed, move v7)
+    let c = Config { own: Settings.new(), game: Settings.new(), defaults: Settings.new(), path: "", map: Settings.parse(read_text(dir, "map_meta.txt")?), map_defaults: Settings.new() }
+    Registry.from_oracle(Value.from_json(json)).finish(seed, V7.read(c)?)
 }
 
 pub fn read_text(dir: str, name: str) -> str needs { std.sys.Fs } fails { BadWorld } {

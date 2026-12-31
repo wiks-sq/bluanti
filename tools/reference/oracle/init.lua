@@ -2,6 +2,7 @@
 --   defs.json   nodes, biomes, ores and decorations as the engine sees them
 --   order.txt   minimum corner of every generated mapchunk, in order
 --   timing.txt  microseconds spent generating the region
+--   spawn.txt   where players could start in 625 columns: x, z, height, or 31007 where they should not
 local world = core.get_worldpath()
 local function pos_setting(name, default)
 	return core.string_to_pos(core.settings:get(name) or default)
@@ -65,6 +66,14 @@ local function dump_defs()
 	write("defs.json", assert(core.write_json(defs)))
 end
 
+local function dump_spawns()
+	local lines = {}
+	for x = -2400, 2400, 200 do
+		for z = -2400, 2400, 200 do lines[#lines + 1] = ("(%d,%d,%d)"):format(x, z, core.get_spawn_level(x, z) or 31007) end
+	end
+	write("spawn.txt", table.concat(lines, "\n") .. "\n")
+end
+
 local order = {}
 core.register_on_generated(function(minp) order[#order + 1] = core.pos_to_string(minp) end)
 
@@ -74,6 +83,7 @@ core.after(0, function()
 		core.request_shutdown()
 		return
 	end
+	dump_spawns()
 	local start = core.get_us_time()
 	core.emerge_area(from, to, function(_, _, remaining)
 		if remaining > 0 then return end

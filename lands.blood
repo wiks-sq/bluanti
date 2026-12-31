@@ -1,0 +1,407 @@
+/// The ground of the generators flat, v5 and carpathian. All that follows after the ground is the same as for v7.
+namespace bluanti
+
+/// Which generator shapes the ground.
+pub enum Land { V7, Single, Flat(FlatLand), V5(V5Land), Carpathian(CarpathianLand), Valleys(ValleysLand), Fractal(FractalLand) }
+
+/// Height of the highest stone when there is none.
+pub const NO_STONE: i32 = -31007
+/// The answer for columns where players should not start.
+pub const NO_SPAWN: i32 = 31007
+
+/// A float as the 16-bit number that the original keeps heights in.
+@inline
+@overflow(wrap)
+pub fn to_short(x: f32) -> i32 { (x.to_i32() << 16) >> 16 }
+
+/// Puts stone where `rock` has a bit and `fill` elsewhere, in those of 16 nodes that have a bit in `open`.
+@inline
+@overflow(wrap)
+fn Volume.lay(mut vol: Volume, at: u64, open: u32, rock: u32, stone: u16, fill: simd<u16, 16>) {
+    let made = std.simd.u16x16.select(lanes(rock), std.simd.u16x16.splat(stone), fill)
+    std.simd.u16x16.store_slice(std.simd.u16x16.select(lanes(open), made, std.simd.u16x16.load_slice(vol.ids, at)), mut vol.ids, at)
+}
+
+/// Makes sure that there are `count` sheets with a number for each column.
+fn Maker.need_maps(mut m: Maker, count: u64) { while m.maps.len() < count { m.maps.push(Vec.filled(m.height.len(), 0.0)) } }
+
+/// Fills one of these sheets with noise.
+fn Maker.draw(mut m: Maker, which: u64, np: NoiseParams, seed: i32) {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    map2(np, seed, sx, sz, m.lo.x.to_f32(), m.lo.z.to_f32(), [], mut m.scratch, mut m.maps[which])
+}
+
+/// The box of 3-D noise that generators use for their ground: one node more than the chunk at the top and the bottom.
+fn Maker.prepare_ground(mut m: Maker, np: NoiseParams, seed: i32) {
+    m.field_a.prepare(np, seed, (m.hi.x - m.lo.x + 1).to_u64(), (m.hi.y - m.lo.y + 3).to_u64(), (m.hi.z - m.lo.z + 1).to_u64(), m.lo.x.to_f32(), (m.lo.y - 1).to_f32(), m.lo.z.to_f32())
+}
+
+// flat
+
+pub struct FlatLand {
+    pub level: i32 = 8
+    pub lakes: bool = false
+    pub hills: bool = false
+    pub lake_threshold: f32 = -0.45
+    pub lake_steepness: f32 = 48.0
+    pub hill_threshold: f32 = 0.45
+    pub hill_steepness: f32 = 64.0
+    pub terrain: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 600.0, sy: 600.0, sz: 600.0, seed: 7244, octaves: 5, persist: 0.6 }
+}
+
+/// Height of the ground where the noise is `n`.
+priv fn FlatLand.height(l: FlatLand, n: f32) -> i32 {
+    if l.lakes && n < l.lake_threshold { l.level - to_short((l.lake_threshold - n) * l.lake_steepness) } else if l.hills && n > l.hill_threshold { l.level + to_short((n - l.hill_threshold) * l.hill_steepness) } else { l.level }
+}
+
+@overflow(wrap)
+fn Maker.flat_ground(mut m: Maker, w: World, l: FlatLand) -> i32 {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    let uneven = l.lakes || l.hills
+    m.need_maps(1)
+    if uneven { m.draw(0, l.terrain, w.seed) }
+    let heights: Vec<i32> = Vec.filled(sx, l.level)
+    let top = NO_STONE
+    for z in 0..sz {
+        let low = l.level
+        let high = l.level
+        if uneven {
+            for x in 0..sx {
+                let h = l.height(m.maps[0][z * sx + x])
+                heights[x] = h
+                low = std.num.min(low, h)
+                high = std.num.max(high, h)
+            }
+        }
+        for y in m.lo.y - 1..m.hi.y + 2 {
+            let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32())
+            let fill = std.simd.u16x16.splat(if y <= w.v7.water_level { w.water } else { AIR })
+            let i: u64 = 0
+            while i < sx {
+                let open = equal16(m.vol.ids, at + i, IGNORE)
+                if open != 0 {
+                    let rock: u32 = if y <= low { 0xffff } else if y > high { 0 } else {
+                        let level = std.simd.i32x8.splat(y)
+                        (std.simd.i32x8.load_slice(heights, i) >= level).bitmask() | (std.simd.i32x8.load_slice(heights, i + 8) >= level).bitmask() << 8
+                    }
+                    if rock & open != 0 { top = std.num.max(top, y) }
+                    m.vol.lay(at + i, open, rock, w.stone, fill)
+                }
+                i += 16
+            }
+        }
+    }
+    top
+}
+
+fn FlatLand.spawn_level(l: FlatLand, seed: i32, water_level: i32, x: f32, z: f32) -> i32 {
+    let ground = l.height(if l.lakes || l.hills { l.terrain.at2(x, z, seed) } else { 0.0 })
+    // In a world of water there may be no islands.
+    if l.level < water_level { std.num.max(ground + 2, water_level) } else if ground >= water_level { ground + 2 } else { NO_SPAWN }
+}
+
+// v5
+
+pub struct V5Land {
+    pub factor: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 250.0, sy: 250.0, sz: 250.0, seed: 920381, octaves: 3, persist: 0.45 }
+    pub height: NoiseParams = NoiseParams { offset: 0.0, scale: 10.0, sx: 250.0, sy: 250.0, sz: 250.0, seed: 84174, octaves: 4, persist: 0.5 }
+    pub ground: NoiseParams = NoiseParams { offset: 0.0, scale: 40.0, sx: 80.0, sy: 80.0, sz: 80.0, seed: 983240, octaves: 4, persist: 0.55, flags: 2 }
+}
+
+/// How much the ground's noise counts in a column.
+priv fn v5_factor(n: f32) -> f32 {
+    let f = (0.55 + n.to_f64()).to_f32()
+    if f.to_f64() < 0.01 { 0.01 } else if f >= 1.0 { (f.to_f64() * 1.6).to_f32() } else { f }
+}
+
+@overflow(wrap)
+fn Maker.v5_ground(mut m: Maker, w: World, l: V5Land) -> i32 {
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    m.need_maps(2)
+    m.draw(0, l.factor, w.seed)
+    m.draw(1, l.height, w.seed)
+    let limit = l.ground.limit()
+    let ready = false
+    let top = NO_STONE
+    let part: [f32; 16] = [0.0; 16]
+    for z in 0..sz {
+        let g: u64 = 0
+        while g < sx {
+            let col = z * sx + g
+            // Below `low` everything in these 16 columns is stone, above `high` nothing is.
+            let low = std.f32.MAX
+            let high = -std.f32.MAX
+            for i in col..col + 16 {
+                let f = v5_factor(m.maps[0][i])
+                m.maps[0][i] = f
+                low = std.num.min(low, m.maps[1][i] - f * limit)
+                high = std.num.max(high, m.maps[1][i] + f * limit)
+            }
+            for y in m.lo.y - 1..m.hi.y + 2 {
+                let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32()) + g
+                let open = equal16(m.vol.ids, at, IGNORE)
+                if open == 0 { continue }
+                let fy = y.to_f32()
+                let rock: u32 = 0xffff
+                if fy > high + 0.05 { rock = 0 } else if fy >= low - 0.05 {
+                    if !ready {
+                        m.prepare_ground(l.ground, w.seed)
+                        ready = true
+                    }
+                    m.field_a.part((y - m.lo.y + 1).to_u64(), z, g, mut part)
+                    for half in 0..2u64 {
+                        let k = half * 8
+                        let n = std.simd.f32x8.load_slice(part, k) * std.simd.f32x8.load_slice(m.maps[0], col + k)
+                        let bare = (n < std.simd.f32x8.splat(fy) - std.simd.f32x8.load_slice(m.maps[1], col + k)).bitmask()
+                        rock = rock & ~(bare << k.to_u32())
+                    }
+                }
+                if rock & open != 0 { top = std.num.max(top, y) }
+                m.vol.lay(at, open, rock, w.stone, std.simd.u16x16.splat(if y <= w.v7.water_level { w.water } else { AIR }))
+            }
+            g += 16
+        }
+    }
+    top
+}
+
+fn V5Land.spawn_level(l: V5Land, seed: i32, water_level: i32, x: f32, z: f32) -> i32 {
+    let f = v5_factor(l.factor.at2(x, z, seed))
+    let h = l.height.at2(x, z, seed)
+    let highest = to_short(std.num.max(l.height.offset, (water_level + 16).to_f32()))
+    let y = highest + 128
+    while y >= water_level {
+        if l.ground.at3(x, y.to_f32(), z, seed) * f > y.to_f32() - h { return if y > highest { NO_SPAWN } else { y + 2 } }
+        y -= 1
+    }
+    NO_SPAWN
+}
+
+// carpathian
+
+pub struct CarpathianLand {
+    pub base: f32 = 12.0
+    pub river_width: f32 = 0.05
+    pub river_depth: f32 = 24.0
+    pub valley_width: f32 = 0.25
+    pub rivers: bool = false
+    pub height1: NoiseParams = NoiseParams { offset: 0.0, scale: 5.0, sx: 251.0, sy: 251.0, sz: 251.0, seed: 9613, octaves: 5, persist: 0.5 }
+    pub height2: NoiseParams = NoiseParams { offset: 0.0, scale: 5.0, sx: 383.0, sy: 383.0, sz: 383.0, seed: 1949, octaves: 5, persist: 0.5 }
+    pub height3: NoiseParams = NoiseParams { offset: 0.0, scale: 5.0, sx: 509.0, sy: 509.0, sz: 509.0, seed: 3211, octaves: 5, persist: 0.5 }
+    pub height4: NoiseParams = NoiseParams { offset: 0.0, scale: 5.0, sx: 631.0, sy: 631.0, sz: 631.0, seed: 1583, octaves: 5, persist: 0.5 }
+    pub hills_terrain: NoiseParams = NoiseParams { offset: 1.0, scale: 1.0, sx: 1301.0, sy: 1301.0, sz: 1301.0, seed: 1692, octaves: 5, persist: 0.5 }
+    pub ridge_terrain: NoiseParams = NoiseParams { offset: 1.0, scale: 1.0, sx: 1889.0, sy: 1889.0, sz: 1889.0, seed: 3568, octaves: 5, persist: 0.5 }
+    pub step_terrain: NoiseParams = NoiseParams { offset: 1.0, scale: 1.0, sx: 1889.0, sy: 1889.0, sz: 1889.0, seed: 4157, octaves: 5, persist: 0.5 }
+    pub hills: NoiseParams = NoiseParams { offset: 0.0, scale: 3.0, sx: 257.0, sy: 257.0, sz: 257.0, seed: 6604, octaves: 6, persist: 0.5 }
+    pub ridge_mnt: NoiseParams = NoiseParams { offset: 0.0, scale: 12.0, sx: 743.0, sy: 743.0, sz: 743.0, seed: 5520, octaves: 6, persist: 0.7 }
+    pub step_mnt: NoiseParams = NoiseParams { offset: 0.0, scale: 8.0, sx: 509.0, sy: 509.0, sz: 509.0, seed: 2590, octaves: 6, persist: 0.6 }
+    pub river: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 1000.0, sy: 1000.0, sz: 1000.0, seed: 85039, octaves: 5, persist: 0.6 }
+    pub variation: NoiseParams = NoiseParams { offset: 0.0, scale: 1.0, sx: 499.0, sy: 499.0, sz: 499.0, seed: 2490, octaves: 5, persist: 0.55 }
+}
+
+/// What a column of carpathian ground is made of.
+@derive(Copy)
+priv struct Slopes {
+    h1: f32 = 0.0
+    h2: f32 = 0.0
+    h3: f32 = 0.0
+    h4: f32 = 0.0
+    hill: f32 = 0.0
+    ridge: f32 = 0.0
+    step: f32 = 0.0
+    /// Distance from a river's edge, and how much of the ground's height is left there: below 0 in the river itself.
+    river: f32 = 0.0
+    valley: f32 = 1.0
+}
+
+@inline
+priv fn cubed(n: f32) -> f32 {
+    let a = n.abs()
+    a * a * a
+}
+
+/// Turns a slope into terraces.
+priv fn terraces(n: f32) -> f32 {
+    let k = (n / 0.5).floor()
+    let f = (n - k * 0.5) / 0.5
+    (k + std.num.min(2.0 * f, 1.0)) * 0.5
+}
+
+@inline
+priv fn toward(a: f32, b: f32, t: f32) -> f32 { a + t * (b - a) }
+
+/// Whether the ground is small hills or large ones, where the variation is `t`.
+@inline
+priv fn Slopes.hilliness(s: Slopes, t: f32) -> f32 {
+    std.num.max(std.num.min(toward(s.h1, s.h2, t), toward(s.h3, s.h4, t)), std.num.min(toward(s.h3, s.h2, t), toward(s.h1, s.h4, t)))
+}
+
+/// Applies the rivers' noise.
+priv fn CarpathianLand.dig(l: CarpathianLand, mut s: Slopes, n: f32) {
+    s.river = n.abs() - l.river_width
+    if s.river <= l.valley_width {
+        let t = s.river / l.valley_width
+        s.valley = if s.river < 0.0 { s.river } else { t * t * (3.0 - 2.0 * t) }
+    }
+}
+
+/// The noise maps in the order that [[Maker.carpathian_ground]] draws them.
+priv const HEIGHTS: u64 = 0
+priv const TERRAINS: u64 = 4
+priv const MOUNTS: u64 = 7
+priv const RIVERS: u64 = 10
+priv const VALLEYS: u64 = 11
+priv const BEDS: u64 = 12
+
+@overflow(wrap)
+fn Maker.carpathian_ground(mut m: Maker, w: World, l: CarpathianLand) -> i32 {
+    let water_level = w.v7.water_level
+    let sx = (m.hi.x - m.lo.x + 1).to_u64()
+    let sz = (m.hi.z - m.lo.z + 1).to_u64()
+    m.need_maps(BEDS + 1)
+    m.draw(HEIGHTS, l.height1, w.seed)
+    m.draw(HEIGHTS + 1, l.height2, w.seed)
+    m.draw(HEIGHTS + 2, l.height3, w.seed)
+    m.draw(HEIGHTS + 3, l.height4, w.seed)
+    m.draw(TERRAINS, l.hills_terrain, w.seed)
+    m.draw(TERRAINS + 1, l.ridge_terrain, w.seed)
+    m.draw(TERRAINS + 2, l.step_terrain, w.seed)
+    m.draw(MOUNTS, l.hills, w.seed)
+    m.draw(MOUNTS + 1, l.ridge_mnt, w.seed)
+    m.draw(MOUNTS + 2, l.step_mnt, w.seed)
+    let rivers = l.rivers && m.hi.y >= water_level - 16
+    if rivers { m.draw(RIVERS, l.river, w.seed) }
+    let limit = l.variation.limit()
+    let ready = false
+    let top = NO_STONE
+    let part: [f32; 16] = [0.0; 16]
+    let zero = std.simd.f32x8.splat(0.0)
+    let sea = std.simd.f32x8.splat(water_level.to_f32())
+    for z in 0..sz {
+        let g: u64 = 0
+        while g < sx {
+            let col = z * sx + g
+            // The ground's height without its gradient lies between these in all of the 16 columns.
+            let low = std.f32.MAX
+            let high = -std.f32.MAX
+            let wet = false
+            for i in col..col + 16 {
+                let n = m.maps[MOUNTS][i]
+                let s = Slopes { h1: m.maps[HEIGHTS][i], h2: m.maps[HEIGHTS + 1][i], h3: m.maps[HEIGHTS + 2][i], h4: m.maps[HEIGHTS + 3][i] }
+                s.hill = cubed(m.maps[TERRAINS][i]) * n * n
+                s.ridge = cubed(m.maps[TERRAINS + 1][i]) * (1.0 - m.maps[MOUNTS + 1][i].abs())
+                s.step = cubed(m.maps[TERRAINS + 2][i]) * terraces(m.maps[MOUNTS + 2][i])
+                m.maps[MOUNTS][i] = s.hill
+                m.maps[MOUNTS + 1][i] = s.ridge
+                m.maps[MOUNTS + 2][i] = s.step
+                if rivers {
+                    l.dig(mut s, m.maps[RIVERS][i])
+                    if s.river <= l.valley_width { wet = true }
+                    // No valley leaves more than 1.
+                    m.maps[VALLEYS][i] = if s.river <= l.valley_width { s.valley } else { 2.0 }
+                    m.maps[BEDS][i] = if s.valley < 0.0 { water_level.to_f32() - (-s.valley).sqrt() * l.river_depth } else { std.f32.MAX }
+                }
+                // Each of the four mixtures is a straight line over the variation, so its extremes are at the ends.
+                let (a, b) = s.reach(limit)
+                low = std.num.min(low, a)
+                high = std.num.max(high, b)
+            }
+            let slack = 0.05 + (std.num.max(high.abs(), low.abs())) * 0.0001
+            low = low + l.base - slack
+            high = high + l.base + slack
+            for y in m.lo.y - 1..m.hi.y + 2 {
+                let at = m.vol.index(m.lo.x, y, m.lo.z + z.to_i32()) + g
+                let open = equal16(m.vol.ids, at, IGNORE)
+                if open == 0 { continue }
+                let fy = y.to_f32()
+                let slope = (if y < water_level { 1 - water_level + (water_level - y) * 3 } else { 1 - y }).to_f32()
+                let rock: u32 = 0
+                // Rivers only take ground away.
+                if !wet && fy < low + slope { rock = 0xffff } else if fy < high + slope {
+                    if !ready {
+                        m.prepare_ground(l.variation, w.seed)
+                        ready = true
+                    }
+                    m.field_a.part((y - m.lo.y + 1).to_u64(), z, g, mut part)
+                    for half in 0..2u64 {
+                        let k = half * 8
+                        let i = col + k
+                        let t = std.simd.f32x8.load_slice(part, k)
+                        let h1 = std.simd.f32x8.load_slice(m.maps[HEIGHTS], i)
+                        let h2 = std.simd.f32x8.load_slice(m.maps[HEIGHTS + 1], i)
+                        let h3 = std.simd.f32x8.load_slice(m.maps[HEIGHTS + 2], i)
+                        let h4 = std.simd.f32x8.load_slice(m.maps[HEIGHTS + 3], i)
+                        let near = (h1 + t * (h2 - h1)).min(h3 + t * (h4 - h3))
+                        let far = (h3 + t * (h2 - h3)).min(h1 + t * (h4 - h1))
+                        let size = near.max(far)
+                        let mountains = std.simd.f32x8.load_slice(m.maps[MOUNTS], i) * size + std.simd.f32x8.load_slice(m.maps[MOUNTS + 1], i) * size + std.simd.f32x8.load_slice(m.maps[MOUNTS + 2], i) * size
+                        let level = std.simd.f32x8.splat(l.base) + mountains + std.simd.f32x8.splat(slope)
+                        if wet {
+                            let left = std.simd.f32x8.load_slice(m.maps[VALLEYS], i)
+                            let slopes = sea + (level - sea) * left
+                            let sloping = (level > sea) & (left <= std.simd.f32x8.splat(1.0))
+                            level = std.simd.f32x8.select(left < zero, level.min(std.simd.f32x8.load_slice(m.maps[BEDS], i)), std.simd.f32x8.select(sloping, slopes, level))
+                        }
+                        rock = rock | (std.simd.f32x8.splat(fy) < level).bitmask() << k.to_u32()
+                    }
+                }
+                if rock & open != 0 { top = std.num.max(top, y) }
+                m.vol.lay(at, open, rock, w.stone, std.simd.u16x16.splat(if y <= water_level { w.water } else { AIR }))
+            }
+            g += 16
+        }
+    }
+    top
+}
+
+/// The lowest and the highest that hills and mountains can be together while the variation stays within `limit` of 0.
+priv fn Slopes.reach(s: Slopes, limit: f32) -> (f32, f32) {
+    let lines: [(f32, f32); 4] = [(s.h1, s.h2), (s.h3, s.h4), (s.h3, s.h2), (s.h1, s.h4)]
+    let ends: [(f32, f32); 4] = [(0.0, 0.0); 4]
+    for k in 0..4u64 {
+        let (a, b) = lines[k]
+        let p = toward(a, b, limit)
+        let q = toward(a, b, -limit)
+        ends[k] = (std.num.min(p, q), std.num.max(p, q))
+    }
+    let least = std.num.max(std.num.min(ends[0].0, ends[1].0), std.num.min(ends[2].0, ends[3].0))
+    let most = std.num.max(std.num.min(ends[0].1, ends[1].1), std.num.min(ends[2].1, ends[3].1))
+    let low: f32 = 0.0
+    let high: f32 = 0.0
+    for part in [s.hill, s.ridge, s.step] {
+        low += std.num.min(part * least, part * most)
+        high += std.num.max(part * least, part * most)
+    }
+    (low, high)
+}
+
+fn CarpathianLand.spawn_level(l: CarpathianLand, seed: i32, water_level: i32, x: f32, z: f32) -> i32 {
+    let s = Slopes { h1: l.height1.at2(x, z, seed), h2: l.height2.at2(x, z, seed), h3: l.height3.at2(x, z, seed), h4: l.height4.at2(x, z, seed) }
+    let n = l.hills.at2(x, z, seed)
+    s.hill = cubed(l.hills_terrain.at2(x, z, seed)) * n * n
+    s.ridge = cubed(l.ridge_terrain.at2(x, z, seed)) * (1.0 - l.ridge_mnt.at2(x, z, seed).abs())
+    s.step = cubed(l.step_terrain.at2(x, z, seed)) * terraces(l.step_mnt.at2(x, z, seed))
+    if l.rivers {
+        l.dig(mut s, l.river.at2(x, z, seed))
+        if s.river < 0.0 { return NO_SPAWN }
+    }
+    let sea = water_level.to_f32()
+    let solid_below = false
+    let clear: i32 = 0
+    for y in water_level..water_level + 33 {
+        let size = s.hilliness(l.variation.at3(x, y.to_f32(), z, seed))
+        let level = l.base + (s.hill * size + s.ridge * size + s.step * size) + (1 - y).to_f32()
+        if l.rivers && s.river <= l.valley_width && level > sea { level = sea + (level - sea) * s.valley }
+        if y.to_f32() < level {
+            solid_below = true
+            clear = 0
+        } else {
+            clear += 1
+            if clear == 3 && solid_below { return y - 1 }
+        }
+    }
+    NO_SPAWN
+}

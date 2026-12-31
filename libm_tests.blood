@@ -1,0 +1,24 @@
+/// The port of `expf` and `powf` against the C library itself.
+namespace bluanti
+
+@overflow(wrap)
+priv fn mix_bits(h: u64, x: f32) -> u64 { h * 31 + x.to_bits().to_u64() }
+
+// The numbers come from a C program that calls `expf` and `powf` of glibc 2.41 and 2.43 with the same arguments.
+test "exp and pow have the bits of the C library" {
+    let e: u64 = 0
+    let halves: u64 = 0
+    let squares: u64 = 0
+    let odd: u64 = 0
+    for i in 0..200000u64 {
+        let x = i.to_f32()
+        e = mix_bits(e, c_exp(-(x * 0.0005)))
+        halves = mix_bits(halves, c_pow(0.5, 1.0 + x * 0.0007))
+        squares = mix_bits(squares, c_pow((x + 1.0) / 256.0, 2.0))
+        odd = mix_bits(odd, c_pow((x + 1.0) / 1000.0, 0.7 + x * 0.00001))
+    }
+    assert e == 1682821094025203432
+    assert halves == 7885974148909972450
+    assert squares == 8168470050757130769
+    assert odd == 2387491297405172662
+}

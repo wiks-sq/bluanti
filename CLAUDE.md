@@ -26,7 +26,9 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `ray.blood`, `path.blood`, `seek_calls.blood` | Raycasts, ways to walk, and what Lua calls for them and for node boxes |
 | `tree.blood`, `build_calls.blood` | L-system trees; schematics, trees, ores, decorations and climate for Lua |
 | `block.blood`, `wire.blood`, `storage.blood` | One block and its disk and network formats, big-endian reading and writing, `map.sqlite` |
-| `mapgen.blood` | v7 stages in order: terrain, heights, biomes, dust |
+| `mapgen.blood` | Stages of all generators in order, and v7's: terrain, heights, biomes, dust |
+| `lands.blood`, `valleys.blood`, `fractal.blood` | The ground of the other generators: flat, v5 and carpathian; valleys; fractal |
+| `libm.blood` | `expf` and `powf` with the very bits of the C library that Luanti uses |
 | `biome.blood`, `caves.blood`, `ores.blood`, `dungeon.blood`, `decorations.blood`, `light.blood` | The other stages |
 | `map_settings.blood`, `share/map_defaults.conf` | `map_meta.txt` and what the generator reads from it |
 | `noise_calls.blood` | Noise for mods |

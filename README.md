@@ -9,10 +9,11 @@ hours yet. See [PROGRESS.md](PROGRESS.md).
 
 ## What works
 
-- **Map generator v7**, identical to Luanti 5.18.1 node for node, including light and rotation: terrain, mountains,
-  rivers, biomes, tunnels, caverns, caves, all six ore types, dungeons, decorations, schematics, dust, lighting.
-- It is checked on 33 map chunks (about 29 million nodes) in four regions, with the registered content of
-  minetest_game and devtest. The only differences are chests that minetest_game's Lua code adds afterwards.
+- **Map generators v7 (with floatlands), v5, flat, carpathian, valleys, fractal and singlenode**, identical to Luanti
+  5.18.1 node for node, including light and rotation: terrain, mountains, rivers, biomes, tunnels, caverns, caves, all six
+  ore types, dungeons, decorations, schematics, dust, lighting.
+- They are checked on 177 map chunks in ten worlds, with the registered content of minetest_game and devtest. The only
+  differences are chests that minetest_game's Lua code adds afterwards.
 - **World files**: reads and writes `map.sqlite` with block format 29. All 7,207 blocks of the four reference worlds
   hold the same bytes after bluanti rewrites them, read back with the standard SQLite and zstd libraries. Older block
   formats are refused.
@@ -43,6 +44,12 @@ Both sides show the best of several runs. Luanti is 5.18.1 built with `-O3` and 
 | minetest_game, far from the centre | 55.0 ms | 4.6 ms | 11.9× |
 | minetest_game, 1000 nodes down | 54.2 ms | 6.0 ms | 9.0× |
 | devtest | 47.0 ms | 3.5 ms | 13.5× |
+| flat, with hills and lakes | 36.5 ms | 3.3 ms | 11.1× |
+| v5 | 44.8 ms | 3.4 ms | 13.2× |
+| carpathian, with rivers | 52.6 ms | 4.8 ms | 11.0× |
+| valleys | 50.1 ms | 4.0 ms | 12.4× |
+| fractal | 47.2 ms | 5.7 ms | 8.3× |
+| v7 with floatlands | 58.0 ms | 5.7 ms | 10.2× |
 
 These numbers cover the C++ part of map generation only: no Lua, no saving, no network. Repeat them with `./dev speed`.
 
@@ -81,7 +88,7 @@ sent the same number of new blocks (277 and 280 a second), and Luanti sent anoth
 - Rollback recording. Functions about it answer as in a server that has it turned off.
 - Fighting, particles, mod channels, attached objects and several players at once are written but not yet compared with
   Luanti over the network.
-- Floatlands and the other map generators (v5, v6, carpathian, valleys, flat, fractal). `singlenode` works.
+- The map generator v6. A world that was made with it is refused.
 - Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
   its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
 
@@ -129,7 +136,7 @@ Python 3.14.
 ./dev defs         # compares the definitions of two loaded games
 ./dev resave       # rewrites the real server's worlds and checks that nothing changes
 ./dev threads      # checks that several threads make the same world as one
-./dev speed        # times the generators of both
+./dev speed        # times the generators of both; ./dev speed flat v5 does so for the worlds named
 ./dev explore      # times both complete servers while they generate a large area
 ./dev load         # measures both servers with 10, 40 and 80 players
 ./dev wire         # joins both servers with a test client and compares every message
