@@ -250,12 +250,12 @@ function scenes.build()
 		for _, x in ipairs({ -3, 9 }) do core.set_node(at(z, x, -1), { name = "default:stone" }) end
 	end
 	core.set_node(at(S + 3, 1), { name = "default:snow" })
+	-- Metadata with nothing in it would go at once, together with what is private.
 	local meta = core.get_meta(at(S + 2, 5))
+	meta:set_string("secret", "no")
 	meta:mark_as_private("secret")
 	core.get_meta(at(S + 2, 6)):set_string("same", "same")
 	core.get_meta(at(S + 2, 7)):get_inventory():set_size("main", 5)
-	core.set_node(at(D - 3, 2), { name = "burst:box" })
-	core.set_node(at(D - 3, 3), { name = "burst:box" })
 	for _, p in ipairs({ singer, dancer }) do
 		p:get_inventory():set_list("main", { "default:chest 9", "default:chest_locked 9", "default:dirt 90", "default:furnace 9" })
 	end
@@ -266,7 +266,7 @@ function scenes.closer()
 	singer:set_sky({ fog = { fog_distance = 48 } })
 	singer:set_pos(at(D - 15))
 end
--- For whoever joins later without the fog.
+-- Whoever joins later sees the world without the fog.
 function scenes.home() singer:set_pos(at(S)) end
 function scenes.basin()
 	basin = true
@@ -276,6 +276,9 @@ function scenes.basin()
 		core.set_node(at(z, x, 1), { name = wall and "default:stone" or "air" })
 		core.remove_node(at(z, x, 2))
 	end end
+	-- These have to come after the act that changes nodes everywhere.
+	core.set_node(at(D - 3, 2), { name = "burst:box" })
+	core.set_node(at(D - 3, 3), { name = "burst:box" })
 end
 
 core.register_chatcommand("burst", { func = function(name, param)
