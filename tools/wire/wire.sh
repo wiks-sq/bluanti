@@ -86,6 +86,9 @@ for recording in "$out"/luanti/wire*.jsonl; do
   python3 -I tools/wire/compare.py "$recording" "$out/bluanti/$who.jsonl" || different=1
 done
 
+echo "what both wrote down about players:"
+python3 -I tools/wire/saved.py "$out/luanti/world" "$out/bluanti/world" || different=1
+
 echo "Luanti with the world that Luanti saved, and with the one that bluanti saved:"
 reference luanti-again "$port" "$player" 6 "" "$out/luanti/world" & first=$!
 reference bluanti-again $((port + 1)) "$player" 6 "" "$out/bluanti/world" & second=$!

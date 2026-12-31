@@ -5,42 +5,42 @@ namespace bluanti
 /// Returns its number.
 @c_fn("bl_ray_new")
 pub fn bl_ray_new(world: u64, x1: f32, y1: f32, z1: f32, x2: f32, y2: f32, z2: f32, liquids: i32, rules: [u8]) -> i32 {
-    let w = std.hot.box_take<Live>(world)
-    let place = w.rays.len()
-    for i in 0..w.rays.len() {
-        if w.rays[i] is .None {
+    let held = std.hot.box_take<Held>(world)
+    let place = held.w[0].rays.len()
+    for i in 0..held.w[0].rays.len() {
+        if held.w[0].rays[i] is .None {
             place = i
             break
         }
     }
     let ray = Ray.new([x1, y1, z1], [x2, y2, z2], liquids != 0, rules.to_vec())
-    if place == w.rays.len() { w.rays.push(.Some(ray)) } else { w.rays[place] = .Some(ray) }
-    std.hot.box_put<Live>(world, move w)
+    if place == held.w[0].rays.len() { held.w[0].rays.push(.Some(ray)) } else { held.w[0].rays[place] = .Some(ray) }
+    std.hot.box_put<Held>(world, move held)
     place.to_i32()
 }
 
 @c_fn("bl_ray_free")
 pub fn bl_ray_free(world: u64, ray: i32) {
-    let w = std.hot.box_take<Live>(world)
-    if ray >= 0 && ray.to_u64() < w.rays.len() { w.rays[ray.to_u64()] = .None }
-    std.hot.box_put<Live>(world, move w)
+    let held = std.hot.box_take<Held>(world)
+    if ray >= 0 && ray.to_u64() < held.w[0].rays.len() { held.w[0].rays[ray.to_u64()] = .None }
+    std.hot.box_put<Held>(world, move held)
 }
 
 /// Tests whether a line goes through an object, whose box is in tenths of a node. `turns` is 1 when the box turns with it.
 @c_fn("bl_ray_meet")
 pub fn bl_ray_meet(world: u64, ray: i32, id: u32, x1: f32, y1: f32, z1: f32, x2: f32, y2: f32, z2: f32, turns: i32, blocking: i32) {
-    let w = std.hot.box_take<Live>(world)
+    let held = std.hot.box_take<Held>(world)
     let i = ray.to_u64()
-    if ray >= 0 && i < w.rays.len() && w.bodies.has(id) {
-        let pos = w.bodies.list[id.to_u64()].pos
-        let turn: Option<Quaternion> = if turns != 0 { .Some(total_turn(w.bodies.list[id.to_u64()].turned, w.bodies.list[id.to_u64()].spun)) } else { .None }
-        if std.mem.replace(mut w.rays[i], .None) is .Some(r) {
+    if ray >= 0 && i < held.w[0].rays.len() && held.w[0].bodies.has(id) {
+        let pos = held.w[0].bodies.list[id.to_u64()].pos
+        let turn: Option<Quaternion> = if turns != 0 { .Some(total_turn(held.w[0].bodies.list[id.to_u64()].turned, held.w[0].bodies.list[id.to_u64()].spun)) } else { .None }
+        if std.mem.replace(mut held.w[0].rays[i], .None) is .Some(r) {
             let r = r
             r.meet(id, pos, Box { lo: [x1, y1, z1], hi: [x2, y2, z2] }, turn, blocking != 0)
-            w.rays[i] = .Some(r)
+            held.w[0].rays[i] = .Some(r)
         }
     }
-    std.hot.box_put<Live>(world, move w)
+    std.hot.box_put<Held>(world, move held)
 }
 
 /// The next thing on a line. Returns 0 at its end. Otherwise the mailbox has 32-bit numbers: the number of the object or 0,
@@ -48,7 +48,7 @@ pub fn bl_ray_meet(world: u64, ray: i32, id: u32, x1: f32, y1: f32, z1: f32, x2:
 @c_fn("bl_ray_next")
 pub fn bl_ray_next(world: u64, ray: i32) -> i32 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             if ray < 0 || ray.to_u64() >= w.rays.len() { return 0 }
             let .Some(r) = std.mem.replace(mut w.rays[ray.to_u64()], .None) else { return 0 }
             let r = r
@@ -71,7 +71,7 @@ pub fn bl_ray_next(world: u64, ray: i32) -> i32 {
 @c_fn("bl_node_boxes")
 pub fn bl_node_boxes(world: u64, kind: i32, x: i32, y: i32, z: i32, id: u16, param2: u8) -> i64 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let boxes: Vec<Box> = []
             let which = w.world.shapes.full[id.to_u64()]
             if which == CUBE { boxes.push(Box { lo: [-5.0; 3], hi: [5.0; 3] }) } else {
@@ -94,7 +94,7 @@ pub fn bl_node_boxes(world: u64, kind: i32, x: i32, y: i32, z: i32, id: u16, par
 @c_fn("bl_find_path")
 pub fn bl_find_path(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, around: u32, jump: i32, drop: i32, dijkstra: i32) -> i64 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let out: Vec<u8> = []
             for p in find_path(w.map, w.world.nodes, Pos.at(x1, y1, z1), Pos.at(x2, y2, z2), around.to_i64(), jump, drop, dijkstra != 0) { push_place(mut out, p) }
             w.answer(out)

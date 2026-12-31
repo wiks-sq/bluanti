@@ -256,6 +256,47 @@ function acts.time()
 	core.chat_send_player("dancer", core.colorize("#ff0000", "only for the dancer"))
 	core.set_player_privs("dancer", { interact = true, shout = true, fly = true })
 end
+-- What a player keeps, changed in every way there is.
+function acts.keep()
+	local meta, inv = singer:get_meta(), singer:get_inventory()
+	meta:set_string("stage:one", "1")
+	meta:set_string("stage:two", "second\nline")
+	meta:set_string("stage:three", "")
+	inv:set_size("stage", 3)
+	inv:set_stack("stage", 2, "default:dirt 5")
+end
+function acts.keep_slots()
+	local meta, inv = singer:get_meta(), singer:get_inventory()
+	meta:set_string("stage:one", "")
+	meta:set_string("stage:two", "'other'; text")
+	meta:set_int("stage:three", 3)
+	inv:set_stack("stage", 2, "")
+	inv:set_stack("stage", 3, "stage:sword 1 500")
+	inv:set_stack("main", 32, "default:cobble 99")
+end
+function acts.keep_shape()
+	local inv = singer:get_inventory()
+	inv:set_size("stage", 5)
+	inv:set_width("stage", 2)
+	inv:set_stack("stage", 5, "default:dirt")
+end
+function acts.keep_less()
+	local inv = singer:get_inventory()
+	inv:set_size("stage", 0)
+	inv:set_size("other", 2)
+	inv:set_stack("main", 32, "default:cobble 98")
+	inv:set_stack("other", 1, "default:dirt 3")
+	singer:get_meta():from_table({ fields = { only = "this", also = "that" } })
+end
+-- Small changes come last, because a change of the shape has everything written anew.
+function acts.keep_last()
+	local meta, inv = singer:get_meta(), singer:get_inventory()
+	meta:set_string("only", "")
+	meta:set_string("also", "changed")
+	meta:set_string("new", "added")
+	inv:set_stack("other", 1, "")
+	inv:set_stack("other", 2, "default:stone 7")
+end
 function acts.label() core.get_meta({ x = 5, y = 15, z = 70 }):set_string("infotext", "written later") end
 function acts.kick() core.kick_player("dancer", "The show is over") end
 

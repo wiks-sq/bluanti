@@ -4,12 +4,12 @@ namespace bluanti
 /// Tells what flowing needs to know about each kind of node, in the form of [[Fluid]].
 @c_fn("bl_fluids")
 pub fn bl_fluids(world: u64, data: [u8]) {
-    let w = std.hot.box_take<Live>(world)
+    let held = std.hot.box_take<Held>(world)
     for i in 0..std.num.min(data.len() / 8, 65536) {
         let r = data[8 * i..8 * i + 8]
-        w.flow.rules[i] = Fluid { kind: r[0], range: r[1], viscosity: r[2], traits: r[3], flowing: r[4].to_u16() | r[5].to_u16() << 8, source: r[6].to_u16() | r[7].to_u16() << 8 }
+        held.w[0].flow.rules[i] = Fluid { kind: r[0], range: r[1], viscosity: r[2], traits: r[3], flowing: r[4].to_u16() | r[5].to_u16() << 8, source: r[6].to_u16() | r[7].to_u16() << 8 }
     }
-    std.hot.box_put<Live>(world, move w)
+    std.hot.box_put<Held>(world, move held)
 }
 
 /// Has liquids flow: with `begin` 1 those that wait, with 2 those of the chunk that was just generated, at most `most` steps.
@@ -18,7 +18,7 @@ pub fn bl_fluids(world: u64, data: [u8]) {
 @c_fn("bl_flow_on")
 pub fn bl_flow_on(world: u64, begin: i32, most: u32, stays: i32) -> i32 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             if begin != 0 { w.flow_begin(begin == 2, most.to_u64()) } else { w.flow_answer(stays != 0) }
             if w.flow_on() {
                 let .Some(a) = w.flow.asked else { return 0 }
@@ -39,7 +39,7 @@ pub fn bl_flow_on(world: u64, begin: i32, most: u32, stays: i32) -> i32 {
 @c_fn("bl_flow_result")
 pub fn bl_flow_result(world: u64, all: i32) -> i64 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let out: Vec<u8> = []
             push_number(mut out, w.flow.falling.len())
             for p in w.flow.falling { for n in [p.x, p.y, p.z] { push_number(mut out, n.cast_unsigned().to_u64()) } }
@@ -57,7 +57,7 @@ pub fn bl_flow_result(world: u64, all: i32) -> i64 {
 pub fn bl_flow_purge(world: u64, seconds: u32, most: u32) {
     provide { std.sys.Clock.Live } {
         let now = std.sys.Clock.now()
-        let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        let _ = with_live<bool>(world, |mut w: Live| -> bool {
             w.dry_up(now, seconds.to_u64() * 1_000_000_000, most.to_u64())
             true
         })
@@ -67,17 +67,17 @@ pub fn bl_flow_purge(world: u64, seconds: u32, most: u32) {
 /// Adds an active block modifier. They are numbered from 0.
 @c_fn("bl_modifier")
 pub fn bl_modifier(world: u64, chance: u32, low: i32, high: i32, kinds: [u16], near: [u16], not_near: [u16]) {
-    let w = std.hot.box_take<Live>(world)
-    w.add_modifier(Modifier { chance: std.num.max(chance, 1), low, high, needs_near: kind_set(near), shuns_near: kind_set(not_near) }, kinds)
-    std.hot.box_put<Live>(world, move w)
+    let held = std.hot.box_take<Held>(world)
+    held.w[0].add_modifier(Modifier { chance: std.num.max(chance, 1), low, high, needs_near: kind_set(near), shuns_near: kind_set(not_near) }, kinds)
+    std.hot.box_put<Held>(world, move held)
 }
 
 /// Starts a round of these modifiers.
 @c_fn("bl_modifiers_begin")
 pub fn bl_modifiers_begin(world: u64, due: [u32]) {
-    let w = std.hot.box_take<Live>(world)
-    w.begin_round(due)
-    std.hot.box_put<Live>(world, move w)
+    let held = std.hot.box_take<Held>(world)
+    held.w[0].begin_round(due)
+    std.hot.box_put<Held>(world, move held)
 }
 
 /// The next node for a modifier, which is returned, with position, node, light, param2 and whether it is the first of its
@@ -86,7 +86,7 @@ pub fn bl_modifiers_begin(world: u64, due: [u32]) {
 @c_fn("bl_modifiers_next")
 pub fn bl_modifiers_next(world: u64, now: u32, until: f64) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.Clock.Live } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             let late = false
             let out: Vec<u8> = []
             let .Some(a) = w.next_act(now, until.to_u64(), mut late) else {
@@ -106,7 +106,7 @@ pub fn bl_modifiers_next(world: u64, now: u32, until: f64) -> i32 {
 
 /// A random whole number.
 @c_fn("bl_dice")
-pub fn bl_dice(world: u64, lo: i32, hi: i32) -> i32 { std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 { w.luck.range(lo, hi) }) ?? lo }
+pub fn bl_dice(world: u64, lo: i32, hi: i32) -> i32 { with_live<i32>(world, |mut w: Live| -> i32 { w.luck.range(lo, hi) }) ?? lo }
 
 /// Nanoseconds on a clock that never goes back.
 @c_fn("bl_nanoseconds")
@@ -116,7 +116,7 @@ pub fn bl_nanoseconds() -> f64 { provide { std.sys.Clock.Live } { std.sys.Clock.
 @c_fn("bl_count_objects")
 pub fn bl_count_objects(world: u64, x: i32, y: i32, z: i32) {
     provide { std.Unsafe, LuaVm } {
-        let _ = std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        let _ = with_live<i64>(world, |mut w: Live| -> i64 {
             let (here, around) = w.count_objects(Pos.at(x, y, z))
             let out: Vec<u8> = []
             push_number(mut out, here.to_u64())
@@ -129,16 +129,16 @@ pub fn bl_count_objects(world: u64, x: i32, y: i32, z: i32) {
 /// Mods want to hear about this kind of node when a block wakes up that was last awake at `time` or before.
 @c_fn("bl_note_waking")
 pub fn bl_note_waking(world: u64, id: u16, time: u32) {
-    let w = std.hot.box_take<Live>(world)
-    w.mods.on_waking[id.to_u64()] = std.num.max(w.mods.on_waking[id.to_u64()], time.to_u64() + 1)
-    std.hot.box_put<Live>(world, move w)
+    let held = std.hot.box_take<Held>(world)
+    held.w[0].mods.on_waking[id.to_u64()] = std.num.max(held.w[0].mods.on_waking[id.to_u64()], time.to_u64() + 1)
+    std.hot.box_put<Held>(world, move held)
 }
 
 /// Leaves the places within a block that have a kind of node in the mailbox, as 16-bit numbers.
 @c_fn("bl_places_of")
 pub fn bl_places_of(world: u64, x: i32, y: i32, z: i32, id: u16) -> i64 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let out: Vec<u8> = []
             let slot = w.map.find(Pos.at(x, y, z))
             if slot != NOWHERE {
@@ -159,7 +159,7 @@ pub fn bl_places_of(world: u64, x: i32, y: i32, z: i32, id: u16) -> i64 {
 /// none.
 @c_fn("bl_node_id")
 pub fn bl_node_id(world: u64, name: [u8], make: i32) -> i32 {
-    std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+    with_live<i32>(world, |mut w: Live| -> i32 {
         let known = std.text.from_utf8_lossy(name)
         if make != 0 && !w.world.nodes.ids.contains(known) { let _ = w.world.nodes.define_unknown(known) }
         w.world.nodes.id(known).to_i32()
@@ -170,7 +170,7 @@ pub fn bl_node_id(world: u64, name: [u8], make: i32) -> i32 {
 @c_fn("bl_undefined_nodes")
 pub fn bl_undefined_nodes(world: u64) -> i64 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let out: Vec<u8> = []
             for id in w.world.nodes.undefined {
                 let name = std.bytes.of_str(w.world.nodes.names[id.to_u64()])

@@ -62,6 +62,19 @@ pub struct Live {
     priv reply: Vec<u8> = []
 }
 
+/// How Lua holds the one world in `w`. A box is emptied and filled again for each call, and [[Live]] has thousands of bytes.
+pub struct Held { pub w: Vec<Live> }
+
+pub fn Held.new(move w: Live) -> Held { Held { w: [move w] } }
+
+/// Runs `f` on the world that Lua holds. Nothing when there is none, or when something else is using it.
+pub fn with_live<R>(world: u64, f: |mut Live| -> R from { f }) -> Option<R> {
+    let held = std.hot.try_box_take<Held>(world)?
+    let out = f(mut held.w[0])
+    std.hot.box_put<Held>(world, move held)
+    .Some(out)
+}
+
 /// Luanti's world ends here, in nodes from the middle.
 pub const WORLD_END: i32 = 31007
 

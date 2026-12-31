@@ -493,7 +493,7 @@ fn Live.choose(mut w: Live, i: u64, dtime: f32, mut out: Vec<Choice>) {
                 if there { r.rows[at].there = row.there | bit }
                 if slot != NOWHERE {
                     if !there && !make { continue }
-                    if d >= far_air && w.map.blocks[slot.to_u64()].is_air() {
+                    if d >= far_air && w.map.blocks[slot.to_u64()].is_still_air() {
                         r.rows[at].airy = row.airy | bit
                         continue
                     }

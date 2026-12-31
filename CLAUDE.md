@@ -62,6 +62,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
   `Body`, which is declared twice, in `bodies.blood` and `object.lua`. Call `bl_body_moved` after changing a position.
 - `environment.lua` has the order of a step. The probe replays Luanti's step lengths (`replay_steps`), so movement can be
   compared exactly.
+- Calls from Lua get at the world with `with_live`, or `box_take<Held>` and `box_put<Held>` around `held.w[0]`.
 - A new API function: read its C++ source, write it, add calls to `tools/reference/probe`, run `./dev api`. The probe
   runs in the real Luanti too, so it says what the right result is.
 - Every Lua state runs the same files. `E.env` says which kind it is; `states.lua` has what differs. Definitions travel

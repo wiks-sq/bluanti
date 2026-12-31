@@ -3,7 +3,7 @@ namespace bluanti
 
 /// Runs something on one viewer. Those that are gone are ignored.
 priv fn on_viewer(world: u64, peer: i32, f: |mut Viewer|) {
-    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
         if w.audience.place(peer.to_u16()) is .Some(i) { f(mut w.audience.viewers[i]) }
         true
     })
@@ -20,7 +20,7 @@ priv fn mail_out(engine: u64, move letters: Vec<Letter>, lane: u8) needs { std.U
 /// A client starts to look at the world, or stops.
 @c_fn("bl_viewer")
 pub fn bl_viewer(world: u64, peer: i32, there: i32) {
-    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
         w.audience.viewers.retain { v => v.peer != peer.to_u16() }
         if there != 0 { w.audience.viewers.push(Viewer { peer: peer.to_u16() }) }
         true
@@ -38,7 +38,7 @@ pub fn bl_manners(world: u64, values: [f64]) {
         most_flying: std.num.max(in_count(values[0]), 1).to_u64(), building_time: values[1].to_f32(), far: in_short(values[2]), far_air: in_short(values[3]), far_dense: in_short(values[4]), far_new: in_short(values[5])
         hides: values[6] != 0.0, patience: values[7].to_f32(), queue: in_count(values[8]).to_u64(), queue_old: in_count(values[9]), queue_new: in_count(values[10]), users: in_count(values[11]).to_u64()
     }
-    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
         w.audience.manners = m
         true
     })
@@ -88,7 +88,7 @@ pub fn bl_viewer_built(world: u64, peer: i32) { on_viewer(world, peer, |mut v: V
 @c_fn("bl_send_blocks")
 pub fn bl_send_blocks(engine: u64, world: u64, dtime: f32) {
     let letters: Vec<Letter> = []
-    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
         w.send_blocks(dtime, mut letters)
         true
     })
@@ -99,7 +99,7 @@ pub fn bl_send_blocks(engine: u64, world: u64, dtime: f32) {
 @c_fn("bl_send_block")
 pub fn bl_send_block(engine: u64, world: u64, peer: i32, x: i32, y: i32, z: i32) -> i32 {
     let letters: Vec<Letter> = []
-    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool { w.send_block(peer.to_u16(), Pos.at(x, y, z), mut letters) })
+    let _ = with_live<bool>(world, |mut w: Live| -> bool { w.send_block(peer.to_u16(), Pos.at(x, y, z), mut letters) })
     let sent = letters.len()
     provide { std.Unsafe } { mail_out(engine, letters, 2) }
     sent.to_i32()
@@ -109,7 +109,7 @@ pub fn bl_send_block(engine: u64, world: u64, peer: i32, x: i32, y: i32, z: i32)
 @c_fn("bl_tell_edits")
 pub fn bl_tell_edits(engine: u64, world: u64, meta: [i32]) {
     let letters: Vec<Letter> = []
-    let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
         w.tell_edits(mut letters)
         let places: Vec<Pos> = []
         for i in 0..meta.len() / 3 { places.push(Pos.at(meta[3 * i], meta[3 * i + 1], meta[3 * i + 2])) }

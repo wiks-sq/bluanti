@@ -38,7 +38,7 @@ pub fn bl_world_open(engine: u64, scripts: i32) -> u64 {
                 if scripts != 0 { w.outfit = .Some(e.outfit("emerge")) }
                 // Scripts that cannot run have to stop the server now, not when somebody goes exploring.
                 if scripts != 0 { w.gather_crew()? }
-                e.live = std.hot.box_new(w)
+                e.live = std.hot.box_new(Held.new(move w))
                 e.live
             } catch {
                 BadWorld { why } => {
@@ -57,14 +57,14 @@ pub fn bl_world_open(engine: u64, scripts: i32) -> u64 {
 /// The seed as the generator uses it.
 @c_fn("bl_world_seed")
 pub fn bl_world_seed(world: u64) -> i32 {
-    provide { std.Unsafe } { std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 { w.world.seed }) ?? 0 }
+    provide { std.Unsafe } { with_live<i32>(world, |mut w: Live| -> i32 { w.world.seed }) ?? 0 }
 }
 
 /// Reads the blocks between two block positions from disk where they are not in memory. Returns how many exist.
 @c_fn("bl_fetch")
 pub fn bl_fetch(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             let n = 0
             for bz in z1..z2 + 1 { for by in y1..y2 + 1 { for bx in x1..x2 + 1 { if w.fetch(Pos.at(bx, by, bz)) != NOWHERE { n += 1 } } } }
             w.show()
@@ -77,7 +77,7 @@ pub fn bl_fetch(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32
 @c_fn("bl_set_node")
 pub fn bl_set_node(world: u64, x: i32, y: i32, z: i32, id: u16, param1: u8, param2: u8, kind: i32) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             if w.set_node(Pos.at(x, y, z), id, param1, param2, kind) { 1 } else { 0 }
         }) ?? 0
     }
@@ -87,7 +87,7 @@ pub fn bl_set_node(world: u64, x: i32, y: i32, z: i32, id: u16, param1: u8, para
 @c_fn("bl_repair_light")
 pub fn bl_repair_light(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             let ok = w.repair(Pos.at(x1, y1, z1), Pos.at(x2, y2, z2))
             w.show()
             if ok { 1 } else { 0 }
@@ -99,7 +99,7 @@ pub fn bl_repair_light(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, 
 @c_fn("bl_sunlight")
 pub fn bl_sunlight(world: u64, x: i32, y: i32, z: i32) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             let level = w.sunlight(Pos.at(x, y, z))
             w.show()
             level.to_i32()
@@ -111,16 +111,16 @@ pub fn bl_sunlight(world: u64, x: i32, y: i32, z: i32) -> i32 {
 @c_fn("bl_copy_out")
 pub fn bl_copy_out(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, mut ids: [u16], mut light: [u8], mut param2: [u8], mut gone: [u8]) {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        let w = std.hot.box_take<Live>(world)
+        let held = std.hot.box_take<Held>(world)
         let area = Box3 { min: Pos.at(x, y, z), nx, ny, nz }
         let from = Pos.at(x1, y1, z1)
         let to = Pos.at(x2, y2, z2)
         let n = area.len()
         if ids.len() != n || light.len() != n || param2.len() != n || gone.len() != n || !area.holds(from) || !area.holds(to) {
-            w.trouble = .Some("arrays of the wrong size")
-        } else { w.copy_out(area, block_of(from), block_of(to), mut ids, mut light, mut param2, mut gone) }
-        w.show()
-        std.hot.box_put<Live>(world, move w)
+            held.w[0].trouble = .Some("arrays of the wrong size")
+        } else { held.w[0].copy_out(area, block_of(from), block_of(to), mut ids, mut light, mut param2, mut gone) }
+        held.w[0].show()
+        std.hot.box_put<Held>(world, move held)
     }
 }
 
@@ -129,11 +129,11 @@ pub fn bl_copy_out(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32
 pub fn bl_light_box(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, shadow: i32, ids: [u16], mut light: [u8]) {
     let area = Box3 { min: Pos.at(x, y, z), nx, ny, nz }
     if ids.len() != area.len() || light.len() != ids.len() || !area.holds(Pos.at(x1, y1, z1)) || !area.holds(Pos.at(x2, y2, z2)) { return }
-    let w = std.hot.box_take<Live>(world)
+    let held = std.hot.box_take<Held>(world)
     let vol = Volume { min: area.min, nx, ny, nz, ids: ids.to_vec(), light: light.to_vec(), param2: [], mark: Vec.filled(ids.len(), 0) }
-    light_box(w.world.nodes, mut vol, Pos.at(x1, y1, z1), Pos.at(x2, y2, z2), w.world.v7.water_level, shadow != 0)
+    light_box(held.w[0].world.nodes, mut vol, Pos.at(x1, y1, z1), Pos.at(x2, y2, z2), held.w[0].world.v7.water_level, shadow != 0)
     std.slice.copy_from(mut light, vol.light)
-    std.hot.box_put<Live>(world, move w)
+    std.hot.box_put<Held>(world, move held)
 }
 
 /// Has the liquids of a box of nodes flow where they can.
@@ -141,24 +141,24 @@ pub fn bl_light_box(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i3
 pub fn bl_flow_box(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, ids: [u16]) {
     let area = Box3 { min: Pos.at(x, y, z), nx, ny, nz }
     if ids.len() != area.len() || ids.is_empty() { return }
-    let w = std.hot.box_take<Live>(world)
+    let held = std.hot.box_take<Held>(world)
     let vol = Volume { min: area.min, nx, ny, nz, ids: ids.to_vec(), light: [], param2: [], mark: Vec.filled(ids.len(), 0) }
     let flows: Vec<Pos> = []
-    flowing_in(w.world.nodes, mut vol, mut flows)
-    for p in flows { w.wet(p) }
-    std.hot.box_put<Live>(world, move w)
+    flowing_in(held.w[0].world.nodes, mut vol, mut flows)
+    for p in flows { held.w[0].wet(p) }
+    std.hot.box_put<Held>(world, move held)
 }
 
 /// The way back: replaces the nodes of the map. `relight` is 1 to work out the light as well.
 @c_fn("bl_copy_in")
 pub fn bl_copy_in(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, ids: [u16], mut light: [u8], param2: [u8], gone: [u8], relight: i32) {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        let w = std.hot.box_take<Live>(world)
+        let held = std.hot.box_take<Held>(world)
         let area = Box3.over(Pos.at(x1, y1, z1), Pos.at(x2, y2, z2))
         let n = area.len()
-        if ids.len() != n || light.len() != n || param2.len() != n || gone.len() != n { w.trouble = .Some("arrays of the wrong size") } else { w.copy_in(area, ids, mut light, param2, gone, relight != 0) }
-        w.show()
-        std.hot.box_put<Live>(world, move w)
+        if ids.len() != n || light.len() != n || param2.len() != n || gone.len() != n { held.w[0].trouble = .Some("arrays of the wrong size") } else { held.w[0].copy_in(area, ids, mut light, param2, gone, relight != 0) }
+        held.w[0].show()
+        std.hot.box_put<Held>(world, move held)
     }
 }
 
@@ -167,7 +167,7 @@ pub fn bl_copy_in(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i
 @c_fn("bl_find_nodes")
 pub fn bl_find_nodes(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, kinds: [u16]) -> i64 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let found = w.find_nodes(Pos.at(x1, y1, z1), Pos.at(x2, y2, z2), kinds)
             w.answer(found)
         }) ?? -1
@@ -178,7 +178,7 @@ pub fn bl_find_nodes(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2
 @c_fn("bl_any_node")
 pub fn bl_any_node(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: i32, kinds: [u16]) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             if w.any_node(Pos.at(x1, y1, z1), Pos.at(x2, y2, z2), kinds) { 1 } else { 0 }
         }) ?? 0
     }
@@ -188,7 +188,7 @@ pub fn bl_any_node(world: u64, x1: i32, y1: i32, z1: i32, x2: i32, y2: i32, z2: 
 @c_fn("bl_node_name")
 pub fn bl_node_name(world: u64, id: u16) -> i64 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let name = std.bytes.of_str(w.world.nodes.names[id.to_u64()]).clone()
             if name.is_empty() { -1 } else { w.answer(name) }
         }) ?? -1
@@ -199,7 +199,7 @@ pub fn bl_node_name(world: u64, id: u16) -> i64 {
 @c_fn("bl_meta_get")
 pub fn bl_meta_get(world: u64, x: i32, y: i32, z: i32) -> i64 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let slot = w.fetch(Pos.at(x, y, z))
             w.show()
             if slot == NOWHERE { return -1 }
@@ -213,7 +213,7 @@ pub fn bl_meta_get(world: u64, x: i32, y: i32, z: i32) -> i64 {
 @c_fn("bl_meta_set")
 pub fn bl_meta_set(world: u64, x: i32, y: i32, z: i32, data: [u8]) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             let slot = w.map.find(Pos.at(x, y, z))
             if slot == NOWHERE { return 0 }
             let .Some(meta) = unpack_meta(data) else { return 0 }
@@ -229,7 +229,7 @@ pub fn bl_meta_set(world: u64, x: i32, y: i32, z: i32, data: [u8]) -> i32 {
 @c_fn("bl_timer")
 pub fn bl_timer(world: u64, x: i32, y: i32, z: i32, what: i32, timeout: f32, elapsed: f32) -> f64 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, f64>(world, |mut w: Live| -> f64 {
+        with_live<f64>(world, |mut w: Live| -> f64 {
             let r = w.timer(Pos.at(x, y, z), what, timeout, elapsed)
             w.show()
             r
@@ -241,7 +241,7 @@ pub fn bl_timer(world: u64, x: i32, y: i32, z: i32, what: i32, timeout: f32, ela
 @c_fn("bl_blocks")
 pub fn bl_blocks(world: u64, which: i32) -> i64 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let list = if which == 0 { w.map.all().map { s => w.map.places[s.to_u64()] } } else { w.saved() }
             let out: Vec<u8> = []
             for p in list { push_place(mut out, p) }
@@ -254,7 +254,7 @@ pub fn bl_blocks(world: u64, which: i32) -> i64 {
 @c_fn("bl_delete_block")
 pub fn bl_delete_block(world: u64, x: i32, y: i32, z: i32) -> i32 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             let ok = w.delete(Pos.at(x, y, z))
             w.show()
             if ok { 1 } else { 0 }
@@ -266,7 +266,7 @@ pub fn bl_delete_block(world: u64, x: i32, y: i32, z: i32) -> i32 {
 @c_fn("bl_flow")
 pub fn bl_flow(world: u64, x: i32, y: i32, z: i32) {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        let _ = with_live<bool>(world, |mut w: Live| -> bool {
             w.wet(Pos.at(x, y, z))
             true
         })
@@ -277,7 +277,7 @@ pub fn bl_flow(world: u64, x: i32, y: i32, z: i32) {
 @c_fn("bl_emerge")
 pub fn bl_emerge(world: u64, x: i32, y: i32, z: i32, ticket: i32) {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        let _ = with_live<bool>(world, |mut w: Live| -> bool {
             w.wanted.push(Wanted { at: Pos.at(x, y, z), ticket })
             true
         })
@@ -288,7 +288,7 @@ pub fn bl_emerge(world: u64, x: i32, y: i32, z: i32, ticket: i32) {
 @c_fn("bl_made_show")
 pub fn bl_made_show(world: u64) -> i32 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             if w.makers.is_empty() { return 0 }
             LuaVm.show_made(w.makers[0].vol.ids, w.makers[0].vol.light, w.makers[0].vol.param2)
             1
@@ -300,7 +300,7 @@ pub fn bl_made_show(world: u64) -> i32 {
 @c_fn("bl_made_chunk")
 pub fn bl_made_chunk(world: u64) -> i64 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             if w.makers.is_empty() { return -1 }
             let m: view Maker = w.makers[0]
             let out: Vec<u8> = []
@@ -316,7 +316,7 @@ pub fn bl_made_chunk(world: u64) -> i64 {
 @c_fn("bl_made_custom")
 pub fn bl_made_custom(world: u64, name: [u8], value: [u8]) -> i64 {
     provide { std.Unsafe, LuaVm } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let out: Vec<u8> = []
             if w.makers.is_empty() { return -1 }
             if !name.is_empty() { w.makers[0].customs.push((name.to_vec(), value.to_vec())) } else {
@@ -342,7 +342,7 @@ priv fn push_packed(mut out: Vec<u8>, text: [u8]) {
 @c_fn("bl_unload")
 pub fn bl_unload(world: u64, passed: f64, patience: f64) -> i64 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             let gone = match try w.unload(passed, patience) {
                 .Ok(places) => places
                 .Err(BadWorld { why }) => {
@@ -364,7 +364,7 @@ pub fn bl_unload(world: u64, passed: f64, patience: f64) -> i64 {
 @c_fn("bl_save")
 pub fn bl_save(world: u64, all: i32) -> i32 {
     provide { std.Unsafe, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
-        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        with_live<i32>(world, |mut w: Live| -> i32 {
             let done = try w.save(all != 0)
             if done is .Err(BadWorld { why }) {
                 w.trouble = .Some(why.clone())
@@ -379,7 +379,7 @@ pub fn bl_save(world: u64, all: i32) -> i32 {
 @c_fn("bl_made_notes")
 pub fn bl_made_notes(world: u64) -> i64 {
     provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
-        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+        with_live<i64>(world, |mut w: Live| -> i64 {
             if w.makers.is_empty() { return -1 }
             let out: Vec<u8> = []
             for n in w.makers[0].vol.notes {
@@ -395,7 +395,7 @@ pub fn bl_made_notes(world: u64) -> i64 {
 @c_fn("bl_note_decoration")
 pub fn bl_note_decoration(world: u64, which: i32, on: i32) {
     provide { std.Unsafe } {
-        let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+        let _ = with_live<bool>(world, |mut w: Live| -> bool {
             if which < 0 || which.to_u64() >= w.world.decorations.len() { return false }
             if w.world.decorations[which.to_u64()].noted != (on != 0) { w.changes += 1 }
             w.world.decorations[which.to_u64()].noted = on != 0
@@ -408,9 +408,9 @@ pub fn bl_note_decoration(world: u64, which: i32, on: i32) {
 /// Returns 0 when they do not fit.
 @c_fn("bl_made_columns")
 pub fn bl_made_columns(world: u64, what: i32, mut out: [f32]) -> i32 {
-    let w = std.hot.box_take<Live>(world)
-    let fits = !w.makers.is_empty() && w.makers[0].columns(what, mut out)
-    std.hot.box_put<Live>(world, move w)
+    let held = std.hot.box_take<Held>(world)
+    let fits = !held.w[0].makers.is_empty() && held.w[0].makers[0].columns(what, mut out)
+    std.hot.box_put<Held>(world, move held)
     if fits { 1 } else { 0 }
 }
 
@@ -491,9 +491,9 @@ pub const EMERGE_GENERATED: i32 = 4
 
 /// Loads or generates the next block that somebody asked for.
 pub fn work_on_wanted(world: u64) -> Progress needs { LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads } {
-    let w = std.hot.box_take<Live>(world)
-    let progress = w.advance()
-    w.show()
-    std.hot.box_put<Live>(world, move w)
+    let held = std.hot.box_take<Held>(world)
+    let progress = held.w[0].advance()
+    held.w[0].show()
+    std.hot.box_put<Held>(world, move held)
     progress
 }

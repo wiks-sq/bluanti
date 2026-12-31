@@ -237,6 +237,12 @@ priv fn swapped(v: simd<u16, 16>) -> simd<u16, 16> {
 /// Whether every node is air.
 pub fn Block.is_air(b: Block) -> bool { all_equal(b.ids, AIR) }
 
+/// The same answer without reading the block again, unless it has changed.
+pub fn Block.is_still_air(mut b: Block) -> bool {
+    b.count_kinds()
+    b.kinds.len() == 1 && b.kinds[0].id == AIR
+}
+
 /// Numbers the kinds of node in order of appearance.
 @overflow(wrap)
 priv fn Packer.number(mut p: Packer, ids: [u16]) {

@@ -135,7 +135,7 @@ priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGa
                     StopSignals.notify(std.bytes.of_str("WATCHDOG=1"))
                     told = begun
                 }
-                let news = std.hot.try_with_box_mut<Live, Option<str>>(world, |mut w: Live| -> Option<str> {
+                let news = with_live<Option<str>>(world, |mut w: Live| -> Option<str> {
                     w.rest()
                     std.mem.take(mut w.saving.news)
                 }) ?? .None
@@ -150,7 +150,7 @@ priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { LuaGa
             }
             StopSignals.notify(std.bytes.of_str("STOPPING=1"))
             // As in Luanti, the generator stops before mods hear of the end.
-            let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+            let _ = with_live<bool>(world, |mut w: Live| -> bool {
                 w.dismiss_crew()
                 true
             })
@@ -200,7 +200,7 @@ priv fn attend(lua: Lua, world: u64, post: u64, until: u64) needs { LuaGate, Lua
         match state {
             .News => {}
             // Clients should not wait for long while the generator works.
-            .Busy => { let _ = std.hot.try_with_box_mut<Live, bool>(world, |mut w: Live| -> bool {
+            .Busy => { let _ = with_live<bool>(world, |mut w: Live| -> bool {
                 w.wait_for_crew(std.num.min(until - now, CREW_NAP))
                 true
             }) }
@@ -266,4 +266,4 @@ priv fn provide_block(lua: Lua, world: u64) -> Labour needs { LuaGate, LuaVm, st
     }
 }
 
-priv fn take_trouble(world: u64) -> Option<str> { std.hot.try_with_box_mut<Live, Option<str>>(world, |mut w: Live| -> Option<str> { w.trouble.clone() }) ?? .None }
+priv fn take_trouble(world: u64) -> Option<str> { with_live<Option<str>>(world, |mut w: Live| -> Option<str> { w.trouble.clone() }) ?? .None }

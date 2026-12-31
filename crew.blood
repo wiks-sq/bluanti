@@ -449,24 +449,24 @@ pub fn bl_toil(handle: u64) {
 
 /// Returns why it had to stop.
 priv fn toil_with_scripts(who: u64, world: World, outfit: Outfit, jobs: std.sync.Receiver<Work>, done: std.sync.Sink<Made>) -> Option<str> needs { LuaVm, std.Unsafe, std.sys.Fs } {
-    let live = std.hot.box_new(Live.sketch(world.clone(), outfit.config.chunk_size(), outfit.config.map_int("mapgen_limit")))
+    let live = std.hot.box_new(Held.new(Live.sketch(world.clone(), outfit.config.chunk_size(), outfit.config.map_int("mapgen_limit"))))
     let lua = match try Lua.start(outfit.engine(live)) {
         .Ok(lua) => lua
         .Err(LuaError { text }) => return .Some(text)
     }
     let stopped: Option<LuaError> = try {
         while (try jobs.recv()) is .Ok(Work { maker, world: news }) {
-            let w = std.hot.box_take<Live>(live)
-            if news is .Some(newer) { w.world = newer }
+            let held = std.hot.box_take<Held>(live)
+            if news is .Some(newer) { held.w[0].world = newer }
             maker.vol.unpack(maker.cubes)
-            maker.make(w.world)
-            w.makers = [maker]
-            std.hot.box_put<Live>(live, move w)
+            maker.make(held.w[0].world)
+            held.w[0].makers = [maker]
+            std.hot.box_put<Held>(live, move held)
             let _ = lua.event(3, 0.0, 0.0, [])?
-            let w = std.hot.box_take<Live>(live)
-            let made = w.makers.try_pop()
-            let flows = w.flow.waiting.take()
-            std.hot.box_put<Live>(live, move w)
+            let held = std.hot.box_take<Held>(live)
+            let made = held.w[0].makers.try_pop()
+            let flows = held.w[0].flow.waiting.take()
+            std.hot.box_put<Held>(live, move held)
             let .Some(maker) = made else { fail LuaError { text: "a script lost its chunk" } }
             for p in flows { maker.flowing.push(p) }
             maker.vol.pack(mut maker.cubes)

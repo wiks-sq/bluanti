@@ -56,42 +56,81 @@ local function load_player(s, name)
 	for i = 1, #fields, 2 do s.fields[fields[i]] = fields[i + 1] end
 	return true
 end
-local function save_player(s)
-	local body, name = E.body_of(s), s.name
-	if #sql("SELECT `name` FROM `player` WHERE `name` = ?", name) == 0 then
-		sql("INSERT INTO `player`(`name`, `pitch`, `yaw`, `posX`, `posY`, `posZ`, `hp`, `breath`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			name, s.pitch, body.turned[1], body.pos[0], body.pos[1], body.pos[2], s.hp, s.breath)
-	else
-		sql("UPDATE `player` SET `pitch` = ?, `yaw` = ?, `posX` = ?, `posY` = ?, `posZ` = ?, `hp` = ?, `breath` = ?, "
-			.. "`modification_date` = CURRENT_TIMESTAMP WHERE `name` = ?",
-			s.pitch, body.turned[1], body.pos[0], body.pos[1], body.pos[2], s.hp, s.breath, name)
-	end
+-- Writes everything a player carries.
+local function write_inventory(s, now)
+	local name = s.name
 	sql("DELETE FROM `player_inventories` WHERE `player` = ?", name)
 	sql("DELETE FROM `player_inventory_items` WHERE `player` = ?", name)
-	for i, list in ipairs(s.inventory) do
+	for i, list in ipairs(now) do
 		sql("INSERT INTO `player_inventories` (`player`, `inv_id`, `inv_width`, `inv_name`, `inv_size`) VALUES (?, ?, ?, ?, ?)",
 			name, i - 1, list.width, list.name, list.size)
 		for j = 1, list.size do
-			sql("INSERT INTO `player_inventory_items` (`player`, `inv_id`, `slot_id`, `item`) VALUES (?, ?, ?, ?)",
-				name, i - 1, j - 1, E.stack_string(list[j]))
+			sql("INSERT INTO `player_inventory_items` (`player`, `inv_id`, `slot_id`, `item`) VALUES (?, ?, ?, ?)", name, i - 1, j - 1, list[j])
 		end
 	end
-	sql("DELETE FROM `player_metadata` WHERE `player` = ?", name)
-	for key, value in pairs(s.fields) do
-		sql("INSERT INTO `player_metadata` (`player`, `metadata`, `value`) VALUES (?, ?, ?)", name, key, value)
+end
+-- Writes the slots that are not as they were in `old`. Returns false when that is not enough.
+local function write_slots(s, old, now)
+	if not old or #old ~= #now then return false end
+	for i, list in ipairs(now) do
+		local before = old[i]
+		if before.name ~= list.name or before.width ~= list.width or before.size ~= list.size then return false end
 	end
-	s.dirty = false
+	for i, list in ipairs(now) do
+		for j = 1, list.size do
+			if old[i][j] ~= list[j] and sql("UPDATE `player_inventory_items` SET `item` = ? WHERE `player` = ? AND `inv_id` = ? AND `slot_id` = ?",
+					list[j], s.name, i - 1, j - 1)[1] ~= 1 then
+				return false
+			end
+		end
+	end
+	return true
+end
+-- Most players only moved since the last time. `s.on_disk` is what the file has of the rest, once this wrote all of it.
+local function save_player(s)
+	local body, name = E.body_of(s), s.name
+	if sql("UPDATE `player` SET `pitch` = ?, `yaw` = ?, `posX` = ?, `posY` = ?, `posZ` = ?, `hp` = ?, `breath` = ?, "
+			.. "`modification_date` = CURRENT_TIMESTAMP WHERE `name` = ?",
+			s.pitch, body.turned[1], body.pos[0], body.pos[1], body.pos[2], s.hp, s.breath, name)[1] == 0 then
+		sql("INSERT INTO `player`(`name`, `pitch`, `yaw`, `posX`, `posY`, `posZ`, `hp`, `breath`) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			name, s.pitch, body.turned[1], body.pos[0], body.pos[1], body.pos[2], s.hp, s.breath)
+	end
+	local saved, now = s.on_disk, { fields = {} }
+	for i, list in ipairs(s.inventory) do
+		local copy = { name = list.name, width = list.width, size = list.size }
+		for j = 1, list.size do copy[j] = E.stack_string(list[j]) end
+		now[i] = copy
+	end
+	if not write_slots(s, saved, now) then write_inventory(s, now) end
+	if not saved then sql("DELETE FROM `player_metadata` WHERE `player` = ?", name) end
+	local fields = saved and saved.fields or {}
+	for key in pairs(fields) do
+		if s.fields[key] == nil then sql("DELETE FROM `player_metadata` WHERE `player` = ? AND `metadata` = ?", name, key) end
+	end
+	for key, value in pairs(s.fields) do
+		if fields[key] ~= value then sql("INSERT OR REPLACE INTO `player_metadata` (`player`, `metadata`, `value`) VALUES (?, ?, ?)", name, key, value) end
+		now.fields[key] = value
+	end
+	return now
+end
+-- All of them or none. Only then do they count as saved.
+local function save_all(list)
+	if #list == 0 then return end
+	local wrote = {}
+	local ok, problem = pcall(E.sql_together, "players", function() for i, s in ipairs(list) do wrote[i] = save_player(s) end end)
+	for i, s in ipairs(list) do
+		s.on_disk = ok and wrote[i] or nil
+		if ok then s.dirty = false end
+	end
+	if not ok then error(problem, 0) end
 end
 function E.save_players()
-	local any = false
-	for _, ref in pairs(by_name) do any = any or E.object_state(ref).dirty end
-	if not any then return end
-	E.sql_together("players", function()
-		for _, ref in pairs(by_name) do
-			local s = E.object_state(ref)
-			if s.dirty then save_player(s) end
-		end
-	end)
+	local list = {}
+	for _, ref in pairs(by_name) do
+		local s = E.object_state(ref)
+		if s.dirty then list[#list + 1] = s end
+	end
+	save_all(list)
 end
 function core.remove_player(name)
 	name = text(name, 1)
@@ -236,7 +275,7 @@ function E.leave_player(c)
 	E.unwatch(c)
 	if not s then return end
 	E.mark_object(s, true)
-	E.sql_together("players", function() save_player(s) end)
+	save_all({ s })
 	E.forget_object(s)
 end
 

@@ -49,7 +49,11 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   the system dropped 800 of them a second with 80 players
 - [x] A block keeps the form in which clients get it until something changes. With 80 players, 92% of the blocks that were
   packed had been packed before without any change since
-- [ ] Many players: about 3 times less processor time than Luanti. Three quarters of it is the server's own thread now
+- [x] Players are saved by what changed about them. Writing all slots of 80 players stopped the server for 0.2 s every five
+  seconds. `./dev meet` compares the tables with those that Luanti wrote after the same play
+- [x] Lua's calls no longer copy the whole world structure (5.8 KB) in and out of its box
+- [ ] Many players: about 3.6 times less processor time than Luanti. Nearly three quarters of it is the server's own thread,
+  and 40% of that is the search for visible blocks
 - [x] Deployment (`tools/deploy`): systemd services that start again after a crash or a hang, access to their own files
   only, backups while the server runs, restoring, updating and going back. `./dev service` tries it all
 - [ ] Generator with many threads: only 4 times faster than Luanti with 14 threads. It needs less memory traffic

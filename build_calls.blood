@@ -9,15 +9,16 @@ pub fn bl_stamp(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, m
     if ids.len() != area.len() || light.len() != ids.len() || param2.len() != ids.len() || turn < 0 || turn > 3 { return }
     if sx < 0 || sy < 0 || sz < 0 || kinds.len() != sx.to_u64() * sy.to_u64() * sz.to_u64() || chance.len() != kinds.len() || facing.len() != kinds.len() || layers.len() != sy.to_u64() { return }
     let s = Schematic { nx: sx, ny: sy, nz: sz, ids: kinds.to_vec(), chance: chance.to_vec(), param2: facing.to_vec(), layers: layers.to_vec() }
-    let w = std.hot.box_take<Live>(world)
-    s.stamp(w.world.nodes, area, mut ids, mut light, mut param2, Pos.at(px, py, pz), turn, force != 0, mut w.luck)
-    std.hot.box_put<Live>(world, move w)
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
+        s.stamp(w.world.nodes, area, mut ids, mut light, mut param2, Pos.at(px, py, pz), turn, force != 0, mut w.luck)
+        true
+    })
 }
 
 /// A number from 0 to `below - 1` from the generator that also rolls the odds in schematics.
 @c_fn("bl_roll")
 pub fn bl_roll(world: u64, below: u32) -> u32 {
-    provide { std.Unsafe } { std.hot.try_with_box_mut<Live, u32>(world, |mut w: Live| -> u32 { w.luck.below(below) }) ?? 0 }
+    provide { std.Unsafe } { with_live<u32>(world, |mut w: Live| -> u32 { w.luck.below(below) }) ?? 0 }
 }
 
 /// Grows a tree in a box of nodes. `def` describes it as JSON. Returns 1, 0 when its rules have a wrong bracket, or -1 when
@@ -27,9 +28,9 @@ pub fn bl_grow_tree(world: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i3
     let area = Box3 { min: Pos.at(x, y, z), nx, ny, nz }
     if ids.len() != area.len() || light.len() != ids.len() || param2.len() != ids.len() { return -1 }
     let .Ok(value) = try std.json.Value.parse(std.text.from_utf8_lossy(def)) else { return -1 }
-    let w = std.hot.box_take<Live>(world)
-    let ok = Tree.read(w.world.nodes, Value.from_json(value)).grow(area, mut ids, mut light, mut param2, Pos.at(px, py, pz))
-    std.hot.box_put<Live>(world, move w)
+    let held = std.hot.box_take<Held>(world)
+    let ok = Tree.read(held.w[0].world.nodes, Value.from_json(value)).grow(area, mut ids, mut light, mut param2, Pos.at(px, py, pz))
+    std.hot.box_put<Held>(world, move held)
     if ok { 1 } else { 0 }
 }
 
@@ -41,15 +42,15 @@ pub fn bl_strew(world: u64, what: i32, x: i32, y: i32, z: i32, nx: i32, ny: i32,
     let lo = Pos.at(x1, y1, z1)
     let hi = Pos.at(x2, y2, z2)
     if ids.len() != area.len() || light.len() != ids.len() || param2.len() != ids.len() || !area.holds(lo) || !area.holds(hi) || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { return 0 }
-    let w = std.hot.box_take<Live>(world)
     let vol = Volume { min: area.min, nx, ny, nz, ids: ids.to_vec(), light: light.to_vec(), param2: param2.to_vec(), mark: Vec.filled(ids.len(), 0) }
-    let seed = chunk_number(lo, w.world.seed)
-    let done = what != 2 || w.makers[0].lo == lo && w.makers[0].hi == hi
-    if done { w.makers[0].strew(w.world, mut vol, what, seed, lo, hi) }
+    let done = with_live<bool>(world, |mut w: Live| -> bool {
+        if what == 2 && (w.makers[0].lo != lo || w.makers[0].hi != hi) { return false }
+        w.makers[0].strew(w.world, mut vol, what, chunk_number(lo, w.world.seed), lo, hi)
+        true
+    }) ?? false
     std.slice.copy_from(mut ids, vol.ids)
     std.slice.copy_from(mut light, vol.light)
     std.slice.copy_from(mut param2, vol.param2)
-    std.hot.box_put<Live>(world, move w)
     if done { 1 } else { 0 }
 }
 
@@ -61,21 +62,21 @@ priv fn chunk_number(p: Pos, seed: i32) -> u32 { (seed + p.z * 38_134_234 + p.y 
 @c_fn("bl_climate")
 pub fn bl_climate(world: u64, x: i32, y: i32, z: i32, mut out: [f32]) -> i32 {
     if out.len() < 2 { return 0 }
-    let w = std.hot.box_take<Live>(world)
-    let v: view V7 = w.world.v7
+    let held = std.hot.box_take<Held>(world)
+    let v: view V7 = held.w[0].world.v7
     let fx = x.to_f32()
     let fz = z.to_f32()
-    let heat = v.heat.at2(fx, fz, w.world.seed) + v.heat_blend.at2(fx, fz, w.world.seed)
-    let humidity = v.humidity.at2(fx, fz, w.world.seed) + v.humidity_blend.at2(fx, fz, w.world.seed)
+    let heat = v.heat.at2(fx, fz, held.w[0].world.seed) + v.heat_blend.at2(fx, fz, held.w[0].world.seed)
+    let humidity = v.humidity.at2(fx, fz, held.w[0].world.seed) + v.humidity_blend.at2(fx, fz, held.w[0].world.seed)
     out[0] = heat
     out[1] = humidity
-    let biome = w.world.biomes.at(heat, humidity, Pos.at(x, y, z))
-    std.hot.box_put<Live>(world, move w)
+    let biome = held.w[0].world.biomes.at(heat, humidity, Pos.at(x, y, z))
+    std.hot.box_put<Held>(world, move held)
     biome.to_i32()
 }
 
 /// How high players could start in a column, or 31007 where they should not.
 @c_fn("bl_spawn_level")
 pub fn bl_spawn_level(world: u64, x: i32, z: i32) -> i32 {
-    provide { std.Unsafe } { std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 { w.world.v7.spawn_level(w.world.seed, x, z) }) ?? 31007 }
+    provide { std.Unsafe } { with_live<i32>(world, |mut w: Live| -> i32 { w.world.v7.spawn_level(w.world.seed, x, z) }) ?? 31007 }
 }
