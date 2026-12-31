@@ -9,12 +9,16 @@ pub linear struct MapFile {
     priv db: bsqlite.Database
     priv read: bsqlite.Statement
     priv write: bsqlite.Statement
+    priv change: bsqlite.Statement
     priv path: str
 }
 
 priv const SCHEMA: str = "CREATE TABLE IF NOT EXISTS `blocks` (`x` INTEGER,`y` INTEGER,`z` INTEGER,`data` BLOB NOT NULL,PRIMARY KEY (`x`, `z`, `y`));"
 priv const READ: str = "SELECT `data` FROM `blocks` WHERE `x` = ? AND `y` = ? AND `z` = ? LIMIT 1"
 priv const WRITE: str = "REPLACE INTO `blocks` (`x`, `y`, `z`, `data`) VALUES (?, ?, ?, ?)"
+
+/// Takes 12 us where replacing takes 21, because the block keeps its number and its entry in the index.
+priv const CHANGE: str = "UPDATE `blocks` SET `data` = ?4 WHERE `x` = ?1 AND `z` = ?3 AND `y` = ?2"
 
 priv fn trouble(path: str, doing: str, e: bsqlite.Error) -> BadWorld { BadWorld { why: "${path}: ${doing}: ${e}" } }
 
@@ -35,13 +39,20 @@ pub fn MapFile.open(dir: str) -> MapFile needs { std.sys.Fs } fails { BadWorld }
         bsqlite.Database.close(move db)
         fail trouble(path, "cannot write to the table", e)
     } }
-    MapFile { db, read, write, path }
+    let change = try { db.prepare(CHANGE)? } catch { e => {
+        retire(move read, mut db)
+        retire(move write, mut db)
+        bsqlite.Database.close(move db)
+        fail trouble(path, "cannot change the table", e)
+    } }
+    MapFile { db, read, write, change, path }
 }
 
 pub fn MapFile.close(move m: MapFile) needs { std.sys.Fs } {
-    let MapFile { db, read, write, path: _ } = move m
+    let MapFile { db, read, write, change, path: _ } = move m
     retire(move read, mut db)
     retire(move write, mut db)
+    retire(move change, mut db)
     bsqlite.Database.close(move db)
 }
 
@@ -84,14 +95,24 @@ pub fn MapFile.rest(mut m: MapFile) needs { std.sys.Fs } fails { BadWorld } {
     if m.db.is_in_transaction() { try { let _ = m.db.exec("COMMIT")? } catch { e => fail trouble(m.path, "cannot finish reading", e) } }
 }
 
+/// A block as it is stored. `known` when there probably is an older one on disk.
+pub struct Stored { pub at: Pos, pub data: Vec<u8>, pub known: bool = false }
+
 /// Saves blocks in one transaction: after a crash either all of them are there or none.
-pub fn MapFile.save(mut m: MapFile, blocks: [(Pos, Vec<u8>)]) needs { std.sys.Fs } fails { BadWorld } {
+pub fn MapFile.save(mut m: MapFile, blocks: [Stored]) needs { std.sys.Fs } fails { BadWorld } {
     m.rest()?
     try {
         let _ = m.db.exec("BEGIN IMMEDIATE")?
-        for (p, data) in blocks {
-            bind_pos(mut m.write, p)?
-            m.write.bind(4, bsqlite.OwnedVal.blob(data))?
+        for b in blocks {
+            if b.known {
+                bind_pos(mut m.change, b.at)?
+                m.change.bind(4, bsqlite.OwnedVal.blob(b.data))?
+                let _ = m.change.step(mut m.db)?
+                m.change.reset(mut m.db)?
+                if m.db.changes() == 1 { continue }
+            }
+            bind_pos(mut m.write, b.at)?
+            m.write.bind(4, bsqlite.OwnedVal.blob(b.data))?
             let _ = m.write.step(mut m.db)?
             m.write.reset(mut m.db)?
         }

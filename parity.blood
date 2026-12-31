@@ -93,14 +93,14 @@ pub fn resave(dir: str, mut nodes: Nodes) -> Resaved needs { std.sys.Clock, std.
     let file = MapFile.open(dir)?
     defer MapFile.close(move file)
     let p = Packer.new()
-    let done: Vec<(Pos, Vec<u8>)> = []
+    let done: Vec<Stored> = []
     for at in file.list()? {
         let t0 = std.sys.Clock.now()
         let .Some(data) = file.load(at)? else { fail BadWorld { why: "${dir}: a listed block is missing" } }
         let t1 = std.sys.Clock.now()
         let b = try { p.unpack_all(data, mut nodes)? } catch { _ => fail BadWorld { why: "${dir}: block (${at.x},${at.y},${at.z}) cannot be read" } }
         let t2 = std.sys.Clock.now()
-        done.push((at, p.pack(b, nodes)))
+        done.push(Stored { at, data: p.pack(b, nodes.names), known: true })
         r.pack += std.sys.Clock.now() - t2
         r.load += t1 - t0
         r.unpack += t2 - t1

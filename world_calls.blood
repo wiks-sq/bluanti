@@ -338,10 +338,32 @@ priv fn push_packed(mut out: Vec<u8>, text: [u8]) {
     out.push_bytes(text)
 }
 
-/// Writes changed blocks to disk. Returns 0 when that failed; the server stops then.
+/// Lets go of blocks that nobody has needed for `patience` seconds. Returns their number and answers with their places.
+@c_fn("bl_unload")
+pub fn bl_unload(world: u64, passed: f64, patience: f64) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let gone = match try w.unload(passed, patience) {
+                .Ok(places) => places
+                .Err(BadWorld { why }) => {
+                    w.trouble = .Some(why)
+                    return 0
+                }
+            }
+            if gone.is_empty() { return 0 }
+            let out: Vec<u8> = []
+            for p in gone { push_place(mut out, p) }
+            w.show()
+            let _ = w.answer(out)
+            gone.len().to_i64()
+        }) ?? 0
+    }
+}
+
+/// Writes changed blocks to disk, with `all` right now. Returns 0 when that failed; the server stops then.
 @c_fn("bl_save")
 pub fn bl_save(world: u64, all: i32) -> i32 {
-    provide { std.Unsafe, std.sys.SystemFs, std.tasks.PoolTasks } {
+    provide { std.Unsafe, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
         std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
             let done = try w.save(all != 0)
             if done is .Err(BadWorld { why }) {

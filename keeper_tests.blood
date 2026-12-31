@@ -1,0 +1,85 @@
+/// Saving on another thread, and letting go of blocks.
+namespace bluanti
+
+/// A block whose nodes and text tell where it belongs and how often it was changed.
+priv fn marked_block(p: Pos, round: u32) -> Block {
+    let b = Block.blank()
+    for i in 0..BLOCK { b.ids[i] = if (i + p.x.to_i64().cast_unsigned() + round.to_u64()) % 3 == 0 { 200 } else { AIR } }
+    b.param2[0] = round.to_u8()
+    b.generated = true
+    b.meta.push(NodeMeta { at: 5, vars: [MetaVar { name: [97], value: std.bytes.of_str("${p.x},${p.y},${p.z}"), hidden: false }], inventory: std.bytes.of_str("EndInventory\n") })
+    b
+}
+
+priv fn stored_world(dir: str) -> Live needs { std.sys.Fs } fails { BadWorld } {
+    let world = Registry.new().finish(1, V7 {})
+    world.nodes.define("air", AIR, 0, 0, .None)
+    world.nodes.define("ignore", IGNORE, 0, 0, .None)
+    world.nodes.define("t:stone", 200, WALKABLE | GROUND, 0, .None)
+    Live.open(dir, move world, Pos.at(5, 5, 5), 31007)?
+}
+
+/// Whether the block is as [[marked_block]] made it. Its light does not count, because loading may correct it.
+priv fn is_marked(mut w: Live, p: Pos, round: u32) -> bool needs { std.sys.Fs } {
+    let slot = w.fetch(p)
+    if slot == NOWHERE { return false }
+    let b: view Block = w.map.blocks[slot.to_u64()]
+    let want = marked_block(p, round)
+    b.ids == want.ids && b.param2 == want.param2 && b.meta.len() == 1 && b.meta[0].vars[0].value == want.meta[0].vars[0].value
+}
+
+test "blocks that leave memory are on disk as they were last" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+        let dir: str = std.os.temp_dir("/tmp", "bluanti_keeper")?
+        let w = stored_world(dir)?
+        // More than the thread gets at once.
+        let places: Vec<Pos> = []
+        for x in 0..20i32 { for y in -8..8i32 { for z in 0..16i32 { places.push(Pos.at(x, y, z)) } } }
+        for p in places { let _ = w.map.insert(p, marked_block(p, 0)) }
+        w.save(false)?
+        assert w.saving.handed == 2 && !w.saving.round.is_empty()
+        // Changes while the first state is still being written.
+        for i in 0..places.len() { if i % 3 == 0 {
+            let s = w.map.find(places[i]).to_u64()
+            w.map.blocks[s] = marked_block(places[i], 1)
+        } }
+        // Nothing may leave before its last state is on disk.
+        let gone = w.unload(100.0, 29.0)?
+        for i in 0..places.len() { if gone.contains(places[i]) { assert is_marked(mut w, places[i], if i % 3 == 0 { 1 } else { 0 }) } }
+        w.save(true)?
+        assert w.saving.handed == w.saving.kept && w.saving.round.is_empty() && !w.saving.away
+        let left = w.map.count
+        let more = w.unload(100.0, 29.0)?
+        assert more.len() == left && w.map.count == 0
+        for i in 0..places.len() { assert is_marked(mut w, places[i], if i % 3 == 0 { 1 } else { 0 }) }
+        assert w.map.count == places.len() && w.trouble is .None
+        // A block that is deleted while it is being saved stays away.
+        let s = w.map.find(places[7]).to_u64()
+        w.map.blocks[s].dirty = true
+        w.save(false)?
+        assert w.delete(places[7]) && w.fetch(places[7]) == NOWHERE
+        Live.close(move w)
+        let again = stored_world(dir)?
+        assert again.saved().len() == places.len() - 1
+        assert is_marked(mut again, places[8], 0) && again.fetch(places[7]) == NOWHERE
+        Live.close(move again)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a block that somebody needs stays in memory" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+        let dir: str = std.os.temp_dir("/tmp", "bluanti_unload")?
+        let w = stored_world(dir)?
+        for x in 0..4i32 { let _ = w.map.insert(Pos.at(3 * x, 0, 0), marked_block(Pos.at(3 * x, 0, 0), 0)) }
+        w.save(true)?
+        w.map.blocks[w.map.find(Pos.at(3, 0, 0)).to_u64()].used = 90.0
+        w.map.blocks[w.map.find(Pos.at(6, 0, 0)).to_u64()].dirty = true
+        w.map.blocks[w.map.find(Pos.at(9, 0, 0)).to_u64()].stale = true
+        assert w.unload(100.0, 29.0)? == [Pos.at(0, 0, 0)]
+        // Blocks where only the time changed are saved before they go.
+        assert w.map.blocks[w.map.find(Pos.at(9, 0, 0)).to_u64()].dirty
+        Live.close(move w)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

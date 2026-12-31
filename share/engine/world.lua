@@ -800,6 +800,16 @@ local function blocks(which)
 	for i = 0, n - 1 do out[i + 1] = E.push_vector(list[i].x, list[i].y, list[i].z) end
 	return out
 end
+-- Blocks that nobody has needed for a while leave memory once they are saved.
+local patience
+function E.unload_blocks(dtime)
+	patience = patience or math.max(tonumber(core.settings:get("server_unload_unused_data_timeout")) or 29, 0)
+	E.flush_metadata()
+	local n = tonumber(E.bl_unload(world, dtime, patience))
+	if n == 0 then return end
+	local list = ffi.cast(triples, E.mail.p)
+	for i = 0, n - 1 do E.forget_block(list[i].x, list[i].y, list[i].z) end
+end
 function core.get_loaded_blocks() return blocks(0) end
 function core.get_loadable_blocks() return blocks(1) end
 

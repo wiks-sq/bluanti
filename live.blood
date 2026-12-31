@@ -7,11 +7,13 @@ pub struct Wanted { pub at: Pos, pub ticket: i32 }
 
 pub struct Live {
     pub map: WorldMap
-    /// The open [[MapFile]], which has to be closed and so cannot be a part of this struct.
-    priv file: u64 = 0
+    /// The open [[MapFile]], which has to be closed and so cannot be a part of this struct. The [[Keeper]] borrows it.
+    pub file: u64 = 0
+    /// Writing to it, see `keeper.blood`.
+    pub saving: Saving = Saving {}
     /// Places that are known to have no block on disk, because asking for each one takes longer than anything else about
     /// a chunk that nobody has been to.
-    priv blanks: Blanks
+    pub blanks: Blanks
     pub packer: Packer
     /// The clients that look at this world.
     pub audience: Audience = Audience {}
@@ -64,7 +66,7 @@ pub struct Live {
 pub const WORLD_END: i32 = 31007
 
 pub fn Live.open(dir: str, move world: World, chunk: Pos, limit: i32) -> Live needs { std.sys.Fs } fails { BadWorld } {
-    let file = match std.hot.try_box_new<MapFile>(MapFile.open(dir)?) {
+    let file = match std.hot.try_box_new_shared<MapFile>(MapFile.open(dir)?) {
         .Ok(handle) => handle
         .Err(file) => {
             MapFile.close(move file)
@@ -85,6 +87,7 @@ pub fn Live.sketch(move world: World, chunk: Pos, limit: i32) -> Live {
 
 pub fn Live.close(move w: Live) needs { std.sys.Fs } {
     w.dismiss_crew()
+    w.dismiss_keeper()
     if w.file != 0 { MapFile.close(std.hot.box_into_inner<MapFile>(w.file)) }
 }
 
@@ -101,6 +104,7 @@ pub fn Live.fetch(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
 @cold
 fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     if w.file == 0 || w.blanks.has(p) { return NOWHERE }
+    w.call_back()
     let file = std.hot.box_take<MapFile>(w.file)
     let found = try file.load(p)
     std.hot.box_put<MapFile>(w.file, move file)
@@ -123,10 +127,14 @@ fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     w.day.joined(mut w.map, w.world.nodes, slot)
     w.note_changes(true)
     for q in w.map.scan_flow(w.world.nodes, w.flow.rules, p) { w.wet(q) }
+    w.map.blocks[slot.to_u64()].stored = true
     // It is as new as its copy on disk.
     w.map.blocks[slot.to_u64()].dirty = false
     slot
 }
+
+/// Whether nobody can tell at the moment if there is a block at `p`, because the file is being written.
+pub fn Live.unsure(w: Live, p: Pos) -> bool { w.saving.away && w.map.find(p) == NOWHERE && !w.blanks.has(p) }
 
 /// Like [[Live.fetch]], but makes an empty block where there is none.
 pub fn Live.fetch_or_make(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
@@ -280,62 +288,20 @@ pub fn Live.copy_in(mut w: Live, area: Box3, ids: [u16], mut light: [u8], param2
     }
 }
 
-/// Unlocks the file of the map. Something calls this after every step.
+/// Unlocks the file of the map, or lets it be written. Something calls this after every step.
 pub fn Live.rest(mut w: Live) needs { std.sys.Fs } {
     if w.file == 0 { return }
+    w.tend_keeper()
+    if w.saving.away { return }
     let file = std.hot.box_take<MapFile>(w.file)
     if (try file.rest()) is .Err(BadWorld { why }) { w.trouble = .Some(why.clone()) }
     std.hot.box_put<MapFile>(w.file, move file)
 }
 
-/// Saves every changed block, and with `all` also those where only the time changed.
-pub fn Live.save(mut w: Live, all: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { BadWorld } {
-    if w.file == 0 { return }
-    let slots = w.map.all()
-    slots.retain { slot => w.map.blocks[slot.to_u64()].dirty || all && w.map.blocks[slot.to_u64()].stale }
-    if slots.is_empty() { return }
-    let out = w.pack_all(slots)
-    for (p, _) in out { w.blanks.remove(p) }
-    let file = std.hot.box_take<MapFile>(w.file)
-    let saved = try file.save(out)
-    std.hot.box_put<MapFile>(w.file, move file)
-    match saved {
-        .Ok(_) => for slot in slots {
-            let s = slot.to_u64()
-            w.map.blocks[s].dirty = false
-            w.map.blocks[s].stale = false
-            w.map.blocks[s].saved_stamp = w.map.blocks[s].stamp
-        }
-        .Err(problem) => fail problem
-    }
-}
-
-/// The blocks in `slots` as they go to disk, packed by all processors at once when there are many.
-priv fn Live.pack_all(mut w: Live, slots: [u32]) -> Vec<(Pos, Vec<u8>)> needs { std.tasks.Tasks } {
-    let out: Vec<(Pos, Vec<u8>)> = []
-    if slots.len() <= 2 * PORTION {
-        for slot in slots { out.push((w.map.places[slot.to_u64()], w.packer.pack(w.map.blocks[slot.to_u64()], w.world.nodes))) }
-        return out
-    }
-    let portions: Vec<u64> = []
-    for i in 0..(slots.len() + PORTION - 1) / PORTION { portions.push(i * PORTION) }
-    let map: view WorldMap = w.map
-    let nodes: view Nodes = w.world.nodes
-    let packed = std.tasks.par_map_dynamic(portions, 1, { from =>
-        let p = Packer.new()
-        let part: Vec<(Pos, Vec<u8>)> = []
-        for i in from..std.num.min(from + PORTION, slots.len()) { part.push((map.places[slots[i].to_u64()], p.pack(map.blocks[slots[i].to_u64()], nodes))) }
-        part
-    })
-    std.Vec.drain_with(packed, { move part => out.append_move(part) })
-    out
-}
-/// How many blocks a thread packs in one go.
-priv const PORTION: u64 = 64
-
 /// Where the blocks on disk are.
 pub fn Live.saved(mut w: Live) -> Vec<Pos> needs { std.sys.Fs } {
     if w.file == 0 { return [] }
+    w.finish_saving()
     let file = std.hot.box_take<MapFile>(w.file)
     let list = try file.list()
     std.hot.box_put<MapFile>(w.file, move file)
@@ -351,6 +317,7 @@ pub fn Live.saved(mut w: Live) -> Vec<Pos> needs { std.sys.Fs } {
 /// Removes a block from memory and from disk.
 pub fn Live.delete(mut w: Live, p: Pos) -> bool needs { std.sys.Fs } {
     if w.file == 0 { return false }
+    w.finish_saving()
     let file = std.hot.box_take<MapFile>(w.file)
     let done = try file.delete(p)
     std.hot.box_put<MapFile>(w.file, move file)

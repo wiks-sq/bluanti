@@ -23,8 +23,10 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] The real Luanti runs on worlds bluanti saved: blocks, players, accounts, mod storage, times. Second half of
   `./dev wire` and `./dev play`
 - [ ] Time loading and saving on both sides
-- [ ] Save in the background. Packing uses all cores, but writing to `map.sqlite` still stops the server: 17 us per block
-- [ ] Unload blocks nobody needs
+- [x] Save in the background (`keeper.blood`): the server only copies changed blocks, 2 us each, and a thread packs and
+  writes them, 2000 in a transaction. While it has the file, requests that need it wait. With 1600 chunks generated in a
+  row the longest step went from 3.4 s to 0.16 s
+- [x] Unload blocks nobody needs, and give the memory back to the system
 - [x] Network: reliable UDP, login (SRP), definitions, media, block sending. A test client logs in, gets the world and
   chats
 - [x] Network: a client that joins, chats and looks around gets the same messages from Luanti and from here, blocks

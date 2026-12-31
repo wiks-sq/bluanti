@@ -57,6 +57,11 @@ chunks that touch, and the result is checked to be exactly what one thread makes
 | 4 threads each | 23.3 ms | 4.6 ms | 5.1× |
 | 14 threads each | 15.9 ms | 4.6 ms | 3.4× |
 
+Generating 1600 chunks with 14 threads each, long enough that both also have to save, took bluanti 6.0 ms per chunk and
+Luanti 19.7 ms. The longest that players would have had to wait was 0.16 s in bluanti and 1.7 to 1.9 s in Luanti. A
+thread writes the world to disk while the server goes on, and blocks that nobody needs leave memory as in Luanti, or
+earlier when there are more than 65,000.
+
 With many threads bluanti is limited by the speed of the memory, and still far from ten times Luanti. Repeat this with
 `./dev explore`. Luanti runs in Docker on the same computer.
 

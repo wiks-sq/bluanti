@@ -54,8 +54,35 @@ pub struct Block {
     priv counted: Option<u32> = .None
     /// A bit for each node that is queued because of a liquid. Empty as long as none was.
     pub wet: Vec<u64> = []
-    /// Seconds for which nobody needed the block.
-    pub idle: f32 = 0.0
+    /// When somebody last needed the block, by [[WorldMap.now]].
+    pub used: f64 = 0.0
+    /// Whether it is on disk or will be once its batch is written.
+    pub stored: bool = false
+    /// The batch in which it was last given to the [[Keeper]].
+    pub batch: u32 = 0
+}
+
+/// Makes `to` a copy of what has to be saved of a block, in the memory it has already.
+pub fn Block.snapshot(b: Block, mut to: Block) {
+    if to.ids.len() == BLOCK {
+        std.slice.copy_from(mut to.ids[..], b.ids)
+        std.slice.copy_from(mut to.light[..], b.light)
+        std.slice.copy_from(mut to.param2[..], b.param2)
+    } else {
+        to.ids = b.ids.clone()
+        to.light = b.light.clone()
+        to.param2 = b.param2.clone()
+    }
+    to.meta = b.meta.clone()
+    to.timers = b.timers.clone()
+    to.clock = b.clock
+    to.sleepers = b.sleepers.clone()
+    to.awake = b.awake.clone()
+    to.generated = b.generated
+    to.underground = b.underground
+    to.light_done = b.light_done
+    to.stamp = b.stamp
+    to.stored = b.stored
 }
 
 pub fn Block.blank() -> Block { Block { ids: Vec.filled(BLOCK, IGNORE), light: Vec.filled(BLOCK, 0), param2: Vec.filled(BLOCK, 0) } }
@@ -215,7 +242,7 @@ priv fn hash_map_order(n: u64) -> Vec<u16> {
 /// Writes the uncompressed block to `p.raw`. `names` turns ids into names for the disk; without it the block is
 /// written for the network, with global ids and without hidden text.
 @overflow(wrap)
-pub fn Packer.flatten(mut p: Packer, b: Block, names: Option<view Nodes>) {
+pub fn Packer.flatten(mut p: Packer, b: Block, names: Option<view Vec<str>>) {
     let out = std.mem.take(mut p.raw)
     out.clear()
     let flags: u8 = 0
@@ -225,14 +252,14 @@ pub fn Packer.flatten(mut p: Packer, b: Block, names: Option<view Nodes>) {
     out.push_byte(flags)
     out.push_u16_be(b.light_done)
     let disk = names is .Some(_)
-    if names is .Some(nodes) {
+    if names is .Some(known) {
         out.push_u32_be(b.stamp)
         p.number(b.ids)
         out.push_byte(0)
         out.push_u16_be(p.used.len().to_u16())
         for i in hash_map_order(p.used.len()) {
             out.push_u16_be(i)
-            put_short(mut out, std.bytes.of_str(nodes.names[p.used[i.to_u64()].to_u64()]))
+            put_short(mut out, std.bytes.of_str(known[p.used[i.to_u64()].to_u64()]))
         }
     }
     out.push_byte(2)
@@ -300,7 +327,7 @@ pub fn put_meta_body(mut out: Vec<u8>, m: NodeMeta, disk: bool) {
 }
 
 /// The block as stored in `map.sqlite`.
-pub fn Packer.pack(mut p: Packer, b: Block, names: view Nodes) -> Vec<u8> {
+pub fn Packer.pack(mut p: Packer, b: Block, names: view Vec<str>) -> Vec<u8> {
     p.flatten(b, .Some(names))
     let out: Vec<u8> = [FORMAT]
     p.press(mut out)

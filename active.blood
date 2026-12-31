@@ -128,6 +128,7 @@ pub fn Live.wake_next(mut w: Live, now: u32, cleared: u32) -> Option<Woken> {
         let known = stamp != 0xffff_ffff
         if known && stamp < cleared { w.map.blocks[s].sleepers.clear() }
         w.map.blocks[s].stamp = now
+        w.map.blocks[s].used = w.map.now
         return .Some(Woken { at: p, stamp, away: if known && now > stamp { now - stamp } else { 0 }, sleepers: w.take_sleepers(s), kinds: w.stirred(s, stamp) })
     }
     .None
@@ -177,6 +178,7 @@ pub fn Live.next_timers(mut w: Live, now: u32, seconds: f32) -> Vec<Rung> {
         if slot == NOWHERE { continue }
         let s = slot.to_u64()
         w.map.blocks[s].stamp = now
+        w.map.blocks[s].used = w.map.now
         if w.map.blocks[s].saved_stamp == 0xffff_ffff || now > w.map.blocks[s].saved_stamp + RESAVE { w.map.blocks[s].stale = true }
         w.map.blocks[s].run_clock(p, seconds, mut out)
     }

@@ -16,6 +16,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `nodes.blood`, `value.blood`, `register.blood` | Node table, loose game data, and turning one into the other |
 | `volume.blood`, `map.blood` | The box of nodes being generated, and the blocks in memory |
 | `live.blood`, `world_calls.blood` | The running world: loading, generating, changing and saving blocks; the functions Lua calls on it |
+| `keeper.blood` | The thread that saves blocks, and letting go of blocks nobody needs |
 | `crew.blood` | Threads that generate chunks, and which chunk is next |
 | `jobs.blood` | Lua states on other threads: async jobs, scripts of the generator, values they share |
 | `relight.blood` | Light after changes, ported from `voxelalgorithms.cpp` |

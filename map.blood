@@ -21,6 +21,8 @@ pub struct WorldMap {
     pub count: u64
     /// Changes whenever a block enters or leaves memory.
     pub version: u32
+    /// Seconds for which the world has been running.
+    pub now: f64 = 0.0
     /// Slots filled since [[show]] last told Lua about them.
     pub fresh: Vec<u32>
 }
@@ -43,17 +45,36 @@ priv fn hash_of(p: Pos) -> u64 {
     (h ^ h >> 15).to_u64()
 }
 
-/// Remembers places without a block, as many as fit. It can forget one, but is never wrong about the others.
+/// Remembers places without a block, as many as fit. It can forget one, but is never wrong about the others. Places that
+/// share a group push out the one that was added first.
 pub struct Blanks { priv keys: Vec<u64> }
 
-pub fn Blanks.new() -> Blanks { Blanks { keys: Vec.filled(1 << 16, 0) } }
+priv const GROUP: u64 = 4
+priv const GROUPS: u64 = 1 << 18
+
+pub fn Blanks.new() -> Blanks { Blanks { keys: Vec.filled(GROUP * GROUPS, 0) } }
 @overflow(wrap)
-pub fn Blanks.has(b: Blanks, p: Pos) -> bool { b.keys[hash_of(p) & 0xffff] == key_of(p) }
+priv fn Blanks.group(p: Pos) -> u64 { (hash_of(p) & (GROUPS - 1)) * GROUP }
 @overflow(wrap)
-pub fn Blanks.add(mut b: Blanks, p: Pos) { b.keys[hash_of(p) & 0xffff] = key_of(p) }
+pub fn Blanks.has(b: Blanks, p: Pos) -> bool {
+    let (at, key) = (Blanks.group(p), key_of(p))
+    b.keys[at] == key || b.keys[at + 1] == key || b.keys[at + 2] == key || b.keys[at + 3] == key
+}
+@overflow(wrap)
+pub fn Blanks.add(mut b: Blanks, p: Pos) {
+    if b.has(p) { return }
+    let at = Blanks.group(p)
+    b.keys[at + 3] = b.keys[at + 2]
+    b.keys[at + 2] = b.keys[at + 1]
+    b.keys[at + 1] = b.keys[at]
+    b.keys[at] = key_of(p)
+}
 /// Says that there is a block now.
 @overflow(wrap)
-pub fn Blanks.remove(mut b: Blanks, p: Pos) { if b.has(p) { b.keys[hash_of(p) & 0xffff] = 0 } }
+pub fn Blanks.remove(mut b: Blanks, p: Pos) {
+    let (at, key) = (Blanks.group(p), key_of(p))
+    for i in at..at + GROUP { if b.keys[i] == key { b.keys[i] = 0 } }
+}
 
 /// The slot of the block at `p`, or [[NOWHERE]].
 @inline
@@ -98,6 +119,7 @@ pub fn WorldMap.insert(mut m: WorldMap, p: Pos, move b: Block) -> u32 {
         m.blocks[slot.to_u64()] = b
         m.places[slot.to_u64()] = p
     }
+    m.blocks[slot.to_u64()].used = m.now
     m.enter(p, slot)
     m.fresh.push(slot)
     for d in 0..6u64 {

@@ -447,7 +447,7 @@ priv fn Live.choose(mut w: Live, i: u64, dtime: f32, mut out: Vec<Choice>) {
             let distance: f32 = 0.0
             if sight.sees(p) is .Some(away) { distance = away } else if !(fast > 10.0 && path.sees(p) is .Some(_)) { continue }
             let slot = w.map.find(p)
-            if slot != NOWHERE { w.map.blocks[slot.to_u64()].idle = 0.0 }
+            if slot != NOWHERE { w.map.blocks[slot.to_u64()].used = w.map.now }
             if selected >= most {
                 full = true
                 break

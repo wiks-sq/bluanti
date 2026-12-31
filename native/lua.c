@@ -1,6 +1,7 @@
 /* The thin layer between Blood and LuaJIT: opening a Lua state, running files in it, handing over function addresses. */
 /* For sigaction. */
 #define _POSIX_C_SOURCE 200809L
+#include <malloc.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -29,6 +30,9 @@ void lu_watch_signals(void) {
 	sigaction(SIGTERM, &how, NULL);
 }
 int32_t lu_stop_signal(void) { return stop_signal; }
+
+/* The allocator keeps freed memory for later. This gives back what is not in use. */
+void lu_tidy(void) { malloc_trim(0); }
 
 /* Text on its way from Blood to Lua. Valid until the next call on the same thread. */
 static _Thread_local struct { const uint8_t *p; size_t n; } mail;

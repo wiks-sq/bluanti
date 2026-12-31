@@ -81,6 +81,7 @@ BL(int64_t, bl_made_custom, (uint64_t, const char *, size_t, const char *, size_
 BL(void, bl_note_decoration, (uint64_t, int32_t, int32_t))
 BL(int64_t, bl_made_chunk, (uint64_t))
 BL(int32_t, bl_save, (uint64_t, int32_t))
+BL(int64_t, bl_unload, (uint64_t, double, double))
 BL(int32_t, bl_made_columns, (uint64_t, int32_t, float *, size_t))
 
 /* Objects. Numbers are the ones Lua gave them; positions are in tenths of a node. */

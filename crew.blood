@@ -150,6 +150,23 @@ priv fn Live.reaches(w: Live, lo: Pos) -> bool {
     !beyond(Pos.at(lo.x - 1, lo.y - 1, lo.z - 1), w.limit / 16) && !beyond(lo.plus(w.chunk), w.limit / 16)
 }
 
+/// Reads the blocks in and around a chunk from disk, and learns where there are none.
+priv fn Live.scout(mut w: Live, lo: Pos) needs { std.sys.Fs } {
+    for x in lo.x - 1..=lo.x + w.chunk.x { for z in lo.z - 1..=lo.z + w.chunk.z { for y in lo.y - 1..=lo.y + w.chunk.y {
+        let slot = w.fetch(Pos.at(x, y, z))
+        if slot != NOWHERE { w.map.blocks[slot.to_u64()].used = w.map.now }
+    } } }
+}
+
+/// Whether the file is needed to get the blocks in and around a chunk, but is being written.
+priv fn Live.unsure_around(w: Live, lo: Pos) -> bool {
+    if !w.saving.away { return false }
+    for x in lo.x - 1..=lo.x + w.chunk.x { for z in lo.z - 1..=lo.z + w.chunk.z { for y in lo.y - 1..=lo.y + w.chunk.y {
+        if w.unsure(Pos.at(x, y, z)) { return true }
+    } } }
+    false
+}
+
 /// Gives a maker the blocks in and around its chunk. The thread puts them together, because that takes a while.
 @overflow(wrap)
 priv fn Live.hand_out(mut w: Live, mut m: Maker, lo: Pos) needs { std.sys.Fs } {
@@ -159,6 +176,8 @@ priv fn Live.hand_out(mut w: Live, mut m: Maker, lo: Pos) needs { std.sys.Fs } {
         let slot = w.fetch(Pos.at(x, y, z))
         m.cubes[i].there = slot != NOWHERE
         if slot != NOWHERE {
+            // It stays until the chunk is done.
+            w.map.blocks[slot.to_u64()].used = w.map.now
             let b: view Block = w.map.blocks[slot.to_u64()]
             if m.cubes[i].ids.len() == BLOCK {
                 std.slice.copy_from(mut m.cubes[i].ids[..], b.ids)
@@ -217,14 +236,26 @@ priv fn Live.at_hand(mut w: Live, p: Pos) -> Option<i32> needs { std.sys.Fs } {
 priv fn Live.look_ahead(mut w: Live, mut crew: Crew) needs { std.sys.Fs } {
     w.planned = std.num.max(w.planned, w.next_wanted)
     let left: u64 = 1024
+    let scouted: u64 = 0
     while crew.ahead.len() < VIEW * crew.busy.len() && w.planned < w.wanted.len() && left > 0 {
         let p = w.wanted[w.planned].at
+        if w.unsure(p) { break }
         let old = w.wanted[w.planned].ticket == FOR_VIEWERS && !w.audience.may_make(p)
+        let lo = w.chunk_of(p)
+        // Without the file nobody can tell what is around that chunk.
+        if !old && !crew.plans(lo) && w.unsure_around(lo) { break }
         w.planned += 1
         left -= 1
         if old { continue }
-        let lo = w.chunk_of(p)
-        if !crew.plans(lo) && w.at_hand(p) is .None { crew.ahead.push(lo) }
+        if !crew.plans(lo) && w.at_hand(p) is .None {
+            crew.ahead.push(lo)
+            // The file may be away when a thread is ready for the chunk.
+            if !w.in_order {
+                w.scout(lo)
+                scouted += 1
+                if scouted == SCOUTED { break }
+            }
+        }
     }
     let i: u64 = 0
     // The first chunk that has to wait. None that touch it may go before it, or it could wait forever.
@@ -243,6 +274,8 @@ priv fn Live.look_ahead(mut w: Live, mut crew: Crew) needs { std.sys.Fs } {
         }
     }
 }
+/// How many chunks to scout at a time. One takes about a millisecond.
+priv const SCOUTED: u64 = 8
 /// How many chunks for each thread to look at when choosing some that do not touch.
 priv const VIEW: u64 = 8
 
@@ -255,6 +288,10 @@ priv fn Live.set_to_work(mut w: Live, mut crew: Crew) needs { std.sys.Fs } {
         if !free { continue }
         let .Some(who) = crew.busy.find_index({ b => !b }) else { return }
         let maker = crew.spare.try_pop() ?? Maker.new(w.chunk.x * 16, w.chunk.y * 16, w.chunk.z * 16)
+        if w.unsure_around(lo) {
+            crew.spare.push(maker)
+            return
+        }
         maker.aim(node_in(lo, 0))
         w.hand_out(mut maker, lo)
         if w.trouble is .Some(_) { return }
@@ -315,6 +352,7 @@ pub fn Live.wait_for_crew(mut w: Live, ns: u64) {
 
 /// Looks after the next wanted block.
 pub fn Live.advance(mut w: Live) -> Progress needs { LuaGate, std.os.Libc, std.sys.Fs, std.sys.Threads } {
+    w.tend_keeper()
     if w.crew == 0 && w.wanted.is_empty() { return .Idle }
     if (try w.gather_crew()) is .Err(BadWorld { why }) {
         w.trouble = .Some(why.clone())
@@ -330,7 +368,11 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { std.s
     if crew.collect() is .Some(why) { w.trouble = .Some(why) }
     if w.trouble is .Some(_) { return .Idle }
     let next: Option<Wanted> = .None
-    if w.next_wanted < w.wanted.len() {
+    if w.next_wanted < w.wanted.len() && w.unsure(w.wanted[w.next_wanted].at) {
+        // Go on with the chunks that are planned. The first block may be in one of them.
+        let first = w.wanted[w.next_wanted]
+        if crew.plans(w.chunk_of(first.at)) { next = .Some(first) }
+    } else if w.next_wanted < w.wanted.len() {
         let first = w.wanted[w.next_wanted]
         let viewers = first.ticket == FOR_VIEWERS
         let there = w.at_hand(first.at)
