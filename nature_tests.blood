@@ -84,7 +84,7 @@ test "liquids that can flow in a loaded block are found in Luanti's order" {
             slow_column(m, nodes, rules, b, -1, i, mut want)
             slow_column(m, nodes, rules, b, 16, i, mut want)
         }
-        let got = m.scan_flow(nodes, rules, b)
+        let got = m.scan_flow(nodes, rules, m.find(b))
         assert got == want
         found += got.len()
     }

@@ -159,6 +159,14 @@ pub fn Block.count_kinds(mut b: Block) {
     }
 }
 
+/// Notes that light in the block has changed, and nothing else.
+@overflow(wrap)
+pub fn Block.relit(mut b: Block) {
+    let counted = b.counted == .Some(b.edition)
+    b.edition += 1
+    if counted { b.counted = .Some(b.edition) }
+}
+
 pub fn Block.set_timer(mut b: Block, at: u16, timeout: f64, elapsed: f64) {
     b.drop_timer(at)
     let due = b.clock + (timeout - elapsed)
@@ -217,16 +225,24 @@ pub struct Packer {
     pub raw: Vec<u8>
     priv zip: std.compress.zstd.CompressScratch
     priv unzip: std.compress.zstd.DecompressScratch
-    /// Number within the block of each global id, or 0xffff.
+    /// Number within the block of each global id, or 0xffff. Empty as long as nothing was packed for the disk.
     priv local: Vec<u16>
     priv used: Vec<u16>
+    /// What each number within the block that is being unpacked stands for: an id, and where it is among the block's kinds,
+    /// or [[NO_KIND]] as long as no node of it was seen.
+    priv meaning: Vec<u32>
+    /// The numbers in there that are not [[NO_MEANING]].
+    priv listed: Vec<u16>
     /// Names of nodes that no loaded game defines.
     pub unknown: Vec<str>
 }
 
 pub fn Packer.new() -> Packer {
-    Packer { raw: [], zip: std.compress.zstd.CompressScratch.new(), unzip: std.compress.zstd.DecompressScratch.new(), local: Vec.filled(65536, 0xffff), used: [], unknown: [] }
+    Packer { raw: [], zip: std.compress.zstd.CompressScratch.new(), unzip: std.compress.zstd.DecompressScratch.new(), local: [], used: [], meaning: Vec.filled(BLOCK, NO_MEANING), listed: [], unknown: [] }
 }
+
+priv const NO_MEANING: u32 = 0xffff_ffff
+priv const NO_KIND: u32 = 0xffff
 
 @inline(always)
 priv fn swapped(v: simd<u16, 16>) -> simd<u16, 16> {
@@ -246,6 +262,7 @@ pub fn Block.is_still_air(mut b: Block) -> bool {
 /// Numbers the kinds of node in order of appearance.
 @overflow(wrap)
 priv fn Packer.number(mut p: Packer, ids: [u16]) {
+    if p.local.is_empty() { p.local = Vec.filled(65536, 0xffff) }
     for id in p.used { p.local[id.to_u64()] = 0xffff }
     p.used.clear()
     let at: u64 = 0
@@ -450,26 +467,25 @@ pub fn Packer.unpack(mut p: Packer, data: [u8], nodes: Nodes) -> Block fails { B
     let missing = false
     let count = r.u16(raw).to_u64()
     if count > BLOCK { fail BadBlock.Truncated }
-    let ids: Vec<u16> = Vec.filled(BLOCK, 0xffff)
+    for n in p.listed { p.meaning[n.to_u64()] = NO_MEANING }
+    p.listed.clear()
     for _ in 0..count {
         let n = r.u16(raw).to_u64()
         let name = std.bytes.to_str(r.short(raw)) ?? ""
         if n >= BLOCK || r.failed { fail BadBlock.Truncated }
-        ids[n] = if name == "ignore" { IGNORE } else if nodes.ids.get_view(name) is .Some(id) { id } else {
+        let id = if name == "ignore" { IGNORE } else if nodes.ids.get_view(name) is .Some(id) { id } else {
             if !p.unknown.contains(name) { p.unknown.push(name) }
             missing = true
             IGNORE
         }
+        p.meaning[n] = NO_KIND << 16 | id.to_u32()
+        p.listed.push(n.to_u16())
     }
     if missing { fail BadBlock.UnknownNode }
     if r.u8(raw) != 2 || r.u8(raw) != 2 { fail BadBlock.Widths }
     let base = r.at
     if raw.len() < base + 4 * BLOCK { fail BadBlock.Truncated }
-    for i in 0..BLOCK {
-        let n = std.bytes.load_u16_be(raw, base + 2 * i).to_u64()
-        if n >= BLOCK || ids[n] == 0xffff { fail BadBlock.UnknownNode }
-        b.ids[i] = ids[n]
-    }
+    if !p.name_nodes(raw, base, mut b) { fail BadBlock.UnknownNode }
     std.slice.copy_from(mut b.light[0..BLOCK], raw[base + 2 * BLOCK..base + 3 * BLOCK])
     std.slice.copy_from(mut b.param2[0..BLOCK], raw[base + 3 * BLOCK..base + 4 * BLOCK])
     r.at = base + 4 * BLOCK
@@ -494,6 +510,46 @@ pub fn Packer.unpack(mut p: Packer, data: [u8], nodes: Nodes) -> Block fails { B
     b.dirty = false
     p.raw = move raw
     b
+}
+
+/// Turns the numbers of the nodes from `base` on into ids, and counts them on the way like [[Block.count_kinds]]. False
+/// when one stands for nothing.
+@overflow(wrap)
+priv fn Packer.name_nodes(mut p: Packer, raw: [u8], base: u64, mut b: Block) -> bool {
+    let (last, id, kind): (u16, u16, u64) = (0, 0, 0)
+    let row: u64 = 0
+    while row < BLOCK {
+        let numbers = swapped(std.simd.u16x16.load(raw, base + 2 * row))
+        // Most rows are like the node before them.
+        if row != 0 && (numbers == std.simd.u16x16.splat(last)).bitmask() == 0xffff {
+            std.simd.u16x16.store_slice(std.simd.u16x16.splat(id), mut b.ids, row)
+            b.kinds[kind].count += 16
+            row += 16
+            continue
+        }
+        let each = std.simd.u16x16.to_array(numbers)
+        for i in 0..16u64 {
+            let n = each[i]
+            if n != last || row + i == 0 {
+                if n.to_u64() >= BLOCK || p.meaning[n.to_u64()] == NO_MEANING { return false }
+                let m = p.meaning[n.to_u64()]
+                last = n
+                id = (m & 0xffff).to_u16()
+                if m >> 16 == NO_KIND {
+                    // Two names can stand for the same node.
+                    kind = 0
+                    while kind < b.kinds.len() && b.kinds[kind].id != id { kind += 1 }
+                    if kind == b.kinds.len() { b.kinds.push(Tally { id, count: 0 }) }
+                    p.meaning[n.to_u64()] = kind.to_u32() << 16 | id.to_u32()
+                } else { kind = (m >> 16).to_u64() }
+            }
+            b.ids[row + i] = id
+            b.kinds[kind].count += 1
+        }
+        row += 16
+    }
+    b.counted = .Some(b.edition)
+    true
 }
 
 priv fn read_meta(raw: [u8], mut r: Reader) -> Vec<NodeMeta> {

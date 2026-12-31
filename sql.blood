@@ -5,7 +5,7 @@ namespace bluanti
 pub linear struct Store { priv db: bsqlite.Database, priv path: str }
 
 priv fn Store.open(path: str, schema: str) -> Store needs { std.sys.Fs } fails { BadWorld } {
-    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail BadWorld { why: "${path}: cannot open: ${e}" } }
+    let db = try { bsqlite.Database.open_rw_trusted(path)? } catch { e => fail BadWorld { why: "${path}: cannot open: ${e}" } }
     db.set_busy_timeout(std.time.millis(PATIENCE_MS))
     try { let _ = db.exec(schema)? } catch { e => {
         bsqlite.Database.close(move db)

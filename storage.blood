@@ -32,7 +32,8 @@ priv fn trouble(path: str, doing: str, e: bsqlite.Error) -> BadWorld { BadWorld 
 /// Opens the map of the world in `dir`, creating it when there is none.
 pub fn MapFile.open(dir: str) -> MapFile needs { std.sys.Fs } fails { BadWorld } {
     let path = "${dir}/map.sqlite"
-    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail trouble(path, "cannot open", e) }
+    // Otherwise it reads the whole file first, and all of it again before the first change. SQLite does neither.
+    let db = try { bsqlite.Database.open_rw_trusted(path)? } catch { e => fail trouble(path, "cannot open", e) }
     db.set_busy_timeout(std.time.millis(PATIENCE_MS))
     try { let _ = db.exec(SCHEMA)? } catch { e => {
         bsqlite.Database.close(move db)
@@ -131,6 +132,53 @@ pub fn MapFile.cube(mut m: MapFile, p: Pos) -> [u64; 64] needs { std.sys.Fs } fa
 /// Lets others write to the file until the next [[MapFile.load]].
 pub fn MapFile.rest(mut m: MapFile) needs { std.sys.Fs } fails { BadWorld } {
     if m.db.is_in_transaction() { try { let _ = m.db.exec("COMMIT")? } catch { e => fail trouble(m.path, "cannot finish reading", e) } }
+}
+
+/// Another way to the blocks of a map, for reading some of them on another thread. The map must be open already, and nobody
+/// may be saving to it. Close it with [[MapReader.close]].
+pub linear struct MapReader {
+    priv db: bsqlite.Database
+    priv read: bsqlite.Statement
+    priv path: str
+}
+
+pub fn MapReader.open(dir: str) -> MapReader needs { std.sys.Fs } fails { BadWorld } {
+    let path = "${dir}/map.sqlite"
+    let db = try { bsqlite.Database.open(path)? } catch { e => fail trouble(path, "cannot open for reading", e) }
+    db.set_busy_timeout(std.time.millis(PATIENCE_MS))
+    let read = try { db.prepare(READ)? } catch { e => {
+        bsqlite.Database.close(move db)
+        fail trouble(path, "cannot read the table", e)
+    } }
+    MapReader { db, read, path }
+}
+
+pub fn MapReader.close(move m: MapReader) needs { std.sys.Fs } {
+    let MapReader { db, read, path: _ } = move m
+    retire(move read, mut db)
+    bsqlite.Database.close(move db)
+}
+
+/// The stored bytes of the blocks at `places`, for those that were ever saved, each with its number in the list. The file
+/// is free again afterwards.
+pub fn MapReader.load(mut m: MapReader, places: [Pos]) -> Vec<(u64, Vec<u8>)> needs { std.sys.Fs } fails { BadWorld } {
+    let out: Vec<(u64, Vec<u8>)> = []
+    let done: Result<(), bsqlite.Error> = try {
+        let _ = m.db.exec("BEGIN")?
+        for i in 0..places.len() {
+            bind_pos(mut m.read, places[i])?
+            if m.read.step(mut m.db)? is .Row { if m.read.column(0)? is .Blob(data) { out.push((i, data.clone())) } }
+            m.read.reset(mut m.db)?
+        }
+        let _ = m.db.exec("COMMIT")?
+    }
+    if done is .Err(e) {
+        if m.db.is_in_transaction() {
+            try { let _ = m.db.exec("ROLLBACK")? } catch { undo => fail trouble(m.path, "cannot let go of the file (${e})", undo) }
+        }
+        fail trouble(m.path, "cannot read blocks", e)
+    }
+    out
 }
 
 /// A block as it is stored. `known` when there probably is an older one on disk.

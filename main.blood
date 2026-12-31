@@ -8,10 +8,10 @@ pub fn main() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs,
     try {
         if args.len() == 3 && args[0] == "parity" { return run_parity(args[1], args[2])? }
         if args.len() == 4 && args[0] == "speed" { return run_speed(args[1], args[2], std.num.parse_u64(args[3]) ?? 5)? }
-        if args.len() >= 5 && args[0] == "crowd" { return provide { Lending, std.Unsafe, LuaGate } { run_crowd(args[1], args[2], (std.num.parse_i64(args[3]) ?? 4).to_i32(), args[4..])? } }
+        if args.len() >= 5 && args[0] == "crowd" { return provide { Lending, std.Unsafe, LuaGate, std.tasks.PoolTasks } { run_crowd(args[1], args[2], (std.num.parse_i64(args[3]) ?? 4).to_i32(), args[4..])? } }
         if args.len() >= 4 && args[0] == "serve" {
             let paths = Paths { share: args[3].clone(), user: "${args[2]}/user", world: args[2].clone() }
-            return provide { Lending, std.Unsafe, LuaGate, LuaVm, Mailmen, StopSignals } { serve(args[1], paths, if args.len() > 4 { args[4].clone() } else { "" })? }
+            return provide { Lending, std.Unsafe, LuaGate, LuaVm, Mailmen, StopSignals, std.tasks.PoolTasks } { serve(args[1], paths, if args.len() > 4 { args[4].clone() } else { "" })? }
         }
         if args.len() == 2 && args[0] == "resave" { return run_resave(args[1])? }
     } catch {
@@ -63,7 +63,7 @@ priv fn run_speed(dir: str, seed: str, rounds: u64) -> u8 needs { std.sys.Clock,
 }
 
 /// Generates a square of chunks with different numbers of threads.
-priv fn run_crowd(dir: str, seed: str, side: i32, threads: [str]) -> u8 needs { Lending, LuaGate, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads } fails { BadWorld } {
+priv fn run_crowd(dir: str, seed: str, side: i32, threads: [str]) -> u8 needs { Lending, LuaGate, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
     let w = load_world(dir, (std.num.parse_i64(seed) ?? 0).to_i32())?
     let order = read_order(read_text(dir, "order.txt")?)
     let failed: u8 = 0
@@ -84,7 +84,7 @@ priv fn run_resave(dir: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.St
 }
 
 /// Loads a game and its mods and runs the world until something asks to stop.
-priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { Lending, LuaGate, LuaVm, Mailmen, StopSignals, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Threads } fails { BadWorld } {
+priv fn serve(game_dir: str, move paths: Paths, config: str) -> u8 needs { Lending, LuaGate, LuaVm, Mailmen, StopSignals, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
     try {
         let game = Game.open(game_dir)?
         let own = if config == "" { Settings.new() } else { Settings.read(config)? }
@@ -190,7 +190,7 @@ pub extern service StopSignals {
 }
 
 /// Hears clients and looks after wanted blocks until the next step is due.
-priv fn attend(lua: Lua, world: u64, post: u64, until: u64) needs { Lending, LuaGate, LuaVm, StopSignals, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Threads } fails { LuaError } {
+priv fn attend(lua: Lua, world: u64, post: u64, until: u64) needs { Lending, LuaGate, LuaVm, StopSignals, std.Unsafe, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { LuaError } {
     loop {
         hear(lua, post)?
         let state = provide_block(lua, world)?
@@ -250,7 +250,7 @@ priv const ALIVE_EVERY: u64 = 5_000_000_000
 priv enum Labour { Idle, Busy, News }
 
 /// Goes on with loading and generating wanted blocks, and tells Lua about one that is ready.
-priv fn provide_block(lua: Lua, world: u64) -> Labour needs { Lending, LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads } fails { LuaError } {
+priv fn provide_block(lua: Lua, world: u64) -> Labour needs { Lending, LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { LuaError } {
     match work_on_wanted(world) {
         .Idle => .Idle
         .Busy => .Busy

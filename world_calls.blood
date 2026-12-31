@@ -490,7 +490,7 @@ pub const EMERGE_FROM_DISK: i32 = 3
 pub const EMERGE_GENERATED: i32 = 4
 
 /// Loads or generates the next block that somebody asked for.
-pub fn work_on_wanted(world: u64) -> Progress needs { Lending, LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads } {
+pub fn work_on_wanted(world: u64) -> Progress needs { Lending, LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } {
     let held = std.hot.box_take<Held>(world)
     let progress = held.w[0].advance()
     held.w[0].show()

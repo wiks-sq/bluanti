@@ -130,6 +130,53 @@ test "what is known about the file agrees with it" {
     }
 }
 
+test "blocks that are read in advance are the ones on disk" {
+    provide { Lending, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+        let dir: str = std.os.temp_dir("/tmp", "bluanti_ahead")?
+        {
+            let w = stored_world(dir)?
+            defer Live.close(move w)
+            for x in 0..100i32 { if x % 7 != 3 { let _ = w.map.insert(Pos.at(x, 0, 0), marked_block(Pos.at(x, 0, 0), 0)) } }
+            w.save(true)?
+        }
+        let w = stored_world(dir)?
+        defer Live.close(move w)
+        for x in 0..100i32 { w.wanted.push(Wanted { at: Pos.at(x, 0, 0), ticket: 0 }) }
+        for round in 0..2u32 {
+            w.next_wanted = 0
+            w.scouting.at = 0
+            // It finds out about one cube at a time.
+            for _ in 0..7 { w.read_ahead() }
+            assert w.scouting.sent > 0 && w.scouting.has(Pos.at(40, 0, 0)) && !w.scouting.has(Pos.at(3, 0, 0))
+            if round == 1 { while w.scouting.done < w.scouting.sent { w.read_ahead() } }
+            // One is changed and leaves again, and one is deleted, while they are read or lie ready.
+            let s = w.fetch(Pos.at(40, 0, 0)).to_u64()
+            assert !w.scouting.has(Pos.at(40, 0, 0))
+            w.map.blocks[s] = marked_block(Pos.at(40, 0, 0), round + 1)
+            w.save(true)?
+            assert w.unload(100.0, 29.0)? == [Pos.at(40, 0, 0)]
+            assert w.delete(Pos.at(41 + 2 * round.to_i32(), 0, 0))
+            for x in 0..100i32 {
+                w.next_wanted = x.to_u64()
+                let gone = x % 7 == 3 || x == 41 || round == 1 && x == 43
+                if gone { assert w.fetch(Pos.at(x, 0, 0)) == NOWHERE } else { assert is_marked(mut w, Pos.at(x, 0, 0), if x == 40 { round + 1 } else { 0 }) }
+            }
+            assert w.scouting.ready.is_empty() && w.scouting.fetching.is_empty() && w.trouble is .None
+            // What is not wanted any more is forgotten, even when it is still on its way.
+            assert w.unload(100.0, 29.0)?.len() > 80
+            w.scouting.rest()
+            w.next_wanted = 0
+            w.read_ahead()
+            assert !w.scouting.fetching.is_empty()
+            w.scouting.rest()
+            w.next_wanted = w.wanted.len()
+            while w.scouting.done < w.scouting.sent { w.read_ahead() }
+            assert w.scouting.ready.is_empty()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "a block that somebody needs stays in memory" {
     provide { Lending, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
         let dir: str = std.os.temp_dir("/tmp", "bluanti_unload")?

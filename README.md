@@ -75,6 +75,10 @@ more than 65,000. From 131,000 on, which take two gigabytes, generating waits fo
 With many threads bluanti is limited by the speed of the memory and of SQLite, and still not ten times as fast as Luanti. Repeat this with
 `./dev explore`. Luanti runs in Docker on the same computer.
 
+Loading those 400 chunks from disk again takes Luanti 80.9 us per block and bluanti 13.4 us (6.0×). Several threads read
+and unpack blocks that are wanted soon. When a mod then changes a node in each of the 50,000 blocks, Luanti stands still
+for 1.8 s while it saves them, and bluanti goes on. Repeat this with `./dev reload`.
+
 Players who walk away from each other through a finished world and look around, in processor cores used:
 
 | Players | Luanti | bluanti | Less |
@@ -145,6 +149,7 @@ Python 3.14.
 ./dev threads      # checks that several threads make the same world as one
 ./dev speed        # times the generators of both; ./dev speed flat v5 does so for the worlds named
 ./dev explore      # times both complete servers while they generate a large area
+./dev reload       # times both while they load that area from disk and save all of it
 ./dev load         # measures both servers with 10, 40 and 80 players
 ./dev wire         # joins both servers with a test client and compares every message
 ./dev play         # the same while the client digs, places, crafts, cooks and fills in forms

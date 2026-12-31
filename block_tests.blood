@@ -48,6 +48,49 @@ test "a block with metadata, timers and objects survives storage" {
     assert p.pack(c, nodes.names) == data
 }
 
+test "unpacking a block counts its nodes" {
+    let nodes = Nodes.new()
+    let names: Vec<str> = []
+    // The world was saved when every fifth node had a name of its own that is an alias now.
+    for id in 0..700u64 {
+        names.push("t:n${id}")
+        if id % 5 != 3 { nodes.define(names[id], id.to_u16(), 0, 0, .None) }
+    }
+    for id in 0..700u64 { if id % 5 == 3 { nodes.ids.insert(names[id].clone(), (id - 1).to_u16()) } }
+    let p = Packer.new()
+    let dice = std.rand.seeded(11)
+    for round in 0..60u64 {
+        let b = Block.blank()
+        let (most, run) = ([1u64, 2, 7, 690][round % 4], [1u64, 5, 16, 40, 700][round % 5])
+        let i: u64 = 0
+        while i < BLOCK {
+            let id = dice.below(most).to_u16()
+            for _ in 0..dice.below(run) + 1 { if i < BLOCK {
+                b.ids[i] = id
+                i += 1
+            } }
+        }
+        let c = p.unpack(p.pack(b, names), nodes)?
+        let alone = Block.blank()
+        for i in 0..BLOCK {
+            let id = if b.ids[i] % 5 == 3 { b.ids[i] - 1 } else { b.ids[i] }
+            assert c.ids[i] == id
+            alone.ids[i] = id
+        }
+        alone.count_kinds()
+        // New light does not make it count again, but another node does.
+        c.relit()
+        c.count_kinds()
+        assert c.kinds.len() == alone.kinds.len()
+        for k in 0..c.kinds.len() { assert c.kinds[k].id == alone.kinds[k].id && c.kinds[k].count == alone.kinds[k].count }
+        c.ids[7] = 699
+        c.edition += 1
+        c.relit()
+        c.count_kinds()
+        assert c.kinds.any({ t => t.id == 699 })
+    }
+}
+
 test "clients are not sent hidden text" {
     let nodes = few_nodes()
     let p = Packer.new()

@@ -25,7 +25,11 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] Block format 29, zstd, `map.sqlite`: every block of the four reference worlds is unchanged after bluanti rewrites it
 - [x] The real Luanti runs on worlds bluanti saved: blocks, players, accounts, mod storage, times. Second half of
   `./dev wire` and `./dev play`
-- [ ] Time loading and saving on both sides
+- [x] Time loading and saving on both sides (`./dev reload`). Loading took bluanti 44 us per block and takes 13.4, Luanti 81:
+  a thread with eight helpers reads and unpacks what is wanted soon (`ahead.blood`), and blocks are counted while they
+  are unpacked
+- [x] The SQLite package read the whole map when it was opened, and again before the first change. With 134 MB that took
+  0.2 s and at least 0.5 s, and more the larger the world is. It trusts the file now, like SQLite does. Backups are still checked
 - [x] Save in the background (`keeper.blood`): the server only copies changed blocks, 2 us each, and a thread packs and
   writes them, 2000 in a transaction. While it has the file, requests that need it wait. With 1600 chunks generated in a
   row the longest step went from 3.4 s to 0.16 s
@@ -75,7 +79,9 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] `emerge_area` says of one block of each chunk that it was generated, like Luanti, also with several threads
 - [ ] Generator with many threads: 6 to 7 times faster than Luanti with 4 to 14 threads, 4 times when saving sets the pace.
   Writing a block takes the SQLite package 20 us, spread over all of its functions; the original needs 7 to 12.
-  A thread spends 7.5 of 12 ms per chunk on generating and 2.4 on getting memory for new blocks from the system
+  A thread spends 7.5 of 12 ms per chunk on generating
+  - Threads get memory for new blocks in larger steps (`Lending.stock_up`), which halved the time in the system: 5 to 7%
+    faster with 8 to 14 threads
   - Tried and dropped: another allocator, one arena, huge pages, reusing the memory of blocks that left, larger batches.
     None made it faster
 - [ ] Further speedups until measurements show none are left

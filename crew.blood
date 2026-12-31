@@ -405,7 +405,7 @@ pub fn Live.wait_for_crew(mut w: Live, ns: u64) {
 }
 
 /// Looks after the next wanted block.
-pub fn Live.advance(mut w: Live) -> Progress needs { Lending, LuaGate, std.os.Libc, std.sys.Fs, std.sys.Threads } {
+pub fn Live.advance(mut w: Live) -> Progress needs { Lending, LuaGate, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } {
     w.tend_keeper()
     if w.crew == 0 && w.wanted.is_empty() { return .Idle }
     if (try w.gather_crew()) is .Err(BadWorld { why }) {
@@ -418,7 +418,7 @@ pub fn Live.advance(mut w: Live) -> Progress needs { Lending, LuaGate, std.os.Li
     progress
 }
 
-priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lending, std.sys.Fs } {
+priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lending, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } {
     if crew.collect() is .Some(why) { w.trouble = .Some(why) }
     if w.trouble is .Some(_) { return .Idle }
     let next: Option<Wanted> = .None
@@ -429,6 +429,7 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lendi
     } else if w.next_wanted < w.wanted.len() {
         let first = w.wanted[w.next_wanted]
         let viewers = first.ticket == FOR_VIEWERS
+        w.read_ahead()
         let there = w.at_hand(first.at)
         if there is .None && viewers && !w.audience.may_make(first.at) { there = .Some(EMERGE_CANCELLED) }
         if there is .Some(found) {
@@ -449,6 +450,7 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lendi
         w.next_wanted = 0
         w.planned = 0
         w.surveyed = 0
+        w.scouting.rest()
         crew.early.clear()
         if crew.plan.is_empty() && crew.ahead.is_empty() { return .Idle }
     }

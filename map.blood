@@ -252,6 +252,8 @@ pub fn Volume.unpack(mut v: Volume, cubes: [Cube], mut desk: Block) needs { Lend
 @overflow(wrap)
 pub fn Volume.pack(v: Volume, mut cubes: Vec<Cube>, mut desk: Block) needs { Lending } {
     let (ex, ey, ez) = (v.nx / 16, v.ny / 16, v.nz / 16)
+    // The last chunk's blocks went to the world, so this one needs memory of its own.
+    Lending.stock_up(cubes.len() * 16_500)
     let i: u64 = 0
     for bz in 0..v.nz / 16 { for by in 0..v.ny / 16 { for bx in 0..v.nx / 16 {
         let p = Pos.at((v.min.x >> 4) + bx, (v.min.y >> 4) + by, (v.min.z >> 4) + bz)

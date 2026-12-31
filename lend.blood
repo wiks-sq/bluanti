@@ -12,6 +12,7 @@ namespace bluanti
 pub shareable extern service Lending {
     fn lend(bytes: [u8]) -> u64 = "lu_lend"
     fn lend_ids(ids: [u16]) -> u64 = "lu_lend"
+    fn stock_up(bytes: u64) = "lu_stock_up"
     fn read(ids: u64, light: u64, param2: u64, mut to_ids: [u16], mut to_light: [u8], mut to_param2: [u8]) -> i32 = "lu_read_lent"
 }
 

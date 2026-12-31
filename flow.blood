@@ -340,13 +340,13 @@ pub fn Live.dry_up(mut w: Live, now: u64, patience: u64, most: u64) {
 
 // Blocks that come from disk ------------------------------------------------------------------------------------------
 
-/// Whether liquid could flow into the node.
-priv fn WorldMap.lets_in(m: WorldMap, nodes: Nodes, p: Pos) -> bool {
-    let slot = m.find(block_of(p))
-    slot != NOWHERE && nodes.has(m.blocks[slot.to_u64()].ids[within(p)], FLOODABLE)
-}
-priv fn WorldMap.open_beside(m: WorldMap, nodes: Nodes, p: Pos) -> bool {
-    for d in [5u64, 0, 3, 2] { if m.lets_in(nodes, p.plus(AROUND[d])) { return true } }
+/// Whether liquid could flow to a node beside node `i` of the block in `slot`.
+@inline
+priv fn WorldMap.open_beside(m: WorldMap, nodes: Nodes, slot: u32, i: u64) -> bool {
+    for d in [5u64, 0, 3, 2] {
+        let (near, j) = m.step(slot, i, d)
+        if near != NOWHERE && nodes.has(m.blocks[near.to_u64()].ids[j], FLOODABLE) { return true }
+    }
     false
 }
 
@@ -357,14 +357,13 @@ priv fn WorldMap.row_of(m: WorldMap, slot: u32, at: u64, liquids: [u16]) -> (u32
     (row_hits(b.ids, at, liquids), equal16(b.ids, at, IGNORE))
 }
 
-/// Looks for liquids that could flow in the columns `mask` of row `z` in the block at `b`, from the node above the block to
-/// the one below. `key` and `unit` give each place its turn.
+/// Looks for liquids that could flow in the columns `mask` of row `z` in the block in `slot`, from the node above the block
+/// to the one below. `key` and `unit` give each place its turn.
 @overflow(wrap)
-priv fn WorldMap.scan_columns(m: WorldMap, nodes: Nodes, rules: [Fluid], b: Pos, z: u64, mask: u32, liquids: [u16], key: u64, unit: u64, mut out: Vec<(u64, Pos)>) {
-    let slot = m.find(b)
-    if slot == NOWHERE { return }
-    let above = m.find(b.plus(AROUND[1]))
-    let below = m.find(b.plus(AROUND[4]))
+priv fn WorldMap.scan_columns(m: WorldMap, nodes: Nodes, rules: [Fluid], slot: u32, z: u64, mask: u32, liquids: [u16], key: u64, unit: u64, mut out: Vec<(u64, Pos)>) {
+    let b = m.places[slot.to_u64()]
+    let above = m.near[slot.to_u64()][1]
+    let below = m.near[slot.to_u64()][4]
     let (was_wet, was_dim) = if above == NOWHERE { (0u32, 0xffffu32) } else { m.row_of(above, z << 8, liquids) }
     let looked: u32 = 0
     let pushed: u32 = 0
@@ -381,17 +380,19 @@ priv fn WorldMap.scan_columns(m: WorldMap, nodes: Nodes, rules: [Fluid], b: Pos,
             left = left & (left - 1)
             let p = Pos.at(b.x * 16 + x.to_i32(), b.y * 16 + 15 - down.to_i32(), b.z * 16 + z.to_i32())
             let turn = key + unit * x.to_u64() + down
-            let id = m.blocks[(if down == 16 { below } else { slot }).to_u64()].ids[within(p)]
+            // This node, and the one above it.
+            let (s, i) = if down == 16 { (below, z << 8 | 240 | x.to_u64()) } else { (slot, z << 8 | (15 - down) << 4 | x.to_u64()) }
+            let id = m.blocks[s.to_u64()].ids[i]
             if wet & bit != 0 {
                 looked = looked | bit
                 pushed = pushed & ~bit
-                if rules[id.to_u64()].kind == 1 || m.open_beside(nodes, p) {
+                if rules[id.to_u64()].kind == 1 || m.open_beside(nodes, s, i) {
                     out.push((turn, p))
                     pushed = pushed | bit
                 }
             } else if pushed & bit == 0 {
-                let over = p.plus(AROUND[1])
-                if nodes.has(id, FLOODABLE) || looked & bit == 0 && m.open_beside(nodes, over) { out.push((turn, over)) }
+                let (t, j) = if down == 0 { (above, i - 240) } else { (slot, if down == 16 { i - 240 } else { i + 16 }) }
+                if nodes.has(id, FLOODABLE) || looked & bit == 0 && m.open_beside(nodes, t, j) { out.push((turn, p.plus(AROUND[1]))) }
             }
         }
         was_wet = wet
@@ -399,28 +400,27 @@ priv fn WorldMap.scan_columns(m: WorldMap, nodes: Nodes, rules: [Fluid], b: Pos,
     }
 }
 
-/// The liquids in a block and in those above and below it.
-priv fn WorldMap.liquids_near(mut m: WorldMap, nodes: Nodes, b: Pos) -> Vec<u16> {
+/// The liquids in the block in `slot` and in those above and below it.
+priv fn WorldMap.liquids_near(mut m: WorldMap, nodes: Nodes, slot: u32) -> Vec<u16> {
     let out: Vec<u16> = []
-    for p in [b, b.plus(AROUND[1]), b.plus(AROUND[4])] {
-        let slot = m.find(p)
-        if slot == NOWHERE { continue }
-        m.blocks[slot.to_u64()].count_kinds()
-        for t in m.blocks[slot.to_u64()].kinds { if nodes.has(t.id, LIQUID) && !out.contains(t.id) { out.push(t.id) } }
+    for near in [slot, m.near[slot.to_u64()][1], m.near[slot.to_u64()][4]] {
+        if near == NOWHERE { continue }
+        m.blocks[near.to_u64()].count_kinds()
+        for t in m.blocks[near.to_u64()].kinds { if nodes.has(t.id, LIQUID) && !out.contains(t.id) { out.push(t.id) } }
     }
     out
 }
 
-/// The liquids that can flow in a block that was just loaded, and at its sides where they had to wait for it.
+/// The liquids that can flow in the block in `slot`, which was just loaded, and at its sides where they had to wait for it.
 @overflow(wrap)
-pub fn WorldMap.scan_flow(mut m: WorldMap, nodes: Nodes, rules: [Fluid], b: Pos) -> Vec<Pos> {
+pub fn WorldMap.scan_flow(mut m: WorldMap, nodes: Nodes, rules: [Fluid], slot: u32) -> Vec<Pos> {
     let found: Vec<(u64, Pos)> = []
-    let liquids = m.liquids_near(nodes, b)
-    if !liquids.is_empty() { for z in 0..16u64 { m.scan_columns(nodes, rules, b, z, 0xffff, liquids, z << 16, 1 << 8, mut found) } }
+    let liquids = m.liquids_near(nodes, slot)
+    if !liquids.is_empty() { for z in 0..16u64 { m.scan_columns(nodes, rules, slot, z, 0xffff, liquids, z << 16, 1 << 8, mut found) } }
     let sides = 1u64 << 32
     for which in 0..4u64 {
-        let c = b.plus(AROUND[[3u64, 2, 5, 0][which]])
-        if m.find(c) == NOWHERE { continue }
+        let c = m.near[slot.to_u64()][[3u64, 2, 5, 0][which]]
+        if c == NOWHERE { continue }
         let there = m.liquids_near(nodes, c)
         if there.is_empty() { continue }
         match which {
