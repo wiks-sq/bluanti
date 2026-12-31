@@ -70,6 +70,7 @@ pub struct World {
     pub cobble: u16
     /// What the generator `singlenode` fills the world with.
     pub single: u16
+    pub v6: V6Nodes
 }
 
 /// Generator buffers. Each thread keeps one and reuses it for every chunk.
@@ -81,9 +82,10 @@ pub struct Maker {
     pub blockseed: u32
     /// The world has one kind of node, so there are neither heights nor biomes.
     priv flat: bool
+    /// The generator has heights but no biomes that a game defines.
+    priv plain: bool = false
     /// Height of the highest stone.
     priv top: i32
-    priv glowing: bool
     priv scratch: Scratch
     priv climate: Climate
     priv height: Vec<i32>
@@ -98,6 +100,7 @@ pub struct Maker {
     priv rows: Vec<f32>
     /// More sheets with a number per column, for the generators that need them.
     maps: Vec<Vec<f32>> = []
+    v6: V6Desk = V6Desk {}
     priv field_a: Field
     priv field_b: Field
     priv flood: Flood
@@ -114,7 +117,7 @@ pub struct Maker {
 pub fn Maker.new(cx: i32, cy: i32, cz: i32) -> Maker {
     let n = cx.to_u64() * cz.to_u64()
     Maker {
-        vol: Volume.new(Pos {}, cx + 32, cy + 32, cz + 32), lo: Pos {}, hi: Pos.at(cx - 1, cy - 1, cz - 1), blockseed: 0, flat: false, top: 0, glowing: false
+        vol: Volume.new(Pos {}, cx + 32, cy + 32, cz + 32), lo: Pos {}, hi: Pos.at(cx - 1, cy - 1, cz - 1), blockseed: 0, flat: false, top: 0
         scratch: Scratch.new(), climate: Climate.new(), height: Vec.filled(n, 0), biome_of: Vec.filled(n, 0)
         base: Vec.filled(n, 0.0), alt: Vec.filled(n, 0.0), persist: Vec.filled(n, 0.0), select: Vec.filled(n, 0.0)
         mount: Vec.filled(n, 0.0), uwater: Vec.filled(n, 0.0), filler: Vec.filled(n, 0.0), rows: Vec.filled(2 * cx.to_u64(), 0.0)
@@ -132,7 +135,7 @@ pub fn Maker.aim(mut m: Maker, lo: Pos) {
 
 /// Writes a number for each column of the chunk; see `bl_made_columns`.
 pub fn Maker.columns(m: Maker, what: i32, mut out: [f32]) -> bool {
-    if m.flat || out.len() != m.height.len() { return false }
+    if m.flat || m.plain && what != 0 || out.len() != m.height.len() { return false }
     for i in 0..out.len() {
         out[i] = match what {
             0 => m.height[i].to_f32()
@@ -151,21 +154,31 @@ priv fn block_seed(p: Pos, seed: i32) -> u32 {
     n * (n * n * 60493 + 19990303) + 1376312589
 }
 
-/// The steps of making a chunk, in order.
-pub const STAGES: [str; 13] = ["terrain", "heights", "biomes", "tunnels", "caves", "ores", "dungeons", "decorations", "dust", "liquids", "sunlight", "daylight", "glow"]
+/// The steps of making a chunk, in order. Only v6 has [[V6_STAGES]] instead.
+const STAGES: [str; 13] = ["terrain", "heights", "biomes", "tunnels", "caves", "ores", "dungeons", "decorations", "dust", "liquids", "sunlight", "daylight", "lamplight"]
 
 /// Generates the chunk in the volume.
 pub fn Maker.make(mut m: Maker, w: World) {
     m.customs.clear()
-    for i in 0..STAGES.len() { m.stage(w, i) }
+    for i in 0..w.v7.stages() { m.stage(w, i) }
 }
 
-/// Runs one of [[STAGES]].
+/// How many steps making a chunk takes, and what they are called.
+pub fn V7.stages(v: V7) -> u64 { if v.land is .V6(_) { V6_STAGES.len() } else { STAGES.len() } }
+pub fn V7.stage_name(v: V7, i: u64) -> str { if v.land is .V6(_) { V6_STAGES[i] } else { STAGES[i] } }
+
+/// Runs one step.
 pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
     let v: view V7 = w.v7
     m.flat = v.land is .Single
     if m.flat {
         if i == 0 { m.fill(w) }
+        return
+    }
+    if i == 0 { m.vol.marked = false }
+    m.plain = v.land is .V6(_)
+    if v.land is .V6(l) {
+        m.v6_stage(w, l, i)
         return
     }
     let ground = m.lo.y <= m.top
@@ -192,14 +205,19 @@ pub fn Maker.stage(mut m: Maker, w: World, i: u64) {
     } else if i == 6 && v.dungeons && ground { m.dungeons(w) } else if i == 7 && v.decorations {
         place_decorations(w, mut m.vol, m.blockseed, m.lo, m.hi, m.biome_of, m.height)
     } else if i == 8 && v.biomes { m.dust(w) } else if i == 9 {
-        m.glowing = classify(w.nodes, mut m.vol)
-        if !v.dry() { find_flowing(m.vol, mut m.flowing) }
+        for z in 0..m.vol.nz.to_u64() {
+            classify(w.nodes, mut m.vol, z)
+            if z > 0 && !v.dry() { find_flowing(m.vol, z - 1, mut m.flowing) }
+        }
+        m.vol.marked = true
     } else if i == 10 && v.lit {
         // Floatlands do not darken what is below them.
         let shadow = !v.floatlands || m.hi.y < v.float_min - (m.hi.y - m.lo.y + 1) * 2 || m.lo.y > v.float_max
-        sunlight(mut m.vol, m.lo, m.hi, v.water_level, shadow)
-        if m.glowing { seed_glow(w.nodes, mut m.vol) }
-    } else if i == 11 && v.lit { spread(mut m.vol, 0, mut m.flood) } else if i == 12 && v.lit && m.glowing { spread(mut m.vol, 4, mut m.flood) }
+        m.flood.begin(w.nodes, mut m.vol, Sky { lo: m.lo.plus(Pos.at(0, -1, 0)), hi: m.hi.plus(Pos.at(0, 1, 0)), water_level: v.water_level, shadow })
+    } else if i == 11 && v.lit { m.flood.spread(mut m.vol, 0) } else if i == 12 && v.lit {
+        m.flood.spread(mut m.vol, 4)
+        m.flood.dim_lamps(w.nodes, mut m.vol)
+    }
 }
 
 /// Whether no liquid of this world can start to flow.
@@ -209,7 +227,7 @@ priv fn V7.dry(v: V7) -> bool { if v.land is .Fractal(l) { !l.terrain } else { f
 /// biomes and heights of this chunk count.
 pub fn Maker.strew(mut m: Maker, w: World, mut vol: Volume, what: i32, seed: u32, lo: Pos, hi: Pos) {
     if what == 0 { place_ores(w, mut vol, seed, lo, hi, [], mut m.scratch, mut m.field_a, mut m.field_b) } else if what == 1 || m.flat { place_decorations(w, mut vol, seed, lo, hi, [], []) } else {
-        place_decorations(w, mut vol, seed, lo, hi, m.biome_of, m.height)
+        if m.plain { place_decorations(w, mut vol, seed, lo, hi, [], m.height) } else { place_decorations(w, mut vol, seed, lo, hi, m.biome_of, m.height) }
     }
 }
 
@@ -354,26 +372,32 @@ priv fn V7.float_offset(v: V7, y: i32) -> f32 {
 
 /// Records the highest walkable node of every column.
 @overflow(wrap)
-priv fn Maker.heights(mut m: Maker, nodes: Nodes) {
+fn Maker.heights(mut m: Maker, nodes: Nodes) {
     let sx = (m.hi.x - m.lo.x + 1).to_u64()
     for h in mut m.height { h = -31007 }
+    // The columns of each group of 16 whose height is not known yet.
+    let left: Vec<u32> = Vec.filled(sx / 16, 0)
     for z in m.lo.z..=m.hi.z {
         let col = (z - m.lo.z).to_u64() * sx
-        let left = sx
+        let missing = sx
+        for bits in mut left { bits = 0xffff }
         let y = m.hi.y
-        while y >= m.lo.y && left > 0 {
+        while y >= m.lo.y && missing > 0 {
             let at = m.vol.index(m.lo.x, y, z)
-            let i: u64 = 0
-            while i < sx {
-                if equal16(m.vol.ids, at + i, AIR) != 0xffff {
-                    for x in i..i + 16 {
-                        if m.height[col + x] == -31007 && nodes.has(m.vol.ids[at + x], WALKABLE) {
-                            m.height[col + x] = y
-                            left -= 1
-                        }
+            for g in 0..sx / 16 {
+                let look = left[g] & ~equal16(m.vol.ids, at + g * 16, AIR)
+                while look != 0 {
+                    let x = g * 16 + look.trailing_zeros().to_u64()
+                    let id = m.vol.ids[at + x]
+                    if !nodes.has(id, WALKABLE) {
+                        look = look & ~equal16(m.vol.ids, at + g * 16, id)
+                        continue
                     }
+                    m.height[col + x] = y
+                    missing -= 1
+                    left[g] = left[g] & (left[g] ^ 1u32 << (x % 16).to_u32())
+                    look = look & (look - 1)
                 }
-                i += 16
             }
             y -= 1
         }
@@ -584,6 +608,7 @@ pub fn V7.spawn_level(v: V7, seed: i32, x: i32, z: i32) -> i32 {
         .Single => return 0
         .Flat(l) => return l.spawn_level(seed, v.water_level, fx, fz)
         .V5(l) => return l.spawn_level(seed, v.water_level, fx, fz)
+        .V6(l) => return l.spawn_level(seed, v.water_level, fx, fz)
         .Carpathian(l) => return l.spawn_level(seed, v.water_level, fx, fz)
         .Valleys(l) => return l.spawn_level(seed, v.water_level, fx, fz)
         .Fractal(l) => return l.spawn_level(seed, v.water_level, fx, fz)

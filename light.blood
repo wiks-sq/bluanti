@@ -1,41 +1,65 @@
 /// Light for a freshly generated chunk, and the liquids that can start to flow in it.
+///
+/// A box is too large for the processor's fast memory, one slice of it is not. So the steps here take a slice each, and
+/// callers do all of them for one slice before they go on to the next.
 namespace bluanti
 
-/// Nodes waiting to be lit, one list per light level.
+/// Nodes waiting to be lit, one list per light level: 16 lists for the light of the sun and 16 for that of lamps.
 pub struct Flood {
     priv levels: Vec<Vec<u32>>
-    priv before: Vec<u8>
+    /// How much light each row has, in the same two banks.
+    priv lit: Vec<u8> = []
+    /// See [[Flood.find_dim]].
+    priv dim: Vec<Lamp> = []
 }
 
 pub fn Flood.new() -> Flood {
     let levels: Vec<Vec<u32>> = []
-    for _ in 0..16u64 { levels.push([]) }
-    Flood { levels, before: [] }
+    for _ in 0..32u64 { levels.push([]) }
+    Flood { levels }
 }
 
-/// Copies every node's flags into `vol.mark`. Returns whether some node glows.
+/// Copies the flags of every node in slice `z` into `vol.mark` and notes in `vol.rows` what each row has.
 @overflow(wrap)
-fn classify(nodes: Nodes, mut vol: Volume) -> bool {
-    let at: u64 = 0
-    let glow: u8 = 0
-    while at < vol.ids.len() {
-        let id = vol.ids[at]
-        let row = std.simd.u16x16.load_slice(vol.ids, at)
-        let marks = std.simd.u8x16.splat(nodes.flags[id.to_u64()])
-        let left = 0xffff & ~(row == std.simd.u16x16.splat(id)).bitmask()
-        glow = glow | nodes.glow[id.to_u64()]
-        // Few kinds of node share a row, so take one kind at a time.
-        while left != 0 {
-            let id = vol.ids[at + left.trailing_zeros().to_u64()]
-            let same = (row == std.simd.u16x16.splat(id)).bitmask()
-            left = left & ~same
-            glow = glow | nodes.glow[id.to_u64()]
-            marks = std.simd.u8x16.select(byte_lanes(same), std.simd.u8x16.splat(nodes.flags[id.to_u64()]), marks)
+fn classify(nodes: Nodes, mut vol: Volume, z: u64) {
+    let nx = vol.nx.to_u64()
+    let ny = vol.ny.to_u64()
+    if vol.rows.len() != ny * vol.nz.to_u64() { vol.rows = Vec.filled(ny * vol.nz.to_u64(), Row {}) }
+    for r in z * ny..(z + 1) * ny {
+        let start = r * nx
+        let first = vol.ids[start]
+        if row_is(vol.ids, start, nx, first) {
+            let flags = nodes.flags[first.to_u64()]
+            vol.rows[r] = Row { id: first, any: flags, all: flags, glow: nodes.glow[first.to_u64()] }
+            let at = start
+            while at < start + nx {
+                std.simd.u8x16.store_slice(std.simd.u8x16.splat(flags), mut vol.mark, at)
+                at += 16
+            }
+            continue
         }
-        std.simd.u8x16.store_slice(marks, mut vol.mark, at)
-        at += 16
+        let seen = Row { all: 0xff }
+        let at = start
+        while at < start + nx {
+            let row = std.simd.u16x16.load_slice(vol.ids, at)
+            let marks = std.simd.u8x16.splat(0)
+            let left: u32 = 0xffff
+            // Few kinds of node share a row, so take one kind at a time.
+            while left != 0 {
+                let id = vol.ids[at + left.trailing_zeros().to_u64()].to_u64()
+                let flags = nodes.flags[id]
+                let same = (row == std.simd.u16x16.splat(id.to_u16())).bitmask()
+                left = left & ~same
+                seen.glow = seen.glow | nodes.glow[id]
+                seen.any = seen.any | flags
+                seen.all = seen.all & flags
+                marks = if same == 0xffff { std.simd.u8x16.splat(flags) } else { std.simd.u8x16.select(byte_lanes(same), std.simd.u8x16.splat(flags), marks) }
+            }
+            std.simd.u8x16.store_slice(marks, mut vol.mark, at)
+            at += 16
+        }
+        vol.rows[r] = seen
     }
-    glow != 0
 }
 
 /// Expands 16 bits into 16 byte lanes.
@@ -49,18 +73,25 @@ priv fn byte_lanes(bits: u32) -> simd<bool, 16> {
 
 /// Marks a node that the sun shines on directly, as opposed to one that is merely as bright.
 priv const DIRECT: u8 = 255
-/// Marks a node above the chunk that lets the sun through but gives no light of its own, such as one not generated yet.
+/// Marks a node above the box that lets the sun through but gives no light of its own, such as one not generated yet.
 priv const ASSUMED: u8 = 254
 
-/// Full sunlight, straight down through everything that lets it pass, then fading by one per node through
-/// what is merely clear. [[spread]] would find the faded part too, but far more slowly over open water.
-/// `shadow` says whether what is above the chunk keeps the sun out.
+/// Where the sun shines: from `lo` to `hi`. `shadow` says whether what is above keeps it out.
+@derive(Copy)
+struct Sky { lo: Pos, hi: Pos, water_level: i32, shadow: bool }
+
+/// Full sunlight in slice `z`, straight down through everything that lets it pass, then fading by one per node through
+/// what is merely clear. [[Flood.spread]] would find the faded part too, but far more slowly over open water.
+/// Needs what [[classify]] noted. `level` is for its own use, with a number for each column that the sun shines on. Returns
+/// between which rows of the box it noted the light already, as [[Flood.survey]] does.
 @overflow(wrap)
-fn sunlight(mut vol: Volume, lo: Pos, hi: Pos, water_level: i32, shadow: bool) {
-    let n = (hi.x - lo.x + 1).to_u64()
+fn Flood.sunlight(mut f: Flood, nodes: Nodes, mut vol: Volume, slice: u64, sky: Sky, mut level: [u8]) -> (u64, u64) {
+    let (lo, hi) = (sky.lo, sky.hi)
+    let z = vol.min.z + slice.to_i32()
+    if z < lo.z || z > hi.z { return (0, 0) }
+    let n = level.len()
     let nx = vol.nx.to_u64()
-    let shaded = water_level >= hi.y + 1
-    let level: Vec<u8> = Vec.filled(n, 0)
+    let shaded = sky.water_level >= hi.y
     let zero = std.simd.u8x16.splat(0)
     let full = std.simd.u8x16.splat(15)
     let one = std.simd.u8x16.splat(1)
@@ -69,106 +100,259 @@ fn sunlight(mut vol: Volume, lo: Pos, hi: Pos, water_level: i32, shadow: bool) {
     let sun = std.simd.u8x16.splat(SUN)
     let clear = std.simd.u8x16.splat(CLEAR)
     let night = std.simd.u8x16.splat(0xf0)
-    for z in lo.z..=hi.z {
-        let at = vol.index(lo.x, hi.y + 2, z)
-        for x in 0..n {
-            let known = vol.ids[at + x] != IGNORE
-            let lit = known && vol.light[at + x] & 15 == 15
-            level[x] = if lit && vol.mark[at + x] & CLEAR != 0 { DIRECT } else if lit || (if known { !shadow } else { !shaded }) { ASSUMED } else { 0 }
-        }
-        let y = hi.y + 1
-        while y >= lo.y - 1 {
-            at -= nx
-            let left = zero
-            let x: u64 = 0
-            while x < n {
-                let marks = std.simd.u8x16.load_slice(vol.mark, at + x)
-                let above = std.simd.u8x16.load_slice(level, x)
-                let old = std.simd.u8x16.load_slice(vol.light, at + x)
-                let lamp = std.simd.u8x16.select(above == assumed, zero, above.min(full))
-                let faded = std.simd.u8x16.select((marks & clear) == clear, std.simd.u8x16.sat_sub(lamp, one).max(old & full), zero)
-                let lit = ((marks & sun) == sun) & (above >= assumed)
-                let now = std.simd.u8x16.select(lit, full, faded)
-                std.simd.u8x16.store_slice(std.simd.u8x16.select(lit, direct, faded), mut level, x)
-                std.simd.u8x16.store_slice((old & night) | std.simd.u8x16.select(now == zero, old & full, now), mut vol.light, at + x)
-                left = left | now
-                x += 16
-            }
-            if (left == zero).all() { break }
-            y -= 1
-        }
+    let at = vol.index(lo.x, hi.y + 1, z)
+    for x in 0..n {
+        let known = vol.ids[at + x] != IGNORE
+        let lit = known && vol.light[at + x] & 15 == 15
+        level[x] = if lit && vol.mark[at + x] & CLEAR != 0 { DIRECT } else if lit || (if known { !sky.shadow } else { !shaded }) { ASSUMED } else { 0 }
     }
+    let y = hi.y
+    let row = ((z - vol.min.z) * vol.ny + (y - vol.min.y)).to_u64()
+    // Most rows are above the ground, where the sun shines on everything.
+    let sunny = true
+    for l in level { sunny = sunny && l >= ASSUMED }
+    let above = row + 1
+    if sunny && vol.rows[row].all & SUN != 0 { for l in mut level { l = DIRECT } }
+    // Rows with lamps change once more, so their light cannot be noted yet.
+    while sunny && y >= lo.y && vol.rows[row].all & SUN != 0 && vol.rows[row].glow == 0 {
+        at -= nx
+        let lamps = zero
+        let x: u64 = 0
+        while x < n {
+            let old = std.simd.u8x16.load_slice(vol.light, at + x) & night
+            lamps = lamps | old
+            std.simd.u8x16.store_slice(old | full, mut vol.light, at + x)
+            x += 16
+        }
+        f.lit[row] = if (lamps == zero).all() { BRIGHT } else { BRIGHT | SOME << 4 }
+        y -= 1
+        row -= 1
+    }
+    let done = if n == nx { (row + 1, above) } else { (0, 0) }
+    while y >= lo.y {
+        at -= nx
+        let left = zero
+        let x: u64 = 0
+        while x < n {
+            let marks = std.simd.u8x16.load_slice(vol.mark, at + x)
+            let above = std.simd.u8x16.load_slice(level, x)
+            let old = std.simd.u8x16.load_slice(vol.light, at + x)
+            let lamp = std.simd.u8x16.select(above == assumed, zero, above.min(full))
+            let faded = std.simd.u8x16.select((marks & clear) == clear, std.simd.u8x16.sat_sub(lamp, one).max(old & full), zero)
+            let lit = ((marks & sun) == sun) & (above >= assumed)
+            let now = std.simd.u8x16.select(lit, full, faded)
+            std.simd.u8x16.store_slice(std.simd.u8x16.select(lit, direct, faded), mut level, x)
+            std.simd.u8x16.store_slice((old & night) | std.simd.u8x16.select(now == zero, old & full, now), mut vol.light, at + x)
+            left = left | now
+            x += 16
+        }
+        // Lamps let the sun pass, but shine with their own light, not with that of the sun.
+        if vol.rows[row].glow != 0 { for x in 0..n { if level[x] == DIRECT && nodes.glow[vol.ids[at + x].to_u64()] != 0 { level[x] = ASSUMED } } }
+        if (left == zero).all() { break }
+        y -= 1
+        row -= 1
+    }
+    done
 }
 
-/// Gives glowing nodes their own light.
+/// Gives glowing nodes of slice `z` their own light. Needs what [[classify]] noted.
 @overflow(wrap)
-fn seed_glow(nodes: Nodes, mut vol: Volume) {
-    let at: u64 = 0
-    while at < vol.ids.len() {
-        let id = vol.ids[at]
-        if nodes.glow[id.to_u64()] != 0 || !all_equal(vol.ids[at..at + 16], id) {
-            for i in at..at + 16 {
-                let glow = nodes.glow[vol.ids[i].to_u64()]
-                if glow != 0 && vol.mark[i] & CLEAR != 0 { vol.light[i] = glow | (glow << 4) }
-            }
-        }
-        at += 16
-    }
-}
-
-/// Spreads one bank of light (0 for day, 4 for night) until every node is at most one level darker than its
-/// brightest neighbour. The result does not depend on the order of the work.
-@overflow(wrap)
-fn spread(mut vol: Volume, bank: u32, mut f: Flood) {
+fn seed_glow(nodes: Nodes, mut vol: Volume, z: u64) {
     let nx = vol.nx.to_u64()
-    let plane = nx * vol.ny.to_u64()
-    let total = vol.light.len()
-    let any = std.simd.u8x32.splat(0)
-    let nibble = std.simd.u8x32.splat(if bank == 0 { 0x0f } else { 0xf0 })
-    let at: u64 = 0
-    while at < total {
-        any = any | (std.simd.u8x32.load_slice(vol.light, at) & nibble)
-        at += 32
+    let ny = vol.ny.to_u64()
+    for r in z * ny..(z + 1) * ny {
+        if vol.rows[r].glow == 0 { continue }
+        for i in r * nx..(r + 1) * nx {
+            let glow = nodes.glow[vol.ids[i].to_u64()]
+            if glow != 0 && vol.mark[i] & CLEAR != 0 { vol.light[i] = glow | (glow << 4) }
+        }
     }
-    if (any == std.simd.u8x32.splat(0)).all() { return }
-    for z in 0..vol.nz.to_u64() {
-        for y in 0..vol.ny.to_u64() {
-            let row = z * plane + y * nx
+}
+
+// How much light a row has. Those of lamps are four bits higher.
+priv const SOME: u8 = 1
+/// Every node that lets light through has all the light there can be.
+priv const BRIGHT: u8 = 2
+
+/// Notes how much light some rows have.
+@overflow(wrap)
+fn Flood.survey(mut f: Flood, vol: Volume, from: u64, to: u64) {
+    let nx = vol.nx.to_u64()
+    let clear = std.simd.u8x16.splat(CLEAR)
+    let zero = std.simd.u8x16.splat(0)
+    let full = std.simd.u8x16.splat(0xff)
+    let sun = std.simd.u8x16.splat(0x0f)
+    let lamps = std.simd.u8x16.splat(0xf0)
+    for r in from..to {
+        f.lit[r] = 0
+        if vol.rows[r].any & CLEAR == 0 { continue }
+        let some = zero
+        let all = full
+        let at = r * nx
+        while at < (r + 1) * nx {
+            let open = (std.simd.u8x16.load_slice(vol.mark, at) & clear) == clear
+            let light = std.simd.u8x16.load_slice(vol.light, at)
+            some = some | std.simd.u8x16.select(open, light, zero)
+            all = all & std.simd.u8x16.select(open, light, full)
+            at += 16
+        }
+        if ((some & sun) != zero).any() { f.lit[r] = if ((all & sun) == sun).all() { BRIGHT } else { SOME } }
+        if ((some & lamps) != zero).any() { f.lit[r] = f.lit[r] | (if ((all & lamps) == lamps).all() { BRIGHT } else { SOME }) << 4 }
+    }
+}
+
+/// Queues the nodes of slice `z` that are too dark for the light next to them. Needs what [[Flood.survey]] noted about this
+/// slice and those before and after it.
+@overflow(wrap)
+fn Flood.find_edges(mut f: Flood, vol: Volume, z: u64) {
+    let nx = vol.nx.to_u64()
+    let ny = vol.ny.to_u64()
+    let plane = nx * ny
+    for y in 0..ny {
+        let r = z * ny + y
+        if vol.rows[r].any & CLEAR == 0 { continue }
+        let near = f.lit[r]
+        if y > 0 { near = near | f.lit[r - 1] }
+        if y + 1 < ny { near = near | f.lit[r + 1] }
+        if z > 0 { near = near | f.lit[r - ny] }
+        if z + 1 < vol.nz.to_u64() { near = near | f.lit[r + ny] }
+        for bank in [0u32, 4] {
+            if (near >> bank.to_u8()) & 15 == 0 || (f.lit[r] >> bank.to_u8()) & 15 == BRIGHT { continue }
             let x: u64 = 0
             while x < nx {
-                frontier(vol, bank, row, x, y, z, nx, plane, mut f)
+                frontier(vol, bank, r * nx, x, y, z, nx, plane, mut f)
                 x += 16
             }
         }
     }
+}
+
+/// Spreads one bank of light (0 for day, 4 for night) from where [[Flood.find_edges]] found something to do, until every node
+/// is at most one level darker than its brightest neighbour. The result does not depend on the order of the work.
+@overflow(wrap)
+fn Flood.spread(mut f: Flood, mut vol: Volume, bank: u32) {
+    let nx = vol.nx.to_u64()
+    let ny = vol.ny.to_u64()
+    let plane = nx * ny
+    let total = vol.light.len()
     let level: u64 = 14
     while level >= 1 {
-        let list = std.mem.take(mut f.levels[level])
+        let list = std.mem.take(mut f.levels[level + (bank * 4).to_u64()])
         for k in 0..list.len() {
             let i = list[k].to_u64()
             let have = vol.light[i]
             if ((have.to_u32() >> bank) & 15).to_u64() >= level { continue }
             vol.light[i] = ((have.to_u32() & (0xf0u32 >> bank)) | (level.to_u32() << bank)).to_u8()
             if level == 1 { continue }
-            let x = i % nx
-            let y = i / nx % vol.ny.to_u64()
+            let row = list[k] / nx.to_u32()
+            let x = i - row.to_u64() * nx
+            let y = row % ny.to_u32()
             if x > 0 { offer(vol, bank, i - 1, level - 1, mut f) }
             if x + 1 < nx { offer(vol, bank, i + 1, level - 1, mut f) }
             if y > 0 { offer(vol, bank, i - nx, level - 1, mut f) }
-            if y + 1 < vol.ny.to_u64() { offer(vol, bank, i + nx, level - 1, mut f) }
+            if y + 1 < ny.to_u32() { offer(vol, bank, i + nx, level - 1, mut f) }
             if i >= plane { offer(vol, bank, i - plane, level - 1, mut f) }
             if i + plane < total { offer(vol, bank, i + plane, level - 1, mut f) }
         }
         list.clear()
-        f.levels[level] = move list
+        f.levels[level + (bank * 4).to_u64()] = move list
         level -= 1
     }
+}
+
+/// Gives a box its first light, all but what then has to spread.
+@overflow(wrap)
+fn Flood.begin(mut f: Flood, nodes: Nodes, mut vol: Volume, sky: Sky) {
+    let level: Vec<u8> = Vec.filled((sky.hi.x - sky.lo.x + 1).to_u64(), 0)
+    let ny = vol.ny.to_u64()
+    let count = vol.nz.to_u64()
+    f.lit = Vec.filled(ny * count, 0)
+    if !vol.marked { for z in 0..count { classify(nodes, mut vol, z) } }
+    f.find_dim(nodes, vol)
+    for z in 0..count {
+        let (from, to) = f.sunlight(nodes, mut vol, z, sky, mut level)
+        seed_glow(nodes, mut vol, z)
+        f.survey(vol, z * ny, if from == to { (z + 1) * ny } else { from })
+        if from != to { f.survey(vol, to, (z + 1) * ny) }
+        if z > 0 { f.find_edges(vol, z - 1) }
+    }
+    f.find_edges(vol, count - 1)
+}
+
+/// A lamp that other light can make brighter, and the light that its neighbours to the west, below and to the south had before
+/// there was any new light.
+@derive(Copy)
+priv struct Lamp { at: u32, old: [u8; 3] }
+
+/// Notes the lamps that [[Flood.dim_lamps]] looks after. Needs what [[classify]] noted, and the light that was there before.
+@overflow(wrap)
+priv fn Flood.find_dim(mut f: Flood, nodes: Nodes, vol: Volume) {
+    f.dim.clear()
+    let nx = vol.nx.to_u64()
+    let plane = nx * vol.ny.to_u64()
+    for r in 0..vol.rows.len() {
+        if vol.rows[r].glow == 0 || vol.rows[r].any & CLEAR == 0 { continue }
+        for i in r * nx..(r + 1) * nx {
+            // Nothing can make a lamp of level 14 brighter.
+            let glow = nodes.glow[vol.ids[i].to_u64()]
+            if glow == 0 || glow >= 14 || vol.mark[i] & CLEAR == 0 { continue }
+            let old: [u8; 3] = [0; 3]
+            for k in 0..3u64 {
+                let step = [1u64, nx, plane][k]
+                if i >= step { old[k] = vol.light[i - step] }
+            }
+            f.dim.push(Lamp { at: i.to_u32(), old })
+        }
+    }
+}
+
+/// Luanti goes through all nodes from south to north, from below and from west to east. Each gives its light to those around
+/// it, and a lamp first forgets what it got before its turn. Nodes that were given light give it again at the end, but those
+/// that had it from the start, such as sunlit ones, do not. So a lamp stays darker than a node without light would be in its
+/// place, if only a sunlit node to the west, below or to the south is that bright. What the lamp gives to others is not affected.
+/// One thing is not always as in the original: what a sunlit lamp gives to others when a second lamp shines on it or stands on
+/// it, or when it is in the highest row. The original may then count it as one level brighter or darker.
+@overflow(wrap)
+fn Flood.dim_lamps(f: Flood, nodes: Nodes, mut vol: Volume) {
+    let nx = vol.nx.to_u64()
+    let ny = vol.ny.to_u64()
+    let plane = nx * ny
+    let final: Vec<u8> = []
+    for lamp in f.dim {
+        let i = lamp.at.to_u64()
+        let day = nodes.glow[vol.ids[i].to_u64()]
+        let night = day
+        // Most lamps are in the dark.
+        if vol.light[i] == day | night << 4 {
+            final.push(vol.light[i])
+            continue
+        }
+        let row = i / nx
+        let inside = [i % nx > 0, row % ny > 0, i >= plane, i % nx + 1 < nx, row % ny + 1 < ny, i + plane < vol.light.len()]
+        for k in 0..6u64 {
+            if !inside[k] { continue }
+            let step = [1u64, nx, plane][k % 3]
+            let n = if k < 3 { i - step } else { i + step }
+            if vol.mark[n] & CLEAR == 0 { continue }
+            let (sun, lamps) = (vol.light[n] & 15, vol.light[n] >> 4)
+            if k < 3 {
+                let own = nodes.glow[vol.ids[n].to_u64()]
+                let old_sun = if own != 0 { own } else if sun == 15 { 15 } else { lamp.old[k] & 15 }
+                let old_lamps = if own != 0 { own } else { lamp.old[k] >> 4 }
+                if sun <= old_sun && lamps <= old_lamps { continue }
+            }
+            if sun > day { day = std.num.max(day, sun - 1) }
+            if lamps > night { night = std.num.max(night, lamps - 1) }
+        }
+        final.push(day | night << 4)
+    }
+    for k in 0..final.len() { vol.light[f.dim[k].at.to_u64()] = final[k] }
 }
 
 @inline
 @overflow(wrap)
 priv fn offer(vol: Volume, bank: u32, i: u64, level: u64, mut f: Flood) {
-    if vol.mark[i] & CLEAR != 0 && ((vol.light[i].to_u32() >> bank) & 15).to_u64() < level { f.levels[level].push(i.to_u32()) }
+    if vol.mark[i] & CLEAR != 0 && ((vol.light[i].to_u32() >> bank) & 15).to_u64() < level { f.levels[level + (bank * 4).to_u64()].push(i.to_u32()) }
 }
 
 /// Light that nodes 16 to 31 places from `at` hold, or 0 for nodes that stop light.
@@ -207,54 +391,56 @@ priv fn frontier(vol: Volume, bank: u32, row: u64, x: u64, y: u64, z: u64, nx: u
     let levels = want.to_array()
     while bits != 0 {
         let k = bits.trailing_zeros().to_u64()
-        f.levels[levels[k].to_u64()].push((at + k).to_u32())
+        f.levels[levels[k].to_u64() + (bank * 4).to_u64()].push((at + k).to_u32())
         bits = bits & (bits - 1)
     }
 }
 
-/// Collects the surface and the lowest node of every liquid column that has somewhere to go. Needs the marks
-/// made by [[classify]].
+/// Collects the surface and the lowest node of every liquid column in slice `z` that has somewhere to go. Needs what
+/// [[classify]] noted about this slice and those before and after it.
 @overflow(wrap)
-pub fn find_flowing(vol: Volume, mut out: Vec<Pos>) {
+fn find_flowing(vol: Volume, z: u64, mut out: Vec<Pos>) {
+    if z == 0 || z + 1 >= vol.nz.to_u64() { return }
     let nx = vol.nx.to_u64()
     let ny = vol.ny.to_u64()
     let plane = nx * ny
     let liquid = std.simd.u8x16.splat(LIQUID)
-    for z in 1..vol.nz.to_u64() - 1 {
-        let from = out.len()
-        let y = ny - 1
-        while y > 0 {
-            y -= 1
-            let row = z * plane + y * nx
-            let x: u64 = 0
-            while x < nx {
-                // Liquid on exactly one side of the boundary between this row and the one above.
-                let edge = (std.simd.u8x16.load_slice(vol.mark, row + x) ^ std.simd.u8x16.load_slice(vol.mark, row + nx + x)) & liquid
-                let bits = (edge == liquid).bitmask()
-                if x == 0 { bits = bits & 0xfffe }
-                if x + 16 == nx { bits = bits & 0x7fff }
-                while bits != 0 {
-                    let i = row + x + bits.trailing_zeros().to_u64()
-                    bits = bits & (bits - 1)
-                    if vol.ids[i] == IGNORE || vol.ids[i + nx] == IGNORE { continue }
-                    let p = Pos.at(vol.min.x + (i - row).to_i32(), vol.min.y + y.to_i32(), vol.min.z + z.to_i32())
-                    if vol.mark[i] & LIQUID != 0 {
-                        if can_spread(vol, i, plane) { out.push(p) }
-                    } else {
-                        // The node above may be a column of its own, handled as a surface already.
-                        let top = y + 2 < ny && vol.ids[i + 2 * nx] != IGNORE && vol.mark[i + 2 * nx] & LIQUID == 0
-                        let spreads = can_spread(vol, i + nx, plane)
-                        if !(top && spreads) && (vol.mark[i] & FLOODABLE != 0 || (!top && spreads)) { out.push(Pos.at(p.x, p.y + 1, p.z)) }
-                    }
+    let from = out.len()
+    let y = ny - 1
+    while y > 0 {
+        y -= 1
+        let row = z * plane + y * nx
+        let lower = vol.rows[z * ny + y]
+        let upper = vol.rows[z * ny + y + 1]
+        if (lower.any | upper.any) & LIQUID == 0 || lower.all & upper.all & LIQUID != 0 { continue }
+        let x: u64 = 0
+        while x < nx {
+            // Liquid on exactly one side of the boundary between this row and the one above.
+            let edge = (std.simd.u8x16.load_slice(vol.mark, row + x) ^ std.simd.u8x16.load_slice(vol.mark, row + nx + x)) & liquid
+            let bits = (edge == liquid).bitmask()
+            if x == 0 { bits = bits & 0xfffe }
+            if x + 16 == nx { bits = bits & 0x7fff }
+            while bits != 0 {
+                let i = row + x + bits.trailing_zeros().to_u64()
+                bits = bits & (bits - 1)
+                if vol.ids[i] == IGNORE || vol.ids[i + nx] == IGNORE { continue }
+                let p = Pos.at(vol.min.x + (i - row).to_i32(), vol.min.y + y.to_i32(), vol.min.z + z.to_i32())
+                if vol.mark[i] & LIQUID != 0 {
+                    if can_spread(vol, i, plane) { out.push(p) }
+                } else {
+                    // The node above may be a column of its own, handled as a surface already.
+                    let top = y + 2 < ny && vol.ids[i + 2 * nx] != IGNORE && vol.mark[i + 2 * nx] & LIQUID == 0
+                    let spreads = can_spread(vol, i + nx, plane)
+                    if !(top && spreads) && (vol.mark[i] & FLOODABLE != 0 || (!top && spreads)) { out.push(Pos.at(p.x, p.y + 1, p.z)) }
                 }
-                x += 16
             }
+            x += 16
         }
-        if out.len() > from + 1 {
-            let part = out.slice(from, out.len())
-            part.sort_by { a, b => if a.x != b.x { a.x.cmp(b.x) } else { b.y.cmp(a.y) } }
-            for k in 0..part.len() { out[from + k] = part[k] }
-        }
+    }
+    if out.len() > from + 1 {
+        let part = out.slice(from, out.len())
+        part.sort_by { a, b => if a.x != b.x { a.x.cmp(b.x) } else { b.y.cmp(a.y) } }
+        for k in 0..part.len() { out[from + k] = part[k] }
     }
 }
 
@@ -272,8 +458,11 @@ priv fn can_spread(vol: Volume, i: u64, plane: u64) -> bool {
 /// box. `shadow` says whether what is above the area keeps the sun out.
 @overflow(wrap)
 pub fn light_box(nodes: Nodes, mut vol: Volume, lo: Pos, hi: Pos, water_level: i32, shadow: bool) {
-    let _ = classify(nodes, mut vol)
     let nx = vol.nx.to_u64()
+    let count = vol.nz.to_u64()
+    for z in 0..count { classify(nodes, mut vol, z) }
+    let f = Flood.new()
+    f.find_dim(nodes, vol)
     for z in lo.z..=hi.z { for x in lo.x..=hi.x {
         let i = vol.index(x, hi.y, z)
         // Above the box is nothing that could be known.
@@ -285,14 +474,17 @@ pub fn light_box(nodes: Nodes, mut vol: Volume, lo: Pos, hi: Pos, water_level: i
             i -= nx
         }
     } }
-    seed_glow(nodes, mut vol)
-    let f = Flood.new()
-    spread(mut vol, 0, mut f)
-    spread(mut vol, 4, mut f)
+    f.lit = Vec.filled(vol.rows.len(), 0)
+    for z in 0..count { seed_glow(nodes, mut vol, z) }
+    f.survey(vol, 0, vol.rows.len())
+    for z in 0..count { f.find_edges(vol, z) }
+    f.spread(mut vol, 0)
+    f.spread(mut vol, 4)
+    f.dim_lamps(nodes, mut vol)
 }
 
 /// The places in a box where a liquid can start to flow.
 pub fn flowing_in(nodes: Nodes, mut vol: Volume, mut out: Vec<Pos>) {
-    let _ = classify(nodes, mut vol)
-    find_flowing(vol, mut out)
+    for z in 0..vol.nz.to_u64() { classify(nodes, mut vol, z) }
+    for z in 0..vol.nz.to_u64() { find_flowing(vol, z, mut out) }
 }

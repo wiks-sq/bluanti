@@ -45,6 +45,28 @@ pub fn Pcg.range(mut p: Pcg, lo: i32, hi: i32) -> i32 {
     p.below((hi - lo + 1).cast_unsigned()).cast_signed() + lo
 }
 
+/// A range to draw many numbers from. Gives what [[Pcg.range]] does, without its slow divisions.
+@derive(Copy)
+pub struct Span { lo: i32, size: u32, reject: u32, scale: u64 }
+
+@overflow(wrap)
+pub fn Span.of(lo: i32, hi: i32) -> Span {
+    let size = (hi - lo + 1).cast_unsigned()
+    if size == 0 { return Span { lo, size, reject: 0, scale: 0 } }
+    Span { lo, size, reject: (0 - size) % size, scale: std.u64.MAX / size.to_u64() + 1 }
+}
+
+@inline
+@overflow(wrap)
+pub fn Span.draw(s: Span, mut r: Pcg) -> i32 {
+    if s.size == 1 { return s.lo }
+    let x = r.next()
+    while x < s.reject { x = r.next() }
+    if s.size == 0 { return x.cast_signed() + s.lo }
+    // The remainder of a division by `size`: `scale` is 2^64 / size rounded up, so the product has the part after the point.
+    std.u64.mul_hi(s.scale * x.to_u64(), s.size.to_u64()).to_u32().cast_signed() + s.lo
+}
+
 /// `PseudoRandom` in Luanti's `noise.h`.
 @derive(Copy)
 pub struct Lcg { priv state: i32 }
@@ -61,6 +83,24 @@ pub fn Lcg.next(mut p: Lcg) -> u32 {
 pub fn Lcg.range(mut p: Lcg, lo: i32, hi: i32) -> i32 {
     (p.next() % (hi - lo + 1).cast_unsigned()).cast_signed() + lo
 }
+
+/// What it takes to skip up to 31 numbers of an [[Lcg]] at once.
+pub struct Leaps { priv times: [u32; 32], priv plus: [u32; 32] }
+
+@overflow(wrap)
+pub fn Leaps.new() -> Leaps {
+    let l = Leaps { times: [1; 32], plus: [0; 32] }
+    for n in 1..32u64 {
+        l.times[n] = l.times[n - 1] * 1_103_515_245
+        l.plus[n] = l.plus[n - 1] * 1_103_515_245 + 12345
+    }
+    l
+}
+
+/// Leaves out `n` numbers.
+@inline
+@overflow(wrap)
+pub fn Lcg.skip(mut p: Lcg, l: Leaps, n: u64) { p.state = (p.state.cast_unsigned() * l.times[n] + l.plus[n]).cast_signed() }
 
 /// Precomputed odds of `k` in `n`, for drawing many times. Consumes the same numbers as `range(1, n) <= k`.
 @derive(Copy)
@@ -81,4 +121,13 @@ pub fn Odds.hit(o: Odds, mut r: Pcg) -> bool {
     let x = r.next()
     while x < o.reject { x = r.next() }
     o.always || x.to_u64() * o.scale < o.limit
+}
+
+/// Draws `count` times, up to 64, and sets a bit for each hit.
+@inline
+@overflow(wrap)
+pub fn Odds.hits(o: Odds, mut r: Pcg, count: u64) -> u64 {
+    let bits: u64 = 0
+    for k in 0..count { bits = bits | (if o.hit(mut r) { 1u64 } else { 0 }) << k }
+    bits
 }

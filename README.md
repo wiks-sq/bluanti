@@ -9,10 +9,10 @@ hours yet. See [PROGRESS.md](PROGRESS.md).
 
 ## What works
 
-- **Map generators v7 (with floatlands), v5, flat, carpathian, valleys, fractal and singlenode**, identical to Luanti
-  5.18.1 node for node, including light and rotation: terrain, mountains, rivers, biomes, tunnels, caverns, caves, all six
-  ore types, dungeons, decorations, schematics, dust, lighting.
-- They are checked on 177 map chunks in ten worlds, with the registered content of minetest_game and devtest. The only
+- **All map generators: v7 (with floatlands), v6, v5, flat, carpathian, valleys, fractal and singlenode**, identical to
+  Luanti 5.18.1 node for node, including light and rotation: terrain, mountains, rivers, biomes, tunnels, caverns, caves,
+  flowing mud, all six ore types, dungeons, decorations, schematics, trees, dust, lighting.
+- They are checked on 301 map chunks in sixteen worlds, with the registered content of minetest_game and devtest. The only
   differences are chests that minetest_game's Lua code adds afterwards.
 - **World files**: reads and writes `map.sqlite` with block format 29. All 7,207 blocks of the four reference worlds
   hold the same bytes after bluanti rewrites them, read back with the standard SQLite and zstd libraries. Older block
@@ -95,9 +95,8 @@ where everybody is, and most networks end before that.
 ## Not supported yet
 
 - Rollback recording. Functions about it answer as in a server that has it turned off.
-- The map generator v6. A world that was made with it is refused.
-- Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
-  its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
+- Schematic decorations and the trees of v6 roll their odds from a generator seeded per chunk. Luanti uses one seeded with
+  the time, so its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
 
 ## Running a server
 

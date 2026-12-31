@@ -1,0 +1,191 @@
+/// Trees of the generator v6, and the grass of its jungles.
+namespace bluanti
+
+/// Plants the trees. The original takes their random numbers from a generator that is seeded with the time, so they differ
+/// each time it makes a chunk. Here they come from the chunk's seed.
+@overflow(wrap)
+fn Maker.plant_trees(mut m: Maker, w: World, l: V6Land) {
+    let water = w.v7.water_level
+    if m.hi.y < water { return }
+    let r = Pcg.new(m.blockseed.to_u64())
+    let grass = Lcg.new(m.blockseed + 53)
+    let sx = m.hi.x - m.lo.x + 1
+    let side = sx / 8
+    for part in 0..64i32 {
+        let x0 = m.lo.x + part % 8 * side
+        let z0 = m.lo.z + part / 8 * side
+        let cx = x0 + side / 2
+        let cz = z0 + side / 2
+        let b = m.v6_biome(cx, cz)
+        if b == DESERT || b == TUNDRA { continue }
+        let count = ((side * side).to_f64() * l.tree_amount(cx, cz, w.seed).to_f64()).to_i32()
+        if b == JUNGLE {
+            count *= 4
+            // Grass comes first, because heights do not know of leaves.
+            let humidity = m.v6.humidity[((cz - m.vol.min.z) * m.vol.nx + (cx - m.vol.min.x)).to_u64()]
+            humidity = if humidity < 0.0 { 0.0 } else if humidity > 1.0 { 1.0 } else { humidity }
+            for _ in 0..(5.0 * humidity * count.to_f32()).to_i32() {
+                let x = grass.range(x0, x0 + side - 1)
+                let z = grass.range(z0, z0 + side - 1)
+                let y = m.height[(sx * (z - m.lo.z) + (x - m.lo.x)).to_u64()]
+                if y < water { continue }
+                let i = m.vol.index(x, y, z)
+                if m.vol.ids[i] == w.v6.grass { m.vol.place(w.nodes, i + m.vol.nx.to_u64(), w.v6.jungle_grass, 0) }
+            }
+        }
+        for _ in 0..count {
+            let x = r.range(x0, x0 + side - 1)
+            let z = r.range(z0, z0 + side - 1)
+            let y = m.height[(sx * (z - m.lo.z) + (x - m.lo.x)).to_u64()]
+            // Higher up there is no room for a tree.
+            if y < water || y > m.hi.y - 6 { continue }
+            let id = m.vol.ids[m.vol.index(x, y, z)]
+            if id != w.v6.dirt && id != w.v6.grass && id != w.v6.snowy_dirt { continue }
+            if b == JUNGLE { m.vol.jungle_tree(w.nodes, w.v6, Pos.at(x, y + 1, z), r.next()) } else if b == TAIGA { m.vol.pine_tree(w.nodes, w.v6, Pos.at(x, y, z), r.next()) } else {
+                let apples = r.range(0, 3) == 0 && l.apple_tree.at2(x.to_f32(), z.to_f32(), w.seed).to_f64() > 0.2
+                m.vol.round_tree(w.nodes, w.v6, Pos.at(x, y + 1, z), apples, r.next())
+            }
+        }
+    }
+}
+
+/// How many trees grow on a node on average.
+priv fn V6Land.tree_amount(l: V6Land, x: i32, z: i32, seed: i32) -> f32 {
+    let none: f32 = -0.39
+    let n = l.tree.at2(x.to_f32(), z.to_f32(), seed)
+    if n < none { 0.0 } else { (0.04 * (n - none).to_f64() / (1.0 - none.to_f64())).to_f32() }
+}
+
+/// The leaves around the top of a trunk, before they are put into the world.
+priv struct Crown {
+    /// From the first to the last node, counted from the top of the trunk.
+    lo: Pos
+    hi: Pos
+    /// 0 for nothing, 1 for leaves, 2 for snow.
+    cells: [u8; 490] = [0; 490]
+}
+
+@inline
+@overflow(wrap)
+priv fn Crown.at(c: Crown, x: i32, y: i32, z: i32) -> u64 {
+    (((z - c.lo.z) * (c.hi.y - c.lo.y + 1) + (y - c.lo.y)) * (c.hi.x - c.lo.x + 1) + (x - c.lo.x)).to_u64()
+}
+
+/// Leaves in a cube of `size` nodes.
+@overflow(wrap)
+priv fn Crown.cube(mut c: Crown, x: i32, y: i32, z: i32, size: i32) {
+    for dz in 0..size { for dy in 0..size { for dx in 0..size { c.cells[c.at(x + dx, y + dy, z + dz)] = 1 } } }
+}
+
+/// Leaves around the trunk's top and in some small cubes nearby.
+@overflow(wrap)
+priv fn Crown.grow(mut c: Crown, mut r: Lcg, cubes: i32) {
+    c.cube(-1, -1, -1, 3)
+    for _ in 0..cubes {
+        // The compiler of the original calls these from last to first.
+        let z = r.range(c.lo.z, c.hi.z - 1)
+        let y = r.range(c.lo.y, c.hi.y - 1)
+        let x = r.range(c.lo.x, c.hi.x - 1)
+        c.cube(x, y, z, 2)
+    }
+}
+
+/// Puts up a trunk and returns its highest place. Trees start low enough for all of their nodes to be in the box.
+@overflow(wrap)
+priv fn Volume.trunk(mut vol: Volume, nodes: Nodes, p: Pos, count: i32, id: u16) -> Pos {
+    let i = vol.index(p.x, p.y, p.z)
+    for _ in 0..count {
+        vol.place(nodes, i, id, 0)
+        i += vol.nx.to_u64()
+    }
+    Pos.at(p.x, p.y + count - 1, p.z)
+}
+
+@overflow(wrap)
+priv fn Volume.round_tree(mut vol: Volume, nodes: Nodes, n: V6Nodes, p: Pos, apples: bool, seed: u32) {
+    let r = Lcg.new(seed)
+    let top = vol.trunk(nodes, p, r.range(4, 5), n.tree)
+    let c = Crown { lo: Pos.at(-2, -1, -2), hi: Pos.at(2, 2, 2) }
+    c.grow(mut r, 7)
+    let k: u64 = 0
+    for z in c.lo.z..=c.hi.z { for y in c.lo.y..=c.hi.y {
+        let i = vol.index(top.x + c.lo.x, top.y + y, top.z + z)
+        for _ in c.lo.x..=c.hi.x {
+            if c.cells[k] == 1 && (vol.ids[i] == AIR || vol.ids[i] == IGNORE) {
+                let apple = r.range(0, 99) < 10
+                vol.place(nodes, i, if apples && apple { n.apple } else { n.leaves }, 0)
+            }
+            i += 1
+            k += 1
+        }
+    } }
+}
+
+@overflow(wrap)
+priv fn Volume.jungle_tree(mut vol: Volume, nodes: Nodes, n: V6Nodes, p: Pos, seed: u32) {
+    let r = Lcg.new(seed)
+    let nx = vol.nx.to_u64()
+    for x in -1..=1i32 { for z in -1..=1i32 {
+        if r.range(0, 2) == 0 { continue }
+        let i = vol.index(p.x + x, p.y, p.z + z)
+        if vol.ids[i - nx] == AIR { vol.place(nodes, i - nx, n.jungle_tree, 0) } else if vol.ids[i] == AIR { vol.place(nodes, i, n.jungle_tree, 0) }
+    } }
+    let top = vol.trunk(nodes, p, r.range(8, 12), n.jungle_tree)
+    let c = Crown { lo: Pos.at(-3, -2, -3), hi: Pos.at(3, 2, 3) }
+    c.grow(mut r, 30)
+    vol.hang(nodes, c, top, n.jungle_leaves, AIR)
+}
+
+@overflow(wrap)
+priv fn Volume.pine_tree(mut vol: Volume, nodes: Nodes, n: V6Nodes, p: Pos, seed: u32) {
+    let r = Lcg.new(seed)
+    let top = vol.trunk(nodes, p, r.range(9, 13), n.pine_tree)
+    let c = Crown { lo: Pos.at(-3, -6, -3), hi: Pos.at(3, 3, 3) }
+    for y in -1..=1i32 { c.branch(mut r, y, 2 - y) }
+    c.cells[c.at(0, 1, 0)] = 1
+    c.cells[c.at(0, 2, 0)] = 1
+    c.cells[c.at(0, 3, 0)] = 2
+    let highest: i32 = -6
+    for _ in 0..20i32 {
+        let x0 = r.range(-3, 2)
+        let y = r.range(-6, -5)
+        let z0 = r.range(-3, 2)
+        highest = std.num.max(highest, y)
+        for z in z0..=z0 + 1 { for x in x0..=x0 + 1 {
+            c.cells[c.at(x, y, z)] = 1
+            let above = c.at(x, y + 1, z)
+            if c.cells[above] == 0 { c.cells[above] = 2 }
+        } }
+    }
+    c.branch(mut r, highest + 1, 2)
+    c.branch(mut r, highest + 2, 1)
+    vol.hang(nodes, c, top, n.needles, n.snow)
+}
+
+/// A square of needles with gaps, and snow on it.
+@overflow(wrap)
+priv fn Crown.branch(mut c: Crown, mut r: Lcg, y: i32, reach: i32) {
+    for z in -reach..=reach { for x in -reach..=reach {
+        if r.range(0, 20) <= 19 - reach {
+            c.cells[c.at(x, y, z)] = 1
+            c.cells[c.at(x, y + 1, z)] = 2
+        }
+    } }
+}
+
+/// Puts leaves into the world where it is empty. `snow` may be replaced too.
+@overflow(wrap)
+priv fn Volume.hang(mut vol: Volume, nodes: Nodes, c: Crown, top: Pos, leaves: u16, snow: u16) {
+    let k: u64 = 0
+    for z in c.lo.z..=c.hi.z { for y in c.lo.y..=c.hi.y {
+        let i = vol.index(top.x + c.lo.x, top.y + y, top.z + z)
+        for _ in c.lo.x..=c.hi.x {
+            let id = vol.ids[i]
+            if c.cells[k] != 0 && (id == AIR || id == IGNORE || id == snow && vol.light[i] == 0 && vol.param2[i] == 0) {
+                vol.place(nodes, i, if c.cells[k] == 1 { leaves } else { snow }, 0)
+            }
+            i += 1
+            k += 1
+        }
+    } }
+}

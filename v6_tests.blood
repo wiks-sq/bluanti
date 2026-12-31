@@ -1,0 +1,136 @@
+/// The generator v6 does its work in rows of 16 nodes. These tests hold that against a port that goes node by node.
+namespace bluanti
+
+priv const STONE: u16 = 200
+priv const DIRT: u16 = 201
+priv const GRASS: u16 = 202
+priv const GRAVEL: u16 = 203
+priv const WATER: u16 = 204
+priv const PLANT: u16 = 205
+priv const SNOW: u16 = 206
+
+priv fn small_world(move l: V6Land) -> World {
+    let r = Registry.new()
+    r.nodes.define("mapgen_stone", STONE, WALKABLE | GROUND, 0, .None)
+    r.nodes.define("mapgen_dirt", DIRT, WALKABLE | GROUND, 0, .None)
+    r.nodes.define("mapgen_dirt_with_grass", GRASS, WALKABLE | GROUND, 0, .None)
+    r.nodes.define("mapgen_gravel", GRAVEL, WALKABLE | GROUND, 0, .None)
+    r.nodes.define("mapgen_water_source", WATER, LIQUID | CLEAR, 0, .None)
+    r.nodes.define("mapgen_junglegrass", PLANT, CLEAR | SUN, 0, .None)
+    r.nodes.define("mapgen_snow", SNOW, WALKABLE | CLEAR | SUN, 0, .None)
+    r.finish(5, V7 { land: Land.V6(l) })
+}
+
+/// A box with rough land, mud of all kinds, holes, plants and parts that do not exist yet.
+priv fn rough_land(seed: u32) -> Maker {
+    let m = Maker.new(32, 32, 32)
+    m.aim(Pos.at(-32, 48, 16))
+    let r = Lcg.new(seed)
+    let holes = r.range(5, 60)
+    let step = r.range(1, 9)
+    for z in 0..64i32 {
+        let h = r.range(10, 50)
+        for x in 0..64i32 {
+            h = std.num.clamp(h + r.range(-step, step), 2, 60)
+            let mud = r.range(0, 7)
+            for y in 0..64i32 {
+                let i = m.vol.index(m.vol.min.x + x, m.vol.min.y + y, m.vol.min.z + z)
+                let id = if y > h + 3 { AIR } else if y > h { [AIR, PLANT, SNOW, WATER, AIR, AIR][r.range(0, 5).to_u64()] } else if y > h - mud { [DIRT, DIRT, DIRT, GRASS, GRAVEL][r.range(0, 4).to_u64()] } else { STONE }
+                if r.range(0, holes) == 0 { id = AIR }
+                if r.range(0, 900) == 0 { id = IGNORE }
+                m.vol.put(i, id, r.range(0, 3).to_u8())
+                m.vol.light[i] = r.range(0, 15).to_u8()
+            }
+        }
+    }
+    m
+}
+
+priv fn muddy(id: u16) -> bool { id == DIRT || id == GRASS }
+priv fn World.firm(w: World, id: u16) -> bool { w.nodes.has(id, WALKABLE) }
+
+/// `MapgenV6::flowMud` and `moveMud` as they are in the original.
+priv fn Maker.flow_plainly(mut m: Maker, w: World) {
+    let nx = m.vol.nx.to_u64()
+    for k in 0..2 { for a in 1..63i32 { for b in 1..63i32 {
+        let x = m.vol.min.x + if k == 0 { b } else { 63 - b }
+        let z = m.vol.min.z + if k == 0 { a } else { 63 - a }
+        let y = m.hi.y + 1
+        while y > m.lo.y {
+            y -= 1
+            let i = m.vol.index(x, y, z)
+            let id = m.vol.ids[i]
+            if !muddy(id) && id != GRAVEL { continue }
+            if muddy(id) {
+                m.vol.ids[i] = DIRT
+                if !muddy(m.vol.ids[i - nx]) { continue }
+            }
+            if w.firm(m.vol.ids[i + nx]) { continue }
+            for d in [Pos.at(0, 0, 1), Pos.at(1, 0, 0), Pos.at(0, 0, -1), Pos.at(-1, 0, 0)] {
+                let to = m.vol.index(x + d.x, y, z + d.z)
+                if w.firm(m.vol.ids[to]) || w.firm(m.vol.ids[to - nx]) { continue }
+                to -= nx
+                let row = y - 1
+                let lost = false
+                loop {
+                    row -= 1
+                    if row < m.vol.min.y { lost = true; break }
+                    to -= nx
+                    if m.vol.ids[to] == IGNORE { lost = true; break }
+                    if w.firm(m.vol.ids[to]) { break }
+                }
+                if lost { break }
+                to += nx
+                m.vol.ids[to] = m.vol.ids[i]
+                m.vol.light[to] = m.vol.light[i]
+                m.vol.param2[to] = m.vol.param2[i]
+                m.vol.put(i, AIR, 0)
+                if x >= m.hi.x || x <= m.lo.x || z >= m.hi.z || z <= m.lo.z {
+                    for start in [i, to] {
+                        let up = start + nx
+                        while up < m.vol.ids.len() && m.vol.ids[up] != AIR && m.vol.ids[up] != WATER && m.vol.ids[up] != IGNORE {
+                            m.vol.put(up, AIR, 0)
+                            up += nx
+                        }
+                    }
+                }
+                break
+            }
+        }
+    } } }
+}
+
+test "mud flows like in the original" {
+    let w = small_world(V6Land {})
+    for seed in 1..25u32 {
+        let fast = rough_land(seed)
+        let plain = rough_land(seed)
+        let before = fast.vol.ids.clone()
+        fast.need_mud_notes()
+        for z in 0..64u64 { fast.survey_slice(w, z) }
+        fast.flow_mud(w)
+        plain.flow_plainly(w)
+        assert before != fast.vol.ids
+        assert fast.vol.ids == plain.vol.ids && fast.vol.light == plain.vol.light && fast.vol.param2 == plain.vol.param2
+    }
+}
+
+test "caves are made again in the same places" {
+    let w = small_world(V6Land {})
+    let m = Maker.new(80, 80, 80)
+    m.aim(Pos.at(-32, -32, -32))
+    m.make(w)
+    let notes = m.vol.notes.len()
+    assert notes > 0 && notes % 4 == 0
+    for k in 0..notes / 2 { assert m.vol.notes[k].at == m.vol.notes[notes / 2 + k].at }
+}
+
+test "chunks of v6 have to be cubes" {
+    let c = Config { own: Settings.new(), game: Settings.new(), defaults: Settings.new(), path: "", map: Settings.parse("mg_name = v6\nmgv6_spflags = nojungles,flat\nmgv6_freq_beach = 0.5"), map_defaults: Settings.new() }
+    let v = V7.read(c)?
+    let .V6(l) = v.land else { assert false; return }
+    assert l.flat && !l.jungles && l.snow && l.freq_beach == 0.5
+    assert c.map.set("chunksize", "(5,3,5)")
+    let why = try { let _ = V7.read(c)?; "" } catch { BadWorld { why } => why }
+    assert why.contains("v6")
+}

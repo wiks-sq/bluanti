@@ -70,9 +70,9 @@ pub fn place_ores(w: World, mut vol: Volume, blockseed: u32, lo: Pos, hi: Pos, b
                 .Scatter => o.scatter(w, mut vol, seed, a, b, biome_of)
                 .Sheet => o.sheet(w, mut vol, seed, a, b, biome_of, mut s)
                 .Puff => o.puff(w, mut vol, seed, a, b, biome_of, mut s)
-                .Blob => o.blob(mut vol, seed, a, b, biome_of, mut fa)
+                .Blob => o.blob(w, mut vol, seed, a, b, biome_of, mut fa)
                 .Vein => o.vein(w, mut vol, seed, a, b, biome_of, mut fa, mut fb)
-                .Stratum => o.stratum(mut vol, seed, a, b, biome_of, mut s)
+                .Stratum => o.stratum(w, mut vol, seed, a, b, biome_of, mut s)
             }
         }
         seed += 1
@@ -92,31 +92,42 @@ priv fn Ore.scatter(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos
     let r = Pcg.new(seed.to_u64())
     let n = o.size
     if n < 1 { return }
-    let odds = Odds.of(std.num.max(o.num_ores, 0).to_u32(), (n * n * n).to_u32())
+    let count = (n * n * n).to_u64()
+    let odds = Odds.of(std.num.max(o.num_ores, 0).to_u32(), count.to_u32())
+    let across = Span.of(a.x, b.x - n + 1)
+    let up = Span.of(a.y, b.y - n + 1)
+    let along = Span.of(a.z, b.z - n + 1)
+    // How far each node of a cluster is from the first one.
+    let steps: Vec<u32> = []
+    for z in 0..n { for y in 0..n { for x in 0..n { steps.push((((z * vol.ny) + y) * vol.nx + x).to_u32()) } } }
     for _ in 0..volume_of(a, b) / o.scarcity {
-        let x0 = r.range(a.x, b.x - n + 1)
-        let y0 = r.range(a.y, b.y - n + 1)
-        let z0 = r.range(a.z, b.z - n + 1)
+        let x0 = across.draw(mut r)
+        let y0 = up.draw(mut r)
+        let z0 = along.draw(mut r)
         if o.use_noise && o.noise.at3(x0.to_f32(), y0.to_f32(), z0.to_f32(), w.seed) < o.threshold { continue }
         if !o.lives_in(biome_of, column_of(a, b, x0, z0)) { continue }
-        for z in z0..z0 + n {
-            for y in y0..y0 + n {
-                let i = vol.index(x0, y, z)
-                for _ in 0..n {
-                    if odds.hit(mut r) && o.fits(vol.ids[i]) { vol.put(i, o.id, o.param2) }
-                    i += 1
-                }
+        let first = vol.index(x0, y0, z0)
+        let done: u64 = 0
+        while done < count {
+            // Drawing the odds of many nodes before looking at any keeps the processor from guessing wrong at each.
+            let part = std.num.min(count - done, 64)
+            let hits = odds.hits(mut r, part)
+            while hits != 0 {
+                let i = first + steps[done + hits.trailing_zeros()].to_u64()
+                hits = hits & (hits - 1)
+                if o.fits(vol.ids[i]) { vol.place(w.nodes, i, o.id, o.param2) }
             }
+            done += part
         }
     }
 }
 
 @overflow(wrap)
-priv fn Ore.column(o: Ore, mut vol: Volume, x: i32, y0: i32, y1: i32, z: i32) {
+priv fn Ore.column(o: Ore, w: World, mut vol: Volume, x: i32, y0: i32, y1: i32, z: i32) {
     for y in y0..=y1 {
         if !vol.contains(x, y, z) { continue }
         let i = vol.index(x, y, z)
-        if o.fits(vol.ids[i]) { vol.put(i, o.id, o.param2) }
+        if o.fits(vol.ids[i]) { vol.place(w.nodes, i, o.id, o.param2) }
     }
 }
 
@@ -146,7 +157,7 @@ priv fn Ore.sheet(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, 
             let height = r.range(o.column_min, o.column_max)
             let mid = (start.to_f32() + n).to_i32()
             let y0 = std.num.max(a.y.to_f32(), mid.to_f32() - height.to_f32() * (1.0 - o.column_mid)).to_i32()
-            o.column(mut vol, x, y0, std.num.min(b.y, y0 + height - 1), z)
+            o.column(w, mut vol, x, y0, std.num.min(b.y, y0 + height - 1), z)
         }
     }
 }
@@ -182,22 +193,25 @@ priv fn Ore.puff(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, b
                 y0 = y1
                 y1 = t
             }
-            o.column(mut vol, x, y0, y1, z)
+            o.column(w, mut vol, x, y0, y1, z)
         }
     }
 }
 
 @overflow(wrap)
-priv fn Ore.blob(o: Ore, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut f: Field) {
+priv fn Ore.blob(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut f: Field) {
     let r = Pcg.new((seed + 2404).to_u64())
     let n = o.size
     let side = n.to_u64()
     let half = n / 2
+    let across = Span.of(a.x, b.x - n + 1)
+    let up = Span.of(a.y, b.y - n + 1)
+    let along = Span.of(a.z, b.z - n + 1)
     let row: Vec<f32> = Vec.filled(side, 0.0)
     for k in 0..volume_of(a, b) / o.scarcity {
-        let x0 = r.range(a.x, b.x - n + 1)
-        let y0 = r.range(a.y, b.y - n + 1)
-        let z0 = r.range(a.z, b.z - n + 1)
+        let x0 = across.draw(mut r)
+        let y0 = up.draw(mut r)
+        let z0 = along.draw(mut r)
         if !o.lives_in(biome_of, column_of(a, b, x0, z0)) { continue }
         let ready = false
         for z in 0..n {
@@ -219,7 +233,7 @@ priv fn Ore.blob(o: Ore, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [
                     let dy = (y - half).to_f32()
                     let dz = (z - half).to_f32()
                     if row[x.to_u64()] - (dx * dx + dy * dy + dz * dz).sqrt() / n.to_f32() < o.threshold { continue }
-                    vol.put(i, o.id, o.param2)
+                    vol.place(w.nodes, i, o.id, o.param2)
                 }
             }
         }
@@ -249,14 +263,14 @@ priv fn Ore.vein(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, b
                 }
                 let roll = r.next().to_f32() / 2_147_483_648.0 - 1.0
                 if contour(one[x]) * contour(two[x]) + roll * o.random_factor < o.threshold { continue }
-                vol.put(at + x, o.id, o.param2)
+                vol.place(w.nodes, at + x, o.id, o.param2)
             }
         }
     }
 }
 
 @overflow(wrap)
-priv fn Ore.stratum(o: Ore, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut s: Scratch) {
+priv fn Ore.stratum(o: Ore, w: World, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of: [u16], mut s: Scratch) {
     let r = Pcg.new((seed + 4234).to_u64())
     let mids: Vec<f32> = if o.use_noise { plane(o.noise, 0, a, b, mut s) } else { [] }
     let thick: Vec<f32> = if o.use_thickness_noise { plane(o.thickness_noise, 0, a, b, mut s) } else { [] }
@@ -277,7 +291,7 @@ priv fn Ore.stratum(o: Ore, mut vol: Volume, seed: u32, a: Pos, b: Pos, biome_of
                 if r.range(1, o.scarcity.cast_signed()) != 1 { continue }
                 if !vol.contains(x, y, z) { continue }
                 let k = vol.index(x, y, z)
-                if o.fits(vol.ids[k]) { vol.put(k, o.id, o.param2) }
+                if o.fits(vol.ids[k]) { vol.place(w.nodes, k, o.id, o.param2) }
             }
         }
     }
