@@ -23,6 +23,8 @@ pub linear struct Post {
     priv orders: std.sync.Channel<Order>
     priv news: std.sync.Channel<News>
     priv waker: std.sys.Waker
+    /// Whether there are orders that the thread has not been woken for.
+    priv given: bool
     priv thread: std.sys.Thread<()>
     pub port: u16
 }
@@ -36,8 +38,8 @@ priv const NEW_PEERS: u32 = 30
 /// How much news may wait for the server.
 priv const BACKLOG: u64 = 100_000
 /// Rounds begin at least this many nanoseconds apart. With many clients something arrives all the time, and taking care of
-/// what came in a millisecond at once is much cheaper than waking up for every datagram.
-priv const ROUND: u64 = MS
+/// what came in a few milliseconds at once is much cheaper than waking up for every datagram. A step takes 90.
+priv fn round_length(clients: u64) -> u64 { MS + std.num.min(clients, 80) * MS / 20 }
 
 /// Listens on `address`, or on all of the computer's IPv4 addresses when it is empty. Port 0 takes any free one.
 pub fn Post.open(address: str, port: u16) -> Post needs { Mailmen, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Threads } fails { BadWorld } {
@@ -67,7 +69,7 @@ pub fn Post.open(address: str, port: u16) -> Post needs { Mailmen, std.sys.Clock
     let news: std.sync.Channel<News> = std.sync.Channel.new(BACKLOG)
     let kit = PostKit { fd: move fd, poller, orders: orders.with_receiver(|r| r.share()), news: news.sink(), seed }
     match std.sys.Thread.spawn(move kit, std.sys.Thread.Options { name: .Some("post") }, { move kit => work(move kit) }) {
-        .Ok(thread) => Post { orders: move orders, news: move news, waker, thread: move thread, port: taken }
+        .Ok(thread) => Post { orders: move orders, news: move news, waker, given: false, thread: move thread, port: taken }
         .Err(refusal) => {
             let std.sys.Thread.SpawnError { arg, error } = move refusal
             PostKit.drop(move arg)
@@ -89,8 +91,15 @@ priv fn PostKit.drop(move kit: PostKit) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Gives an order. [[Post.flush]] makes the thread look at it.
-pub fn Post.give(p: Post, move order: Order) { let _ = p.orders.send(order) }
-pub fn Post.flush(p: Post) { p.waker.wake() }
+pub fn Post.give(mut p: Post, move order: Order) {
+    let _ = p.orders.send(order)
+    p.given = true
+}
+/// Most messages of clients need no answer, and then nobody has to wake up.
+pub fn Post.flush(mut p: Post) {
+    if p.given { p.waker.wake() }
+    p.given = false
+}
 
 /// The next news, waiting for at most `ns` nanoseconds.
 pub fn Post.next(p: Post, ns: u64) -> Option<News> {
@@ -100,7 +109,7 @@ pub fn Post.next(p: Post, ns: u64) -> Option<News> {
 
 /// Says goodbye to all clients and stops.
 pub fn Post.close(move p: Post) {
-    let Post { orders, news, waker, thread, port: _ } = move p
+    let Post { orders, news, waker, given: _, thread, port: _ } = move p
     std.sync.Channel.close(orders)
     std.sync.Channel.close(news)
     waker.wake()
@@ -169,8 +178,9 @@ priv fn work(move kit: PostKit) needs { Mailmen, std.sys.Clock, std.sys.Net, std
             break
         }
         now = std.sys.Clock.now()
-        if now - began < ROUND {
-            std.sys.Clock.sleep(std.time.nanos(ROUND - (now - began)))
+        let round = round_length(desk.callers.len())
+        if now - began < round {
+            std.sys.Clock.sleep(std.time.nanos(round - (now - began)))
             now = std.sys.Clock.now()
         }
         began = now
