@@ -118,7 +118,7 @@ function E.flow_chunk() flow(2) end
 -- Active block modifiers ---------------------------------------------------------------------------------------------
 
 local modifiers = {}
-local round_timer = { left = 0 }
+local round_timer = E.every("abm_interval", 1, 0.1, 30)
 local function read_modifiers()
 	for number, def in pairs(core.registered_abms) do
 		local kinds, near, not_near = named_nodes(def.nodenames), named_nodes(def.neighbors), named_nodes(def.without_neighbors)
@@ -175,7 +175,7 @@ local function run_modifiers(interval)
 	end
 end
 function E.step_modifiers(dtime)
-	local interval = f32(tonumber(core.settings:get("abm_interval")) or 1)
+	local interval = round_timer.wanted()
 	round_timer.left = f32(round_timer.left + dtime)
 	if round_timer.left < interval then return end
 	round_timer.left = f32(round_timer.left - interval)

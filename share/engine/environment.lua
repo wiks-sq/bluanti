@@ -4,10 +4,15 @@ local ffi, f32, tonumber = E.ffi, E.f32, tonumber
 local arshift = bit.arshift
 local world
 
--- Seconds between two rounds of something, like Luanti's IntervalLimiter.
-local function every(name, default)
-	return { left = 0, wanted = function() return f32(tonumber(core.settings:get(name)) or default) end }
+-- Seconds between two rounds of something, like Luanti's IntervalLimiter. Read once, and kept between `least` and `most`.
+local function every(name, default, least, most)
+	local seconds
+	return { left = 0, wanted = function()
+		seconds = seconds or f32(math.max(least or -math.huge, math.min(tonumber(core.settings:get(name)) or default, most or math.huge)))
+		return seconds
+	end }
 end
+E.every = every
 local function due(timer, dtime, divider)
 	timer.left = f32(timer.left + dtime)
 	local wanted = f32(timer.wanted() / (divider or 1))
@@ -15,7 +20,7 @@ local function due(timer, dtime, divider)
 	timer.left = f32(timer.left - wanted)
 	return true
 end
-local blocks_timer, node_timer = every("active_block_mgmt_interval", 2), every("nodetimer_interval", 0.2)
+local blocks_timer, node_timer = every("active_block_mgmt_interval", 2), every("nodetimer_interval", 0.2, 0.1, 1)
 local sweep_timer = { left = 0, wanted = function() return 0.5 end }
 -- Right after the start and when somebody joins, blocks are looked at more often, so that players do not wait.
 local haste = 10

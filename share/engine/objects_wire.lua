@@ -271,26 +271,13 @@ local function note_sent(s, body)
 	ffi.copy(sent.speed, body.speed, 12)
 	ffi.copy(sent.turned, body.turned, 12)
 end
--- After the step of an object that somebody sees: what they should hear about it.
-function E.tell_object(s, dtime)
-	local changed, body = s.changed, E.body_of(s)
-	if next(changed) then
-		if changed.properties then tell(s, write_properties, s) end
-		if changed.texture_mod then tell(s, write_texture_mod, s) end
-		tell_rest(s, changed)
-		s.changed = {}
-	end
-	if s.player then
-		if changed.position then put_position(s, body, true, false) end
-		if changed.physics then tell(s, write_physics, s) end
-		return
-	end
+local function tell_movement(s, body, dtime)
 	s.since_sent = (s.since_sent or 0) + dtime
 	if s.parent then return end
 	if not s.sent then note_sent(s, body) end
 	local sent, smooth, last = s.sent, true, false
-	if changed.position then
-		smooth, last = changed.position == "smooth", true
+	if s.changed.position then
+		smooth, last = s.changed.position == "smooth", true
 	else
 		-- Small movements wait until they add up or some time has passed.
 		local least = s.since_sent > 1 and 0.1 or s.since_sent > 0.2 and 0.5 or 2
@@ -301,6 +288,32 @@ function E.tell_object(s, dtime)
 	s.precision, s.since_sent = distance(body.pos, sent.pos), 0
 	note_sent(s, body)
 	put_position(s, body, smooth, last)
+end
+-- When somebody sees an object for the first time. They have just heard everything about it except how it moves.
+local function first_seen(s)
+	s.changed = {}
+	if s.player then return end
+	local body = E.body_of(s)
+	note_sent(s, body)
+	ffi.fill(s.sent.speed, 12)
+	s.since_sent, s.precision = 0, 0
+	tell_movement(s, body, 0)
+end
+-- After the step of an object that somebody sees: what they should hear about it.
+function E.tell_object(s, dtime)
+	local changed, body = s.changed, E.body_of(s)
+	if next(changed) then
+		if changed.properties then tell(s, write_properties, s) end
+		if changed.texture_mod then tell(s, write_texture_mod, s) end
+		tell_rest(s, changed)
+	end
+	if s.player then
+		if changed.position then put_position(s, body, true, false) end
+		if changed.physics then tell(s, write_physics, s) end
+	else
+		tell_movement(s, body, dtime)
+	end
+	if next(changed) then s.changed = {} end
 end
 
 -- Who sees what ------------------------------------------------------------------------------------------------------
@@ -321,6 +334,8 @@ function E.unwatch(c)
 end
 
 local function setting_number(name) return tonumber(core.settings:get(name)) or 0 end
+-- Objects that nobody saw until this step.
+local fresh = {}
 -- Tells a client which objects have come near it and which have gone.
 local function look_around(c, me)
 	local known = c.known
@@ -355,6 +370,7 @@ local function look_around(c, me)
 		came = came or {}
 		came[#came + 1] = s
 		known[s.id] = s
+		if not s.watchers then fresh[#fresh + 1] = s end
 		s.watchers = (s.watchers or 0) + 1
 	end
 	E.each_object_near(place, near * 10, function(s) if not s.player then meet(s) end end)
@@ -383,6 +399,10 @@ function E.send_objects()
 			local me = E.object_state(c.player)
 			if me then look_around(c, me) end
 		end
+	end
+	for i, s in ipairs(fresh) do
+		first_seen(s)
+		fresh[i] = nil
 	end
 	if #talking == 0 then return end
 	for _, s in ipairs(talking) do

@@ -42,7 +42,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `share/engine/database.lua` | Players, accounts and mod storage on disk |
 | `share/builtin/` | Luanti's own Lua code, unchanged. Never edit it |
 | `parity.blood`, `speed.blood`, `main.blood` | Comparison, timing, command line |
-| `tools/wire/` | A client that records what a server sends, and the comparison of two recordings (`./dev wire`) |
+| `tools/wire/` | A client that records what a server sends, and the comparison of two recordings (`./dev wire`); `play.txt` is what it does for `./dev play` |
 | `tools/reference/` | The real Luanti in Docker, the mod that dumps its definitions, and the games `probe` and `nature` that run in both servers |
 | `vendor/`, `tools/bsqlite.patch` | LuaJIT and Blood's SQLite package, both made by `./dev setup`; the change to the latter |
 

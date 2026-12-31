@@ -1,0 +1,117 @@
+# What the test client does in both servers for ./dev play. Around the player at (0, 16, 64) the ground is 14 or 15 high.
+chat /giveme default:pick_steel
+chat /giveme default:cobble 30
+chat /giveme default:torch 5
+chat /giveme default:chest
+chat /giveme default:furnace
+chat /giveme default:sand 9
+chat /giveme default:coal_lump 4
+chat /giveme doors:door_wood
+chat /giveme bucket:bucket_water
+chat /giveme default:apple 3
+chat /giveme default:sign_wall_wood 2
+chat /giveme no:such
+chat /giveme default:shovel_steel
+# Nodes on the ground and on each other.
+item 1
+place -2 15 66 -2 16 66
+place -2 16 66 -2 17 66
+place -2 17 66 -1 17 66
+item 2
+place -1 17 66 -1 17 65
+place -2 15 67 -2 16 67
+# A chest: open it, put something in, try to dig it, take it out.
+item 3
+place 0 15 66 0 16 66
+place 0 16 66 0 17 66
+action Move 7 current_player main 1 nodemeta:0,16,66 main 3
+action Move 100 nodemeta:0,16,66 main 3 current_player main 20
+action MoveSomewhere 2 current_player main 1 nodemeta:0,16,66 main
+fields default:chest quit=true
+item 0
+dig 0 16 66 0 17 66
+action Move 2 nodemeta:0,16,66 main 0 current_player main 1
+action Move 0 nodemeta:0,16,66 main 0 current_player main 1
+dig 0 16 66 0 17 66
+# Digging, also with the wrong tool, what cannot be reached and what is not there.
+dig -1 17 66 -1 17 65
+dig -2 17 66 -2 17 65
+action Move 1 current_player main 12 current_player main 3
+item 3
+dig 0 14 63 0 15 63
+dig 0 14 64 0 15 64
+item 12
+dig 1 14 64 1 15 64
+item 0
+dig 200 14 63 200 15 63
+dig 0 17 63 0 18 63
+# Sand falls when what holds it is gone.
+item 5
+place -3 15 66 -3 16 66
+place -3 16 66 -3 17 66
+place -3 17 66 -3 18 66
+item 3
+dig -3 16 66 -3 17 66
+wait 2
+# Dropping, all at once and more than there is, and picking up.
+action Drop 2 current_player main 5
+action Drop 0 current_player main 6
+action Drop 1 current_player main 30
+wait 1
+# A furnace makes glass.
+item 4
+place 1 13 62 1 14 62
+action Move 3 current_player main 5 nodemeta:1,14,62 src 0
+chat /giveme default:coal_lump 4
+action Move 2 current_player main 4 nodemeta:1,14,62 fuel 0
+# Crafting: eight cobble around nothing are a furnace.
+action Move 1 current_player main 1 current_player craft 0
+action Move 1 current_player main 1 current_player craft 1
+action Move 1 current_player main 1 current_player craft 2
+action Move 1 current_player main 1 current_player craft 3
+action Move 1 current_player main 1 current_player craft 5
+action Move 1 current_player main 1 current_player craft 6
+action Move 1 current_player main 1 current_player craft 7
+action Move 1 current_player main 1 current_player craft 8
+action Craft 1 current_player
+# A door, open and shut.
+item 7
+place -1 13 62 -1 14 62
+place -1 14 62 -1 14 61
+wait 1
+place -1 14 62 -1 14 61
+place -1 15 62 -1 15 61
+# A sign with a text, water in a hole.
+action Move 1 current_player main 10 current_player main 7
+place -2 14 63 -2 15 63
+node -2 15 63 text=Hello
+node -2 15 63 text=Hello%20again quit=true
+action Move 1 current_player main 8 current_player main 4
+item 4
+place 0 13 63 0 14 63
+wait 2
+place 0 14 63 0 15 63
+wait 2
+# Forms of the player, and what makes no sense.
+fields - sfinv_nav_tabs=2
+fields - key_enter_field=craftguide_filter craftguide_filter=stone
+fields no:such a=b
+fields - quit=true
+action Move 5 current_player main 40 current_player main 1
+action Move 5 current_player nothing 0 current_player main 1
+action Move 5 player:nobody main 0 current_player main 1
+action Drop 1 nodemeta:0,16,66 main 0
+action nonsense
+item 40
+item 9
+use
+action Move 3 current_player main 9 current_player main 1
+item 1
+use
+use
+chat /clearinv
+chat /time 12:00
+chat /nothing
+chat /killme
+fields __builtin:death btn_respawn=true
+wait 3

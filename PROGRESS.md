@@ -18,19 +18,21 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   four lines above, 40,699 calls give Luanti's results
 - [x] devtest's unit tests that need no player pass. Left out: `lint_json_files`, which checks files of the main menu
 - [x] The map's own settings (`map_meta.txt`), also when mods change them
-- [ ] Mod storage on disk
+- [x] Mod storage on disk: each server reads what the other wrote
 - [x] Block format 29, zstd, `map.sqlite`: every block of the four reference worlds is unchanged after bluanti rewrites it
-- [ ] Let the real Luanti run on a world bluanti saved; time loading and saving on both sides
+- [x] The real Luanti runs on worlds bluanti saved: blocks, players, accounts, mod storage, times. Second half of
+  `./dev wire` and `./dev play`
+- [ ] Time loading and saving on both sides
 - [ ] Save in the background. Packing uses all cores, but writing to `map.sqlite` still stops the server: 17 us per block
 - [ ] Unload blocks nobody needs
 - [x] Network: reliable UDP, login (SRP), definitions, media, block sending. A test client logs in, gets the world and
   chats
 - [x] Network: a client that joins, chats and looks around gets the same messages from Luanti and from here, blocks
-  included, when both start from a world that Luanti saved. Left out: which objects it hears of (0x31, 0x32)
-- [ ] Network: dig, place, move items, craft and use forms with the test client in both servers
+  included, when both start from a world that Luanti saved
+- [x] Network: the same while it digs, places, moves items, crafts, cooks and uses forms (`./dev play`)
+- [ ] Network: fighting, particles, mod channels, attached objects, several players at once
 - [ ] A real client joins, walks, digs and places
 - [x] Active and loading block modifiers, liquids, falling nodes: about 27,000 lines of what happens, step by step, are the same
-- [ ] Chests and furnaces in use
 - [ ] Load test against Luanti: players, blocks per second, step time, memory
 - [ ] Deployment: service file, backups, configuration
 - [ ] Generator with many threads: only 4 times faster than Luanti with 14 threads. It needs less memory traffic

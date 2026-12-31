@@ -454,6 +454,8 @@ handlers[0x43] = { STARTED, function(c)
 	E.send_all()
 	E.log(3, ("%s [%s] joins game. List of players: %s"):format(c.name, c.address, table.concat(names_in_game(), " ")))
 	c.state, c.viewing = ACTIVE, true
+	-- How many chat messages it may send now, and when it last sent one.
+	c.chat_left, c.last_chat = 5, os.time()
 	E.add_viewer(c)
 	local names = names_in_game()
 	message(0x56)
@@ -499,10 +501,10 @@ end
 local function may_chat(c)
 	local limit = setting_number("chat_message_limit_per_10sec")
 	local now = os.time()
-	local passed = now - (c.last_chat or 0)
+	local passed = now - c.last_chat
 	c.last_chat = now
 	if limit <= 0 then return true end
-	c.chat_left = math.min((c.chat_left or 0) + passed * limit / 8, limit)
+	c.chat_left = math.min(c.chat_left + passed * limit / 8, limit)
 	if c.chat_left < 1 then
 		c.chat_over = (c.chat_over or 0) + 1
 		return false, c.chat_over > setting_number("chat_message_limit_trigger_kick")

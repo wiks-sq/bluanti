@@ -4,7 +4,7 @@
 The goal is a server that official Luanti 5.18 clients can join and that runs existing games, at ten times the speed.
 
 **Status: early.** The world generator is done, games load, and their Lua code runs. The network code is new: a test client
-logs in and receives the world, but no official client has been tried yet. See [PROGRESS.md](PROGRESS.md).
+plays in it as in Luanti, but no official client has been tried yet. See [PROGRESS.md](PROGRESS.md).
 
 ## What works
 
@@ -24,10 +24,12 @@ logs in and receives the world, but no official client has been tried yet. See [
 - **What nodes do by themselves**: flowing liquids, active and loading block modifiers, falling nodes. In 12 random
   landscapes every round of flowing changes the same nodes in the same order as in Luanti, floods and mods that interfere
   included, and falling nodes are in the same places in every step.
-- **Network**: Luanti's reliable UDP protocol, SRP logins, definitions, media and blocks. A test client that joins, chats
-  and looks around gets the same messages from both servers, starting from a world that Luanti saved. Not compared yet:
-  which objects it hears of, and anything it does with nodes and items. The server listens on 127.0.0.1
-  unless `bind_address` says otherwise, and accepts protocol 54 only, which is that of 5.18.
+- **Network**: Luanti's reliable UDP protocol, SRP logins, definitions, media and blocks. A test client gets the same
+  from both servers, starting from a world that Luanti saved: it joins, digs, places, fills a chest, cooks, crafts, opens
+  a door, writes a sign, pours water, drops items, eats, dies, and tries what is not allowed. Afterwards the real Luanti
+  opens the worlds that both have saved, and they are the same to it. Where moving objects are on the way is not
+  compared here. The server listens on 127.0.0.1 unless `bind_address` says otherwise, and accepts protocol 54 only,
+  which is that of 5.18.
 
 ## Speed
 
@@ -60,7 +62,8 @@ With many threads bluanti is limited by the speed of the memory, and still far f
 ## Not supported yet
 
 - Rollback recording. Functions about it answer as in a server that has it turned off.
-- Digging, placing, inventories, forms, sounds and particles are written but not yet compared with Luanti.
+- Fighting, particles, mod channels, attached objects and several players at once are written but not yet compared with
+  Luanti over the network.
 - Floatlands and the other map generators (v5, v6, carpathian, valleys, flat, fractal). `singlenode` works.
 - Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
   its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
@@ -84,6 +87,7 @@ Python 3.14.
 ./dev speed        # times the generators of both
 ./dev explore      # times both complete servers while they generate a large area
 ./dev wire         # joins both servers with a test client and compares every message
+./dev play         # the same while the client digs, places, crafts, cooks and fills in forms
 ./dev gate         # everything that must pass before a commit
 ```
 

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """A Luanti client without graphics. It joins a server, does what a script says and records every message it gets.
 
-client.py PORT NAME SECONDS OUT [--password P] [--do SCRIPT] [--media] [--host H]
+client.py PORT NAME SECONDS OUT [--password P] [--do SCRIPT] [--media] [--host H] [--pace S]
 
-SCRIPT has steps separated by ';'. Each runs a second after the one before unless `wait` says otherwise:
-  chat TEXT | pos X Y Z [PITCH YAW] | keys BITS | item N | wait S | dig X Y Z X2 Y2 Z2 | place X Y Z X2 Y2 Z2
-  punch ID | rightclick ID | use | action TEXT | fields FORM KEY=VALUE.. | node X Y Z KEY=VALUE.. | respawn | raw HEX
-OUT gets one JSON object per line: {"t": seconds, "lane": n, "cmd": number, "data": hex}.
+SCRIPT is a file, or steps separated by ';'. Lines that start with # are left out. Each step runs PACE seconds after the one
+before unless `wait` says otherwise. `dig` takes a second:
+  chat TEXT | pos X Y Z [PITCH YAW] | keys BITS | item N | wait S | dig X Y Z X2 Y2 Z2 (also startdig, enddig) | place X Y Z X2 Y2 Z2
+  punch ID | rightclick ID | use | action TEXT | fields FORM KEY=VALUE.. | node X Y Z KEY=VALUE.. | raw HEX
+The FORM - is the player's own, the one of the inventory, and a VALUE has %20 for spaces. OUT gets one JSON object per line: {"t": seconds, "lane": n, "cmd": number, "data": hex}.
 """
 import argparse, hashlib, json, os, random, select, socket, struct, sys, time
 from compression import zstd
@@ -205,10 +206,7 @@ class Player:
         elif what == "item":
             self.item = int(rest[0])
             self.say(0x37, struct.pack(">H", self.item), 0)
-        elif what == "dig":
-            self.interact(0, node(rest))
-            time.sleep(1)
-            self.interact(2, node(rest))
+        elif what == "enddig": self.interact(2, node(rest))
         elif what == "startdig": self.interact(0, node(rest))
         elif what == "place": self.interact(3, node(rest))
         elif what == "punch": self.interact(0, b"\x00\x02" + struct.pack(">H", int(rest[0])))
@@ -216,9 +214,9 @@ class Player:
         elif what == "use": self.interact(4, b"\x00\x00")
         elif what == "action": self.say(0x31, " ".join(rest).encode(), 0)
         elif what in ("fields", "node"):
-            head = struct.pack(">3h", *map(int, rest[:3])) + text(b"") if what == "node" else text(rest[0].encode())
+            head = struct.pack(">3h", *map(int, rest[:3])) + text(b"") if what == "node" else text(rest[0].strip("-").encode())
             pairs = [p.split("=", 1) for p in rest[3 if what == "node" else 1:]]
-            body = b"".join(text(k.encode()) + long_text(v.encode()) for k, v in pairs)
+            body = b"".join(text(k.encode()) + long_text(v.replace("%20", " ").encode()) for k, v in pairs)
             self.say(0x3b if what == "node" else 0x3c, head + struct.pack(">H", len(pairs)) + body, 0)
         elif what == "raw":
             data = bytes.fromhex(rest[0])
@@ -235,11 +233,20 @@ def main():
     p.add_argument("--do", default="")
     p.add_argument("--media", action="store_true")
     p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--pace", type=float, default=1.0)
+    p.add_argument("--tail", type=float, help="leave this many seconds after the last step")
     p.add_argument("--loss", type=float, default=0.0)
     a = p.parse_args()
+    script = a.do
+    if os.path.exists(script):
+        with open(script) as f: script = ";".join(line for line in f.read().splitlines() if not line.startswith("#"))
+    steps = []
+    for words in filter(None, (s.split() for s in script.split(";"))):
+        if words[0] == "dig": steps += [["startdig", *words[1:]], ["wait", "1"], ["enddig", *words[1:]]]
+        else: steps.append(words)
     with open(a.out, "w") as record:
         player = Player(a.host, int(a.port), a.name, a.password, a.media, record, a.loss)
-        steps, next_step = [s.split() for s in a.do.split(";") if s.strip()], None
+        next_step = None
         end = time.monotonic() + float(a.seconds)
         while time.monotonic() < end and not player.net.closed and player.denied is None:
             player.step(0.02)
@@ -248,12 +255,14 @@ def main():
             if next_step is None: next_step = now + 1
             if steps and now >= next_step:
                 step = steps.pop(0)
-                next_step = now + (float(step[1]) if step[0] == "wait" else 1)
+                if not steps and a.tail is not None: end = min(end, now + a.tail)
+                next_step = now + (float(step[1]) if step[0] == "wait" else a.pace)
                 if step[0] != "wait": player.do(step)
         player.leave()
+    if steps: print(f"{len(steps)} steps were left, next: {' '.join(steps[0])}")
     print(f"joined after {player.joined and round(player.joined, 2)} s, {player.blocks} blocks, {player.net.bytes} bytes"
           + (f", denied: {player.denied}" if player.denied is not None else "") + (", closed by the server" if player.net.closed else ""))
-    return 0 if player.joined and not player.denied else 1
+    return 0 if player.joined and not player.denied and not steps else 1
 
 
 if __name__ == "__main__": sys.exit(main())
