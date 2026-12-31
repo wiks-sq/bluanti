@@ -427,10 +427,12 @@ local function nodes(undefined)
 	W.long(list)
 end
 
--- Both definitions, compressed. They stay the same while the server runs, except when old blocks bring unknown nodes.
+-- Both definitions, compressed. They stay the same while the server runs, except when old blocks bring unknown nodes or
+-- a mod registers something late, which Luanti discourages but tells to clients that join afterwards.
 local ready, known
 function E.definitions()
 	local undefined, count = undefined_nodes()
+	if E.definitions_changed then E.definitions_changed, ready, known = false, nil, nil end
 	if count ~= known then
 		ready = { items = ready and ready.items or core.compress(W.aside(items), "zstd"), nodes = core.compress(W.aside(nodes, undefined), "zstd") }
 		known = count

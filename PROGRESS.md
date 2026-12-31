@@ -31,7 +31,7 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   included, when both start from a world that Luanti saved
 - [x] Network: the same while it digs, places, moves items, crafts, cooks and uses forms (`./dev play`)
 - [ ] Network: fighting, particles, mod channels, attached objects, several players at once
-- [ ] A real client joins, walks, digs and places
+- [x] The official client joins, walks, digs, places and opens its inventory (`./dev client`)
 - [x] Active and loading block modifiers, liquids, falling nodes: about 27,000 lines of what happens, step by step, are the same
 - [ ] Load test against Luanti: players, blocks per second, step time, memory
 - [ ] Deployment: service file, backups, configuration

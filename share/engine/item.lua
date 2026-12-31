@@ -28,6 +28,7 @@ E.node_ids, E.node_names = node_ids, node_names
 function core.register_item_raw(def)
 	if type(def) ~= "table" then error("bad argument #1 to 'register_item_raw' (table expected)", 2) end
 	local name = text(def.name, 1)
+	E.definitions_changed = true
 	local stack_max = tonumber(def.stack_max) or 99
 	defs[id_of(name)] = { tool = def.type == "tool", node = def.type == "node", stack_max = stack_max == 0 and 1 or stack_max, def = def,
 		caps = type(def.tool_capabilities) == "table" and E.read_caps(def.tool_capabilities) or nil,
@@ -45,6 +46,7 @@ function core.register_item_raw(def)
 end
 function core.unregister_item_raw(name)
 	defs[id_of(text(name, 1))] = nil
+	E.definitions_changed = true
 end
 function core.register_alias_raw(name, to)
 	name, to = text(name, 1), text(to, 2)

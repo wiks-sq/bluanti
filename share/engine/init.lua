@@ -74,3 +74,6 @@ E.finish_loading()
 E.loading = false
 E.open_world()
 E.prepare_jobs()
+-- Work that the first client would otherwise wait for, and with it everybody who is there. Luanti does it now as well.
+E.definitions()
+for _, name in ipairs(E.media_named("")) do E.media_digest(name) end

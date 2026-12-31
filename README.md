@@ -4,7 +4,8 @@
 The goal is a server that official Luanti 5.18 clients can join and that runs existing games, at ten times the speed.
 
 **Status: early.** The world generator is done, games load, and their Lua code runs. The network code is new: a test client
-plays in it as in Luanti, but no official client has been tried yet. See [PROGRESS.md](PROGRESS.md).
+plays in it as in Luanti, and the official client joins, walks, digs, places and crafts, but nobody has played on it for
+hours yet. See [PROGRESS.md](PROGRESS.md).
 
 ## What works
 
@@ -88,6 +89,7 @@ Python 3.14.
 ./dev explore      # times both complete servers while they generate a large area
 ./dev wire         # joins both servers with a test client and compares every message
 ./dev play         # the same while the client digs, places, crafts, cooks and fills in forms
+./dev client       # the official client joins on a hidden screen and takes pictures
 ./dev gate         # everything that must pass before a commit
 ```
 
