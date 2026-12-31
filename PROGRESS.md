@@ -35,7 +35,11 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [ ] Network: fighting, particles, mod channels, attached objects, several players at once
 - [x] The official client joins, walks, digs, places and opens its inventory (`./dev client`)
 - [x] Active and loading block modifiers, liquids, falling nodes: about 27,000 lines of what happens, step by step, are the same
-- [ ] Load test against Luanti: players, blocks per second, step time, memory
+- [x] Load test against Luanti: players, blocks per second, step time, memory (`./dev load`)
+- [x] Choosing blocks for clients: what was found out about a place is remembered until something changes, and rays are
+  followed eight at a time. The search costs a fifth of the processor time it took before, and its choices are the same as
+  those of Luanti's method, step by step
+- [ ] Many players: only about 2.5 times less processor time than Luanti. Sending is the largest part now
 - [ ] Deployment: service file, backups, configuration
 - [ ] Generator with many threads: only 4 times faster than Luanti with 14 threads. It needs less memory traffic
 - [ ] Further speedups until measurements show none are left

@@ -33,6 +33,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `lane.blood`, `post.blood`, `net_calls.blood` | One client's reliable and split messages; the thread that owns the socket; what Lua calls to send |
 | `srp.blood`, `sql.blood` | Logins without sending passwords; SQLite for Lua (players, accounts, mod storage) |
 | `viewers.blood`, `viewer_calls.blood` | Which block each client gets next, and node changes for those who have them |
+| `sight.blood`, `recall.blood` | What hides a block from a camera; what is remembered about the places around each client |
 | `settings.blood`, `mods.blood` | Configuration files; finding a game's mods and their loading order |
 | `host.blood`, `native/` | Blood functions that Lua calls, and the C glue to LuaJIT. `native/bridge.def` lists every one |
 | `share/engine/` | The Lua side of the engine: sandbox, item stacks, inventories, crafting, definitions |
@@ -44,6 +45,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `share/builtin/` | Luanti's own Lua code, unchanged. Never edit it |
 | `parity.blood`, `speed.blood`, `main.blood` | Comparison, timing, command line |
 | `tools/wire/` | A client that records what a server sends, and the comparison of two recordings (`./dev wire`); `play.txt` is what it does for `./dev play` |
+| `tools/load/` | A crowd of test clients that walks around on both servers, and what that costs (`./dev load`) |
 | `tools/client/` | What the official client does on a hidden screen (`./dev client`) |
 | `tools/reference/` | The real Luanti in Docker, the mod that dumps its definitions, and the games `probe` and `nature` that run in both servers |
 | `vendor/`, `tools/bsqlite.patch` | LuaJIT and Blood's SQLite package, both made by `./dev setup`; the change to the latter |

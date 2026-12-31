@@ -65,6 +65,17 @@ earlier when there are more than 65,000.
 With many threads bluanti is limited by the speed of the memory, and still far from ten times Luanti. Repeat this with
 `./dev explore`. Luanti runs in Docker on the same computer.
 
+Players who walk away from each other through a finished world and look around, in processor cores used:
+
+| Players | Luanti | bluanti | Less |
+|---|---|---|---|
+| 10 | 0.31 | 0.12 | 2.5× |
+| 40 | 0.80 | 0.31 | 2.6× |
+| 80 | 1.47 | 0.63 | 2.4× |
+
+With 80 players the longest step took 0.18 s in bluanti and 0.49 s in Luanti. With 10 players, where this was counted, both
+sent the same number of new blocks (277 and 280 a second), and Luanti sent another 69 again. bluanti needs more memory here, 290 MB against 120 MB. Repeat this with `./dev load`.
+
 ## Not supported yet
 
 - Rollback recording. Functions about it answer as in a server that has it turned off.
@@ -92,6 +103,7 @@ Python 3.14.
 ./dev threads      # checks that several threads make the same world as one
 ./dev speed        # times the generators of both
 ./dev explore      # times both complete servers while they generate a large area
+./dev load         # measures both servers with 10, 40 and 80 players
 ./dev wire         # joins both servers with a test client and compares every message
 ./dev play         # the same while the client digs, places, crafts, cooks and fills in forms
 ./dev client       # the official client joins on a hidden screen and takes pictures

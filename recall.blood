@@ -1,0 +1,191 @@
+/// What the server remembers about the places around each viewer, so that it does not find out the same things in every
+/// step. All of it is bits, one for each block in a cube around the viewer.
+namespace bluanti
+
+/// 32 places in a row from west to east. All but `hid` and `seen` may be forgotten at any time.
+@derive(Copy)
+pub struct Row {
+    /// The client has the block, or it is on its way.
+    pub done: u32 = 0
+    /// In memory and generated.
+    pub there: u32 = 0
+    /// Nothing but air, and too far away to be sent.
+    pub airy: u32 = 0
+    /// Hidden from the camera as it is now.
+    pub covered: u32 = 0
+    /// Found hidden since the search last went to another distance. Luanti does not ask again until then.
+    pub hid: u32 = 0
+    /// Has been in sight, which nobody told the block yet.
+    pub seen: u32 = 0
+}
+
+@derive(std.Default)
+pub struct Recall {
+    pub rows: Vec<Row> = []
+    /// The cube has `1 << bits` blocks on each side, and a block is where the last bits of its position say. With 0 there is one
+    /// row for whichever place is being looked at.
+    pub bits: i32 = 0
+    pub center: Pos = Pos {}
+    priv camera: Pos = Pos {}
+    priv air_from: i32 = 0
+    /// Whether anything is `covered`.
+    priv covers: bool = false
+    /// Places that count as `hid` but are not in the rows.
+    priv kept: Set<u64> = Set.new()
+    /// When the blocks were last told that they had been in sight.
+    pub told: f64 = 0.0
+}
+
+/// How many bits the places need that are up to `far` blocks away, or up to one more for rays. 0 when that would be too much.
+pub fn bits_for(far: i32) -> i32 { if far + 2 < 16 { 5 } else if far + 2 < 32 { 6 } else { 0 } }
+
+/// Whether another centre or range makes [[Recall.turn]] forget everything. What was in sight has to be told before.
+pub fn Recall.moves(r: Recall, center: Pos, far: i32, air_from: i32) -> bool {
+    r.rows.is_empty() || r.center != center || r.bits != bits_for(far) || r.air_from != air_from
+}
+
+/// Gets ready for a look from `camera` at the places up to `far` from `center`.
+pub fn Recall.turn(mut r: Recall, center: Pos, camera: Pos, far: i32, air_from: i32) {
+    if r.moves(center, far, air_from) {
+        for i in 0..r.rows.len() {
+            let left = r.rows[i].hid
+            while left != 0 {
+                let _ = r.kept.insert(place_key(r.place(i, std.u32.trailing_zeros(left))))
+                left = left & (left - 1)
+            }
+        }
+        r.bits = bits_for(far)
+        r.center = center
+        r.air_from = air_from
+        r.rows = Vec.filled(if r.bits == 0 { 1 } else { 1u64 << (3 * r.bits - 5).to_u64() }, Row {})
+        r.covers = false
+    } else if camera != r.camera { r.uncover_all() }
+    r.camera = camera
+}
+
+/// The row of a place and its bit there.
+@inline
+@overflow(wrap)
+pub fn Recall.spot(r: Recall, p: Pos) -> (u64, u32) {
+    if r.bits == 0 { return (0, 1) }
+    let mask = (1 << r.bits) - 1
+    let row = (((p.z & mask) << r.bits | (p.y & mask)) << (r.bits - 5)) | ((p.x & mask) >> 5)
+    (row.to_u64(), 1u32 << (p.x & 31).to_u32())
+}
+
+/// The place of a bit in a row. Must not be asked when `bits` is 0.
+@overflow(wrap)
+pub fn Recall.place(r: Recall, row: u64, bit: u32) -> Pos {
+    let (mask, half) = ((1 << r.bits) - 1, 1 << (r.bits - 1))
+    let n = row.to_i32()
+    let words = r.bits - 5
+    let at = Pos.at((n & ((1 << words) - 1)) << 5 | bit.to_i32(), n >> words & mask, n >> (words + r.bits))
+    let c = r.center
+    Pos.at(c.x + ((at.x - c.x + half) & mask) - half, c.y + ((at.y - c.y + half) & mask) - half, c.z + ((at.z - c.z + half) & mask) - half)
+}
+
+/// Whether the cube has a bit of its own for the place.
+@overflow(wrap)
+priv fn Recall.holds(r: Recall, p: Pos) -> bool {
+    let half = 1 << (r.bits - 1)
+    let (x, y, z) = (p.x - r.center.x + half, p.y - r.center.y + half, p.z - r.center.z + half)
+    r.bits != 0 && !r.rows.is_empty() && (x | y | z) & ~((1 << r.bits) - 1) == 0
+}
+
+/// Whether a place counts as hidden without looking again.
+pub fn Recall.was_hid(r: Recall, p: Pos) -> bool {
+    let (row, bit) = r.spot(p)
+    r.rows[row].hid & bit != 0 || (!r.kept.is_empty() && r.kept.contains(place_key(p)))
+}
+
+/// Remembers that a place is hidden, and for how it is now if `exact`.
+pub fn Recall.hide(mut r: Recall, p: Pos, exact: bool) {
+    if r.bits == 0 {
+        let _ = r.kept.insert(place_key(p))
+        return
+    }
+    let (row, bit) = r.spot(p)
+    r.rows[row].hid = r.rows[row].hid | bit
+    if exact {
+        r.rows[row].covered = r.rows[row].covered | bit
+        r.covers = true
+    }
+}
+
+/// The search goes to another distance, so hidden places have to be looked at again.
+pub fn Recall.unhide(mut r: Recall) {
+    for i in 0..r.rows.len() { r.rows[i].hid = 0 }
+    if !r.kept.is_empty() { r.kept.clear() }
+}
+
+/// The client does not have the block any more.
+pub fn Recall.lacks(mut r: Recall, p: Pos) {
+    if r.rows.is_empty() { return }
+    let (row, bit) = r.spot(p)
+    r.rows[row].done = r.rows[row].done & ~bit
+}
+
+/// Whether the block was in sight without having been told. Then it counts as told.
+pub fn Recall.tell(mut r: Recall, p: Pos) -> bool {
+    if !r.holds(p) { return false }
+    let (row, bit) = r.spot(p)
+    let seen = r.rows[row].seen & bit != 0
+    r.rows[row].seen = r.rows[row].seen & ~bit
+    seen
+}
+
+/// More changes than this make the viewer look at everything again.
+priv const FEW: u64 = 8
+
+priv fn Recall.uncover_all(mut r: Recall) {
+    if r.covers { for i in 0..r.rows.len() { r.rows[i].covered = 0 } }
+    r.covers = false
+}
+
+/// Forgets what may be different after the blocks in `changed` came, went or got other nodes. `camera` is where the next look
+/// will be from.
+pub fn Recall.refresh(mut r: Recall, changed: [Pos], all: bool, camera: Pos) {
+    if r.bits == 0 || r.rows.is_empty() { return }
+    if all || camera != r.camera { r.uncover_all() }
+    if all {
+        for i in 0..r.rows.len() {
+            r.rows[i].there = 0
+            r.rows[i].airy = 0
+        }
+        return
+    }
+    let near: u64 = 0
+    for p in changed { if r.holds(p) {
+        let (row, bit) = r.spot(p)
+        r.rows[row].there = r.rows[row].there & ~bit
+        r.rows[row].airy = r.rows[row].airy & ~bit
+        if !r.covers { continue }
+        near += 1
+        if near <= FEW { r.uncover(p) } else { r.uncover_all() }
+    } }
+}
+
+/// Whether a ray from the block `camera` to somewhere in the block `target` can cross `there`, along one axis. Rays end up to a
+/// node outside of the target.
+@inline
+@overflow(wrap)
+fn crosses(camera: i32, there: i32, target: i32) -> bool {
+    let far = there - camera
+    if far >= 2 { target >= there - 1 } else if far <= -2 { target <= there + 1 } else { true }
+}
+
+/// Forgets what is hidden behind the block at `p`.
+@overflow(wrap)
+priv fn Recall.uncover(mut r: Recall, p: Pos) {
+    let c = block_of(r.camera)
+    let words = 1u64 << (r.bits - 5).to_u64()
+    // Which places in a row are concerned is the same for all rows.
+    let across: [u32; 2] = [0, 0]
+    for w in 0..words { for bit in 0..32u32 { if crosses(c.x, p.x, r.place(w, bit).x) { across[w] = across[w] | 1u32 << bit } } }
+    let i: u64 = 0
+    while i < r.rows.len() {
+        let at = r.place(i, 0)
+        if crosses(c.y, p.y, at.y) && crosses(c.z, p.z, at.z) { for w in 0..words { r.rows[i + w].covered = r.rows[i + w].covered & ~across[w] } }
+        i += words
+    }
+}

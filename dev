@@ -13,10 +13,11 @@
 #   threads     generate with several threads and check that the result is what one thread makes
 #   speed       time the generator on the same chunks, both implementations
 #   explore     time complete servers while a mod has a large area generated
+#   load        let 10, 40 and 80 test clients walk around on each server, and measure what that costs
 #   wire        join both servers with the same client and compare every message they send
 #   play        the same while the client digs, places, crafts, cooks and fills in forms
 #   client      let the official Luanti client join, dig and place on a hidden screen, and take pictures
-#   gate        everything above but speed, explore, wire, play and client: run before every commit
+#   gate        everything above but speed, explore, load, wire, play and client: run before every commit
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 export PATH="$HOME/.blood/bin:$PATH"
@@ -92,6 +93,7 @@ threads() {
   return $failed
 }
 explore() { LUANTI_REF=$cache ./tools/explore.sh 14; }
+load() { LUANTI_REF=$cache ./tools/load/run.sh 10 40 80; }
 wire() { ./tools/wire/wire.sh "$cache/wire" "$cache/minetest_game" 12 singer "chat hello"; }
 # The player may use commands that give items, as often as it likes.
 play() { EXTRA_SETTINGS=$'default_privs = interact, shout, give, settime\nchat_message_limit_per_10sec = 0' PACE=0.3 TAIL=4 ./tools/wire/wire.sh "$cache/play" "$cache/minetest_game" 80 singer tools/wire/play.txt; }
@@ -119,7 +121,7 @@ together() {
 gate() { setup; together check tests build; together parity resave threads api nature defs; echo "gate: ok"; }
 
 case ${1:-} in
-  setup | check | build | reference | parity | api | nature | defs | resave | threads | speed | explore | wire | play | client | gate) "$1" ;;
+  setup | check | build | reference | parity | api | nature | defs | resave | threads | speed | explore | load | wire | play | client | gate) "$1" ;;
   test) tests ;;
   *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

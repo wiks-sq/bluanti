@@ -23,6 +23,11 @@ pub struct WorldMap {
     pub version: u32
     /// Seconds for which the world has been running.
     pub now: f64 = 0.0
+    /// Places of blocks that came, went or got other nodes since viewers were last asked. Those after the first
+    /// [[MOST_CHANGES]] are missing.
+    pub changes: Vec<Pos> = []
+    /// Pages of [[Outlook]] whose blocks have left.
+    pub loose_pages: Vec<u32> = []
     /// Slots filled since [[show]] last told Lua about them.
     pub fresh: Vec<u32>
 }
@@ -99,6 +104,22 @@ priv fn WorldMap.enter(mut m: WorldMap, p: Pos, slot: u32) {
     m.slots[i] = slot
 }
 
+pub const MOST_CHANGES: u64 = 4096
+
+/// Notes that a block came, went or got other nodes.
+@inline
+pub fn WorldMap.note_change(mut m: WorldMap, p: Pos) {
+    let n = m.changes.len()
+    if n < MOST_CHANGES && (n == 0 || m.changes[n - 1] != p) { m.changes.push(p) }
+}
+
+/// Somebody needs the block at `p`, if there is one, so it stays in memory.
+@inline
+pub fn WorldMap.touch(mut m: WorldMap, p: Pos) {
+    let slot = m.find(p)
+    if slot != NOWHERE { m.blocks[slot.to_u64()].used = m.now }
+}
+
 /// Puts a block where there is none yet and returns its slot.
 @overflow(wrap)
 pub fn WorldMap.insert(mut m: WorldMap, p: Pos, move b: Block) -> u32 {
@@ -122,6 +143,7 @@ pub fn WorldMap.insert(mut m: WorldMap, p: Pos, move b: Block) -> u32 {
     m.blocks[slot.to_u64()].used = m.now
     m.enter(p, slot)
     m.fresh.push(slot)
+    m.note_change(p)
     for d in 0..6u64 {
         let other = m.find(p.plus(AROUND[d]))
         m.near[slot.to_u64()][d] = other
@@ -157,8 +179,12 @@ pub fn WorldMap.take(mut m: WorldMap, slot: u32) -> Block {
     m.keys[hole] = 0
     m.slots[hole] = NOWHERE
     m.free.push(slot)
+    m.note_change(p)
     m.count -= 1
     m.version += 1
+    if m.blocks[slot.to_u64()].page >= FIRST_PAGE { m.loose_pages.push(m.blocks[slot.to_u64()].page) }
+    m.blocks[slot.to_u64()].page = 0
+    m.blocks[slot.to_u64()].page_since = .None
     std.mem.replace(mut m.blocks[slot.to_u64()], Block.empty())
 }
 
@@ -208,6 +234,7 @@ pub fn WorldMap.write(mut m: WorldMap, vol: Volume) {
         vol.take_block(p, mut m.blocks[s].ids, mut m.blocks[s].light, mut m.blocks[s].param2)
         m.blocks[s].dirty = true
         m.blocks[s].edition += 1
+        m.note_change(p)
         if bx > 0 && by > 0 && bz > 0 && bx < ex - 1 && by < ey - 1 && bz < ez - 1 { m.blocks[s].generated = true }
     } } }
 }

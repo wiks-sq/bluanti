@@ -290,8 +290,12 @@ pub fn Live.unload(mut w: Live, passed: f64, patience: f64) -> Vec<Pos> needs { 
         if w.saving.at >= all { w.saving.at = 0 }
         let s = w.saving.at
         w.saving.at += 1
+        if w.map.blocks[s].ids.is_empty() || w.map.now - w.map.blocks[s].used <= limit { continue }
+        if w.audience.saw(w.map.places[s]) {
+            w.map.blocks[s].used = w.map.now
+            continue
+        }
         let b: view Block = w.map.blocks[s]
-        if b.ids.is_empty() || w.map.now - b.used <= limit { continue }
         if b.stale {
             w.map.blocks[s].dirty = true
             continue

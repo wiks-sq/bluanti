@@ -52,6 +52,9 @@ pub struct Block {
     /// The kinds of nodes in it, as of the edition `counted`; see [[Block.count_kinds]].
     pub kinds: Vec<Tally> = []
     priv counted: Option<u32> = .None
+    /// The page of [[Outlook]] that tells which nodes are solid, as of an edition.
+    pub page: u32 = 0
+    pub page_since: Option<u32> = .None
     /// A bit for each node that is queued because of a liquid. Empty as long as none was.
     pub wet: Vec<u64> = []
     /// When somebody last needed the block, by [[WorldMap.now]].
@@ -89,6 +92,34 @@ pub fn Block.blank() -> Block { Block { ids: Vec.filled(BLOCK, IGNORE), light: V
 
 /// Takes the place of a block that left memory.
 pub fn Block.empty() -> Block { Block { ids: [], light: [], param2: [] } }
+
+/// Which nodes of a block stop light, one bit each, and how many do.
+@overflow(wrap)
+pub fn Block.solid_bits(b: Block, nodes: Nodes) -> ([u64; 64], u64) {
+    let out: [u64; 64] = [0; 64]
+    let last = b.ids[0]
+    let stops = nodes.optics[last.to_u64()] & CLEAR == 0
+    let count: u64 = 0
+    let row: u64 = 0
+    while row < BLOCK {
+        let part: u64 = 0
+        // Most rows are like the node before them.
+        if equal16(b.ids, row, last) == 0xffff { part = if stops { 0xffff } else { 0 } } else {
+            for i in 0..16u64 {
+                let id = b.ids[row + i]
+                if id != last {
+                    last = id
+                    stops = nodes.optics[id.to_u64()] & CLEAR == 0
+                }
+                if stops { part = part | 1u64 << i }
+            }
+        }
+        out[row >> 6] = out[row >> 6] | part << (row & 63)
+        count += part.popcount()
+        row += 16
+    }
+    (out, count)
+}
 
 /// How many nodes of a kind a block has.
 @derive(Copy)

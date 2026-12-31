@@ -166,6 +166,7 @@ pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8, kind:
     let new = w.world.nodes.optics[id.to_u64()]
     let light = w.map.blocks[s].light[i]
     w.map.blocks[s].ids[i] = id
+    w.map.note_change(block_of(p))
     w.map.blocks[s].param2[i] = param2
     if old == new {
         w.map.blocks[s].light[i] = if new & CLEAR != 0 { light } else { param1 }
@@ -279,6 +280,7 @@ pub fn Live.copy_in(mut w: Live, area: Box3, ids: [u16], mut light: [u8], param2
         }
         w.map.blocks[s].dirty = true
         w.map.blocks[s].edition += 1
+        w.map.note_change(p)
         w.outdate(p, false)
     } } }
     if relight {

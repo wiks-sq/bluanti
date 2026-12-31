@@ -1,0 +1,348 @@
+/// What hides a block from somebody. Ported from `Map::isBlockOccluded`, and made faster without changing any answer.
+namespace bluanti
+
+/// How long the steps of a ray are, and how far from the camera each one begins, as `Map::isOccluded` adds it up.
+priv const STRIDES: [f32; 128] = steps(true)
+priv const STEPS: [f32; 128] = steps(false)
+priv fn steps(lengths: bool) -> [f32; 128] {
+    let out: [f32; 128] = [0.0; 128]
+    let at: f32 = 10.0
+    let step: f32 = 12.0
+    for i in 0..128u64 {
+        out[i] = if lengths { step } else { at }
+        at += step
+        step *= 1.05
+    }
+    out
+}
+
+/// Rays to corners and middles of blocks end this much before them.
+priv const SHORT: f32 = 160.0 * 1.732
+
+/// Every eighth step.
+priv const EIGHTHS: [f32; 8] = [STEPS[8], STEPS[16], STEPS[24], STEPS[32], STEPS[40], STEPS[48], STEPS[56], STEPS[64]]
+
+/// In the dense way of looking, this much at both ends of a ray counts, and the number of steps in the first part.
+priv const DENSE: f32 = 2.0 * 16.0 * 1.732 * 10.0
+priv const DENSE_STEPS: u64 = dense_steps()
+priv fn dense_steps() -> u64 {
+    let n: u64 = 0
+    while STEPS[n] < DENSE { n += 1 }
+    n
+}
+
+/// Pages that many blocks share. A block that is not in memory is clear, except at the end of a dense look.
+priv const ALL_CLEAR: u32 = 0
+priv const MISSING: u32 = 1
+priv const ALL_SOLID: u32 = 2
+/// Nobody looked at the block since [[Outlook.aim]].
+priv const UNMET: u32 = 3
+/// Pages from here on belong to one block.
+pub const FIRST_PAGE: u32 = 4
+
+/// What is solid around a camera. Each block is looked up once.
+pub struct Outlook {
+    /// The page of each block of a cube with `1 << bits` on each side. A block is where the last bits of its position say.
+    priv pages: Vec<u32> = []
+    priv bits: i32 = 0
+    /// Pages of 64 numbers with one bit for each node, set if it stops light.
+    priv solid: Vec<u64> = []
+    /// The step at which the last ray was stopped. The next one is likely to be stopped near it.
+    priv hint: u64 = 0
+}
+
+/// Turns to another camera, or to a map that has changed. `far` is how many blocks away the ones are that it will be asked
+/// about.
+pub fn Outlook.aim(mut o: Outlook, camera: Pos, far: i32) {
+    o.bits = bits_for(far)
+    if beyond(camera, WORLD_END + 100) { o.bits = 0 }
+    if o.bits == 0 { return }
+    if o.solid.is_empty() { for page in 0..FIRST_PAGE { for _ in 0..64u64 { o.solid.push(if page == ALL_SOLID { ~0u64 } else { 0 }) } } }
+    let size = 1u64 << (3 * o.bits).to_u64()
+    if o.pages.len() != size { o.pages = Vec.filled(size, UNMET) } else { std.slice.fill(mut o.pages, UNMET) }
+}
+
+/// Whether other nodes hide a whole block from the camera.
+pub fn Outlook.hides(mut o: Outlook, mut m: WorldMap, nodes: Nodes, block: Pos, camera: Pos, dense: bool) -> bool {
+    if o.bits == 0 { return m.hides_slowly(nodes, block, camera, dense) }
+    let lo = node_in(block, 0)
+    let (x, beside_x) = facing_side(camera.x, lo.x)
+    let (y, beside_y) = facing_side(camera.y, lo.y)
+    let (z, beside_z) = facing_side(camera.z, lo.z)
+    // The nearest node of the block, unless that is a corner or the camera is inside.
+    if (beside_x || beside_y || beside_z) && !(beside_x && beside_y && beside_z) {
+        if !o.stopped(mut m, nodes, camera, Pos.at(x, y, z), 1.0, dense) { return false }
+    }
+    o.stopped(mut m, nodes, camera, Pos.at(lo.x + 8, lo.y + 8, lo.z + 8), SHORT, dense) && o.corners_stopped(mut m, nodes, camera, lo, dense)
+}
+
+/// [[node_near]] for eight numbers. They are inside of the world, so nothing has to wrap around.
+@inline
+priv fn nodes_near(v: simd<f32, 8>) -> simd<i32, 8> {
+    let half = std.simd.f32x8.select(v > std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(5.0), std.simd.f32x8.splat(-5.0))
+    std.simd.f32x8.to_i32((v + half) / std.simd.f32x8.splat(10.0))
+}
+
+/// Eight points or ways.
+priv struct Eight { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+
+/// The points at eight distances along as many ways from `from`.
+@inline
+priv fn Eight.along(way: Eight, from: Pos, at: simd<f32, 8>) -> Eight {
+    Eight {
+        x: std.simd.f32x8.splat(from.x.to_f32() * 10.0) + way.x * at
+        y: std.simd.f32x8.splat(from.y.to_f32() * 10.0) + way.y * at
+        z: std.simd.f32x8.splat(from.z.to_f32() * 10.0) + way.z * at
+    }
+}
+
+/// Which of eight points are solid, as bits. `missing` says that those count which are in no block. Only what `real` asks for
+/// is right.
+@inline
+@overflow(wrap)
+priv fn Outlook.solid_at(mut o: Outlook, mut m: WorldMap, nodes: Nodes, at: Eight, real: u32, missing: bool) -> u32 {
+    let (x, y, z) = (nodes_near(at.x), nodes_near(at.y), nodes_near(at.z))
+    let mask = std.simd.i32x8.splat((1 << o.bits) - 1)
+    let up = std.simd.i32x8.splat(o.bits)
+    let four = std.simd.i32x8.splat(4)
+    let low = std.simd.i32x8.splat(15)
+    let where = std.simd.i32x8.to_array((((z >> four) & mask) << up | ((y >> four) & mask)) << up | ((x >> four) & mask))
+    let node = std.simd.i32x8.to_array(((z & low) << four | (y & low)) << four | (x & low))
+    // No branches in here: it is hard to foresee what a ray meets.
+    let (solid, gone, unmet) = o.bits_at(where, node)
+    if unmet & real != 0 {
+        let (xs, ys, zs) = (std.simd.i32x8.to_array(x), std.simd.i32x8.to_array(y), std.simd.i32x8.to_array(z))
+        for i in 0..8u64 { if real >> i.to_u32() & 1 != 0 && o.pages[where[i].to_u64()] == UNMET { o.meet(mut m, nodes, where[i].to_u64(), Pos.at(xs[i] >> 4, ys[i] >> 4, zs[i] >> 4)) } }
+        let (now, without, _) = o.bits_at(where, node)
+        solid = now
+        gone = without
+    }
+    (if missing { solid | gone } else { solid }) & real
+}
+
+/// Which of eight nodes are solid, which are in no block, and which are in one that has to be looked up first.
+@inline
+@overflow(wrap)
+priv fn Outlook.bits_at(o: Outlook, where: [i32; 8], node: [i32; 8]) -> (u32, u32, u32) {
+    let (solid, gone, unmet) = (0u32, 0u32, 0u32)
+    for i in 0..8u64 {
+        let page = o.pages[where[i].to_u64()]
+        let n = node[i].to_u64()
+        solid = solid | (o.solid[(page.to_u64() << 6) + (n >> 6)] >> (n & 63) & 1).to_u32() << i.to_u32()
+        gone = gone | (if page == MISSING { 1u32 } else { 0 }) << i.to_u32()
+        unmet = unmet | (if page == UNMET { 1u32 } else { 0 }) << i.to_u32()
+    }
+    (solid, gone, unmet)
+}
+
+/// The same answer as [[WorldMap.blocked]]. It does not matter there in which order the points on the ray are looked at, so
+/// this begins where the last ray was stopped and goes on from the far end, which is in the ground more often.
+@overflow(wrap)
+priv fn Outlook.stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, from: Pos, to: Pos, short: f32, dense: bool) -> bool {
+    let way = [(to.x - from.x).to_f32() * 10.0, (to.y - from.y).to_f32() * 10.0, (to.z - from.z).to_f32() * 10.0]
+    let distance = std.f32.sqrt(way[0] * way[0] + way[1] * way[1] + way[2] * way[2])
+    if distance > 0.0 { for i in 0..3u64 { way[i] = way[i] / distance } }
+    distance -= short
+    let ways = Eight { x: std.simd.f32x8.splat(way[0]), y: std.simd.f32x8.splat(way[1]), z: std.simd.f32x8.splat(way[2]) }
+    if dense {
+        let at = STEPS[DENSE_STEPS]
+        if at < distance {
+            at = std.num.max(at, distance - DENSE)
+            let i: u64 = 0
+            while at < distance {
+                // Each point is the one before plus a step, added in this order to get the same last digits.
+                let points: [f32; 8] = [0.0; 8]
+                let real: u32 = 0
+                for k in 0..8u64 { if at < distance {
+                    points[k] = at
+                    real = real | 1u32 << k.to_u32()
+                    at += STRIDES[i]
+                    i += 1
+                } }
+                if o.solid_at(mut m, nodes, ways.along(from, std.simd.f32x8.from_array(points)), real, true) != 0 { return true }
+            }
+        }
+        distance = DENSE
+    }
+    // The last eight steps that begin before the end.
+    let last = 8 * (std.simd.f32x8.from_array(EIGHTHS) < std.simd.f32x8.splat(distance)).bitmask().popcount().to_u64()
+    while last < 120 && STEPS[last + 8] < distance { last += 8 }
+    let likely = std.num.min(o.hint & ~7u64, last)
+    let solid = o.solid_steps(mut m, nodes, ways, from, likely, distance)
+    let first = last
+    while solid < 2 {
+        if first != likely { solid += o.solid_steps(mut m, nodes, ways, from, first, distance) }
+        if first == 0 { break }
+        first -= 8
+    }
+    solid >= 2
+}
+
+/// How many of the eight steps from `first` on are solid, of those that begin before `end`.
+@overflow(wrap)
+priv fn Outlook.solid_steps(mut o: Outlook, mut m: WorldMap, nodes: Nodes, ways: Eight, from: Pos, first: u64, end: f32) -> u32 {
+    let at = std.simd.f32x8.load_slice(STEPS, first)
+    let met = o.solid_at(mut m, nodes, ways.along(from, at), (at < std.simd.f32x8.splat(end)).bitmask(), false)
+    if met != 0 { o.hint = first + std.u32.trailing_zeros(met).to_u64() }
+    met.popcount()
+}
+
+/// Whether the ways from the camera to all corners of a block are blocked. They are close to each other, so this looks at the
+/// same step of all eight at once.
+@overflow(wrap)
+priv fn Outlook.corners_stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, from: Pos, lo: Pos, dense: bool) -> bool {
+    let ten = std.simd.f32x8.splat(10.0)
+    let x = std.simd.i32x8.to_f32(std.simd.i32x8.splat(lo.x - from.x) + std.simd.i32x8.from_array([17, 17, 17, 17, -1, -1, -1, -1])) * ten
+    let y = std.simd.i32x8.to_f32(std.simd.i32x8.splat(lo.y - from.y) + std.simd.i32x8.from_array([17, 17, -1, -1, 17, 17, -1, -1])) * ten
+    let z = std.simd.i32x8.to_f32(std.simd.i32x8.splat(lo.z - from.z) + std.simd.i32x8.from_array([17, -1, 17, -1, 17, -1, 17, -1])) * ten
+    let length = std.simd.f32x8.sqrt(x * x + y * y + z * z)
+    // Without a length there is no way, and nothing to divide by. The way does not matter then: it ends before it begins.
+    let by = std.simd.f32x8.select(length > std.simd.f32x8.splat(0.0), length, std.simd.f32x8.splat(1.0))
+    let ways = Eight { x: x / by, y: y / by, z: z / by }
+    let end = length - std.simd.f32x8.splat(SHORT)
+    let stopped: u32 = 0
+    if dense {
+        let at = std.simd.f32x8.splat(STEPS[DENSE_STEPS])
+        let open = (at < end).bitmask()
+        at = std.simd.f32x8.max(at, end - std.simd.f32x8.splat(DENSE))
+        let i: u64 = 0
+        while open != 0 {
+            stopped = stopped | o.solid_at(mut m, nodes, ways.along(from, at), open, true)
+            at = at + std.simd.f32x8.splat(STRIDES[i])
+            i += 1
+            open = open & (at < end).bitmask() & ~stopped
+        }
+        if stopped == 255 { return true }
+        end = std.simd.f32x8.splat(DENSE)
+    }
+    let once: u32 = 0
+    let begin = std.num.min(o.hint, 127)
+    let k = begin
+    let up = true
+    loop {
+        let at = std.simd.f32x8.splat(STEPS[k])
+        let open = (at < end).bitmask() & ~stopped
+        if open != 0 {
+            let met = o.solid_at(mut m, nodes, ways.along(from, at), open, false)
+            stopped = stopped | met & once
+            if once == 0 && met != 0 { o.hint = k }
+            once = once | met
+            if stopped == 255 { return true }
+        }
+        if up && (open == 0 || k == 127) {
+            up = false
+            k = begin
+        } else if up { k += 1 }
+        if !up {
+            if k == 0 { return false }
+            k -= 1
+        }
+    }
+}
+
+/// Looks up a block that a ray meets for the first time.
+@cold
+priv fn Outlook.meet(mut o: Outlook, mut m: WorldMap, nodes: Nodes, j: u64, block: Pos) {
+    let slot = m.find(block)
+    if slot == NOWHERE {
+        o.pages[j] = MISSING
+        return
+    }
+    let s = slot.to_u64()
+    if m.blocks[s].page_since != .Some(m.blocks[s].edition) {
+        let (bits, count) = m.blocks[s].solid_bits(nodes)
+        let page = m.blocks[s].page
+        if count == 0 || count == BLOCK {
+            if page >= FIRST_PAGE { m.loose_pages.push(page) }
+            page = if count == 0 { ALL_CLEAR } else { ALL_SOLID }
+        } else {
+            if page < FIRST_PAGE { page = m.loose_pages.pop() ?? o.new_page() }
+            for i in 0..64u64 { o.solid[(page.to_u64() << 6) + i] = bits[i] }
+        }
+        m.blocks[s].page = page
+        m.blocks[s].page_since = .Some(m.blocks[s].edition)
+    }
+    o.pages[j] = m.blocks[s].page
+}
+
+priv fn Outlook.new_page(mut o: Outlook) -> u32 {
+    let page = (o.solid.len() >> 6).to_u32()
+    for _ in 0..64u64 { o.solid.push(0) }
+    page
+}
+
+/// Looks at nodes one after the other and remembers the block of the last one.
+@derive(Copy)
+priv struct Probe { block: Pos, slot: u32, known: bool }
+
+/// Whether light passes at a place, and nothing when it is not in memory.
+priv fn Probe.passes(mut q: Probe, m: WorldMap, nodes: Nodes, p: Pos) -> Option<bool> {
+    let b = block_of(p)
+    if !q.known || b != q.block {
+        q.block = b
+        q.slot = m.find(b)
+        q.known = true
+    }
+    if q.slot == NOWHERE { return .None }
+    .Some(nodes.optics[m.blocks[q.slot.to_u64()].ids[within(p)].to_u64()] & CLEAR != 0)
+}
+
+/// Whether something is in the way from one node to another. The search ends `short` before the target.
+priv fn WorldMap.blocked(m: WorldMap, nodes: Nodes, from: Pos, to: Pos, short: f32, dense: bool, mut q: Probe) -> bool {
+    let way = [(to.x - from.x).to_f32() * 10.0, (to.y - from.y).to_f32() * 10.0, (to.z - from.z).to_f32() * 10.0]
+    let distance = length(way)
+    if distance > 0.0 { for i in 0..3u64 { way[i] = way[i] / distance } }
+    distance -= short
+    let start = [from.x.to_f32() * 10.0, from.y.to_f32() * 10.0, from.z.to_f32() * 10.0]
+    let solid: u32 = 0
+    let at: f32 = 10.0
+    let step: f32 = 12.0
+    let first = if dense { DENSE } else { distance }
+    while at < first {
+        let p = Pos.at(node_near(start[0] + way[0] * at), node_near(start[1] + way[1] * at), node_near(start[2] + way[2] * at))
+        if q.passes(m, nodes, p) is .Some(false) {
+            solid += 1
+            if solid == 2 { return true }
+        }
+        at += step
+        step *= 1.05
+    }
+    if dense && at < distance {
+        at = std.num.max(at, distance - DENSE)
+        step = 12.0
+        while at < distance {
+            let p = Pos.at(node_near(start[0] + way[0] * at), node_near(start[1] + way[1] * at), node_near(start[2] + way[2] * at))
+            if !(q.passes(m, nodes, p) ?? false) { return true }
+            at += step
+            step *= 1.05
+        }
+    }
+    false
+}
+
+/// The side of a block that faces the camera along one axis, or the camera's own place when it is beside the block.
+priv fn facing_side(camera: i32, lo: i32) -> (i32, bool) {
+    if camera >= lo && camera <= lo + 15 { (camera, true) } else if camera <= lo { (lo, false) } else { (lo + 15, false) }
+}
+
+/// Whether other nodes hide a whole block from a camera. As it is written in Luanti, for tests and for what [[Outlook]] cannot do.
+fn WorldMap.hides_slowly(m: WorldMap, nodes: Nodes, block: Pos, camera: Pos, dense: bool) -> bool {
+    let lo = node_in(block, 0)
+    let q = Probe { block: Pos {}, slot: NOWHERE, known: false }
+    let (x, beside_x) = facing_side(camera.x, lo.x)
+    let (y, beside_y) = facing_side(camera.y, lo.y)
+    let (z, beside_z) = facing_side(camera.z, lo.z)
+    // The nearest node of the block, unless that is a corner or the camera is inside.
+    if (beside_x || beside_y || beside_z) && !(beside_x && beside_y && beside_z) {
+        if !m.blocked(nodes, camera, Pos.at(x, y, z), 1.0, dense, mut q) { return false }
+    }
+    let middle = Pos.at(lo.x + 8, lo.y + 8, lo.z + 8)
+    for d in CORNERS {
+        if !m.blocked(nodes, camera, middle.plus(d), 160.0 * 1.732, dense, mut q) { return false }
+    }
+    true
+}
+priv const CORNERS: [Pos; 9] = [
+    Pos { x: 0, y: 0, z: 0 }, Pos { x: 9, y: 9, z: 9 }, Pos { x: 9, y: 9, z: -9 }, Pos { x: 9, y: -9, z: 9 }, Pos { x: 9, y: -9, z: -9 }
+    Pos { x: -9, y: 9, z: 9 }, Pos { x: -9, y: 9, z: -9 }, Pos { x: -9, y: -9, z: 9 }, Pos { x: -9, y: -9, z: -9 }
+]

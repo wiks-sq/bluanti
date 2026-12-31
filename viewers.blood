@@ -19,22 +19,21 @@ pub struct Viewer {
     /// How many blocks far it can see.
     pub range: i32 = 0
     /// Blocks it has, and those on their way that it did not confirm yet.
-    priv sent: Set<u64> = Set.new()
-    priv flying: Set<u64> = Set.new()
-    /// Blocks that something hides, as seen from about here.
-    priv hidden: Set<u64> = Set.new()
+    sent: Set<u64> = Set.new()
+    flying: Set<u64> = Set.new()
+    pub recall: Recall = Recall {}
     /// The search goes on in this distance from `center`.
-    priv nearest: i32 = 0
-    priv center: Pos = Pos {}
-    priv faced: [f32; 3] = [0.0, 0.0, 0.0]
+    nearest: i32 = 0
+    center: Pos = Pos {}
+    faced: [f32; 3] = [0.0, 0.0, 0.0]
     /// Seconds until the search starts again after everything was sent.
-    priv pause: f32 = 0.0
+    pause: f32 = 0.0
     /// How long the search has been under way.
-    priv lap: f32 = 0.0
+    lap: f32 = 0.0
     /// Seconds since the client last built something.
     pub built: f32 = 9999.0
     /// How many blocks are being loaded or generated for it.
-    priv asked: u32 = 0
+    asked: u32 = 0
 }
 
 /// Settings about sending blocks.
@@ -62,18 +61,19 @@ priv struct Edit { at: Pos, kind: i32, id: u16, param1: u8, param2: u8, from: u6
 
 /// A block somebody waits for, and whether it may be generated.
 @derive(Copy)
-priv struct Queued { peer: u16, make: bool }
+struct Queued { peer: u16, make: bool }
 
 pub struct Audience {
     pub viewers: Vec<Viewer> = []
     pub manners: Manners = Manners {}
     /// Blocks that are being loaded or generated for viewers.
-    priv queued: Map<u64, Queued> = Map.new()
+    queued: Map<u64, Queued> = Map.new()
     priv edits: Vec<Edit> = []
     /// Blocks that those changed, one after the other.
     priv edited: Vec<Pos> = []
+    pub outlook: Outlook = Outlook {}
     /// The places at each distance from a block, in the order they are looked at.
-    priv shells: Vec<Vec<Pos>> = []
+    priv shells: Vec<Shell> = []
 }
 
 /// The kinds of [[Edit]], as `world.lua` numbers them: a new node, one that keeps its metadata, and none.
@@ -81,8 +81,8 @@ pub const NODE_ADDED: i32 = 0
 pub const NODE_SWAPPED: i32 = 1
 pub const NODE_REMOVED: i32 = 2
 
-priv fn length(v: [f32; 3]) -> f32 { std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) }
-priv fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn length(v: [f32; 3]) -> f32 { std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) }
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
 
 /// Half the way from one corner of a block to the opposite one.
 priv const RADIUS: f32 = 0.866025403784 * 160.0
@@ -112,14 +112,63 @@ fn Cone.sees(c: Cone, p: Pos) -> Option<f32> {
 }
 
 /// Distances grow when a player zooms in.
-priv fn zoomed(far: i32, angle: f32) -> i32 {
+fn zoomed(far: i32, angle: f32) -> i32 {
     let threshold: f32 = 1.775 / 2.0
     if angle < 0.001 || angle > threshold { return far }
     std.f32.round(far.to_f32() * std.f32.cbrt((1.0 - std.f32.cos(threshold)) / (1.0 - std.f32.cos(angle / 2.0)))).to_i32()
 }
 
+/// The places at one distance from the middle, in the order they are looked at, with zeros after them up to a multiple of
+/// eight.
+struct Shell { count: u64 = 0, x: Vec<i32> = [], y: Vec<i32> = [], z: Vec<i32> = [] }
+
+fn shell(d: i32) -> Shell {
+    let s = Shell {}
+    for p in places_at(d) {
+        s.x.push(p.x)
+        s.y.push(p.y)
+        s.z.push(p.z)
+        s.count += 1
+    }
+    while s.x.len() % 8 != 0 {
+        s.x.push(0)
+        s.y.push(0)
+        s.z.push(0)
+    }
+    s
+}
+
+@inline
+fn Shell.place(s: Shell, k: u64) -> Pos { Pos.at(s.x[k], s.y[k], s.z[k]) }
+
+/// [[Cone.sees]] for the eight places from `k` on, as bits.
+@overflow(wrap)
+fn Shell.in_sight(s: Shell, k: u64, center: Pos, c: Cone) -> u32 {
+    let x = away_along(s.x, k, center.x, c.from[0])
+    let y = away_along(s.y, k, center.y, c.from[1])
+    let z = away_along(s.z, k, center.z, c.from[2])
+    let len_sq = x * x + y * y + z * z
+    let reach = c.range + RADIUS
+    let along = x * std.simd.f32x8.splat(c.to[0]) + y * std.simd.f32x8.splat(c.to[1]) + z * std.simd.f32x8.splat(c.to[2])
+    let forward = along + std.simd.f32x8.splat(c.back)
+    let adjusted = len_sq + std.simd.f32x8.splat(2.0 * c.back) * along + std.simd.f32x8.splat(c.back * c.back)
+    let inside = (len_sq <= std.simd.f32x8.splat(reach * reach)).bitmask()
+    let close = (len_sq <= std.simd.f32x8.splat(RADIUS * RADIUS)).bitmask()
+    let ahead = (forward > std.simd.f32x8.splat(0.0)).bitmask() & (forward * forward >= std.simd.f32x8.splat(c.cos_sq) * adjusted).bitmask()
+    let real: u32 = if s.count - k >= 8 { 255 } else { (1u32 << (s.count - k).to_u32()) - 1 }
+    inside & (close | ahead) & real
+}
+
+/// How far the middles of eight blocks are from a point along one axis.
+@inline
+@overflow(wrap)
+priv fn away_along(list: [i32], k: u64, center: i32, from: f32) -> simd<f32, 8> {
+    let nodes = (std.simd.i32x8.load_slice(list, k) + std.simd.i32x8.splat(center)) << std.simd.i32x8.splat(4)
+    std.simd.i32x8.to_f32(nodes + std.simd.i32x8.splat(8)) * std.simd.f32x8.splat(10.0) - std.simd.f32x8.splat(from)
+}
+
 /// The places at distance `d` around the middle, in Luanti's order.
-priv fn shell(d: i32) -> Vec<Pos> {
+fn places_at(d: i32) -> Vec<Pos> {
     if d == 0 { return [Pos {}] }
     let out: Vec<Pos> = []
     if d == 1 {
@@ -156,90 +205,18 @@ priv const FIRST_SHELL: [(i32, i32, i32); 26] = [
     (-1, 1, 1), (1, 1, 1), (-1, 1, -1), (1, 1, -1), (-1, -1, 1), (1, -1, 1), (-1, -1, -1), (1, -1, -1)
 ]
 
-// What hides a block ---------------------------------------------------------------------------------------------------
-
-/// Beyond this distance the middle of the way to a block is not looked at when the map is dense.
-priv const DENSE: f32 = 2.0 * 16.0 * 1.732 * 10.0
-
-/// Looks at nodes one after the other and remembers the block of the last one.
-@derive(Copy)
-priv struct Probe { block: Pos, slot: u32, known: bool }
-
-/// Whether light passes at a place, and nothing when it is not in memory.
-priv fn Probe.passes(mut q: Probe, m: WorldMap, nodes: Nodes, p: Pos) -> Option<bool> {
-    let b = block_of(p)
-    if !q.known || b != q.block {
-        q.block = b
-        q.slot = m.find(b)
-        q.known = true
-    }
-    if q.slot == NOWHERE { return .None }
-    .Some(nodes.optics[m.blocks[q.slot.to_u64()].ids[within(p)].to_u64()] & CLEAR != 0)
-}
-
-/// Whether something is in the way from one node to another. The search ends `short` before the target.
-priv fn WorldMap.blocked(m: WorldMap, nodes: Nodes, from: Pos, to: Pos, short: f32, dense: bool, mut q: Probe) -> bool {
-    let way = [(to.x - from.x).to_f32() * 10.0, (to.y - from.y).to_f32() * 10.0, (to.z - from.z).to_f32() * 10.0]
-    let distance = length(way)
-    if distance > 0.0 { for i in 0..3u64 { way[i] = way[i] / distance } }
-    distance -= short
-    let start = [from.x.to_f32() * 10.0, from.y.to_f32() * 10.0, from.z.to_f32() * 10.0]
-    let solid: u32 = 0
-    let at: f32 = 10.0
-    let step: f32 = 12.0
-    let first = if dense { DENSE } else { distance }
-    while at < first {
-        let p = Pos.at(node_near(start[0] + way[0] * at), node_near(start[1] + way[1] * at), node_near(start[2] + way[2] * at))
-        if q.passes(m, nodes, p) is .Some(false) {
-            solid += 1
-            if solid == 2 { return true }
-        }
-        at += step
-        step *= 1.05
-    }
-    if dense && at < distance {
-        at = std.num.max(at, distance - DENSE)
-        step = 12.0
-        while at < distance {
-            let p = Pos.at(node_near(start[0] + way[0] * at), node_near(start[1] + way[1] * at), node_near(start[2] + way[2] * at))
-            if !(q.passes(m, nodes, p) ?? false) { return true }
-            at += step
-            step *= 1.05
-        }
-    }
-    false
-}
-
-/// The side of a block that faces the camera along one axis, or the camera's own place when it is beside the block.
-priv fn facing_side(camera: i32, lo: i32) -> (i32, bool) {
-    if camera >= lo && camera <= lo + 15 { (camera, true) } else if camera <= lo { (lo, false) } else { (lo + 15, false) }
-}
-
-/// Whether other nodes hide a whole block from a camera.
-fn WorldMap.hides(m: WorldMap, nodes: Nodes, block: Pos, camera: Pos, dense: bool) -> bool {
-    let lo = node_in(block, 0)
-    let q = Probe { block: Pos {}, slot: NOWHERE, known: false }
-    let (x, beside_x) = facing_side(camera.x, lo.x)
-    let (y, beside_y) = facing_side(camera.y, lo.y)
-    let (z, beside_z) = facing_side(camera.z, lo.z)
-    // The nearest node of the block, unless that is a corner or the camera is inside.
-    if (beside_x || beside_y || beside_z) && !(beside_x && beside_y && beside_z) {
-        if !m.blocked(nodes, camera, Pos.at(x, y, z), 1.0, dense, mut q) { return false }
-    }
-    let middle = Pos.at(lo.x + 8, lo.y + 8, lo.z + 8)
-    for d in CORNERS {
-        if !m.blocked(nodes, camera, middle.plus(d), 160.0 * 1.732, dense, mut q) { return false }
-    }
-    true
-}
-priv const CORNERS: [Pos; 9] = [
-    Pos { x: 0, y: 0, z: 0 }, Pos { x: 9, y: 9, z: 9 }, Pos { x: 9, y: 9, z: -9 }, Pos { x: 9, y: -9, z: 9 }, Pos { x: 9, y: -9, z: -9 }
-    Pos { x: -9, y: 9, z: 9 }, Pos { x: -9, y: 9, z: -9 }, Pos { x: -9, y: -9, z: 9 }, Pos { x: -9, y: -9, z: -9 }
-]
-
 // What a viewer has ----------------------------------------------------------------------------------------------------
 
 pub fn Audience.place(a: Audience, peer: u16) -> Option<u64> { a.viewers.find_index({ v => v.peer == peer }) }
+
+/// The node the client looks from.
+fn Viewer.camera(v: Viewer) -> Pos { Pos.at(node_near(v.eye[0]), node_near(v.eye[1]), node_near(v.eye[2])) }
+
+/// See [[Recall.refresh]].
+fn Viewer.refresh(mut v: Viewer, changed: [Pos], all: bool) {
+    let camera = v.camera()
+    v.recall.refresh(changed, all, camera)
+}
 
 /// The client has the block now.
 pub fn Viewer.got(mut v: Viewer, p: Pos) {
@@ -255,6 +232,7 @@ pub fn Viewer.awaits(v: Viewer, p: Pos) -> bool { v.flying.contains(place_key(p)
 pub fn Viewer.lacks(mut v: Viewer, p: Pos, dense: Option<i32>) {
     v.pause = 0.0
     let name = place_key(p)
+    v.recall.lacks(p)
     let flew = v.flying.remove(name)
     if !v.sent.remove(name) && !flew { return }
     let d = std.num.max((p.x - v.center.x).abs(), std.num.max((p.y - v.center.y).abs(), (p.z - v.center.z).abs()))
@@ -354,7 +332,7 @@ pub fn Live.tell_meta(mut w: Live, places: [Pos], mut out: Vec<Letter>) {
 pub const FOR_VIEWERS: i32 = -1
 
 /// Whether the queue took the block.
-priv fn Live.queue(mut w: Live, i: u64, p: Pos, make: bool) -> bool {
+fn Live.queue(mut w: Live, i: u64, p: Pos, make: bool) -> bool {
     let name = place_key(p)
     let a: view Audience = w.audience
     if w.wanted.len() - w.next_wanted >= a.manners.queue { return false }
@@ -382,11 +360,34 @@ pub fn Audience.served(mut a: Audience, p: Pos) {
 @derive(Copy)
 pub struct Choice { pub distance: f32, pub at: Pos, pub viewer: u64 }
 
+/// Tells the blocks that a viewer has seen them, which keeps them in memory.
+fn Live.tell_seen(mut w: Live, i: u64) {
+    w.audience.viewers[i].recall.told = w.map.now
+    if w.audience.viewers[i].recall.bits == 0 { return }
+    for k in 0..w.audience.viewers[i].recall.rows.len() {
+        let left = w.audience.viewers[i].recall.rows[k].seen
+        w.audience.viewers[i].recall.rows[k].seen = 0
+        while left != 0 {
+            w.map.touch(w.audience.viewers[i].recall.place(k, std.u32.trailing_zeros(left)))
+            left = left & (left - 1)
+        }
+    }
+}
+
+/// Whether somebody saw the block without its having been told.
+pub fn Audience.saw(mut a: Audience, p: Pos) -> bool {
+    let seen = false
+    for i in 0..a.viewers.len() { if a.viewers[i].recall.tell(p) { seen = true } }
+    seen
+}
+
 /// Chooses blocks for one viewer and asks for those that are missing.
-priv fn Live.choose(mut w: Live, i: u64, dtime: f32, mut out: Vec<Choice>) {
+/// What comes in which order is up to Luanti; `Live.choose_slowly` in the tests is written like it.
+fn Live.choose(mut w: Live, i: u64, dtime: f32, mut out: Vec<Choice>) {
     let manners: view Manners = w.audience.manners
     w.audience.viewers[i].pause -= dtime
     w.audience.viewers[i].lap += dtime
+    if w.map.now - w.audience.viewers[i].recall.told > 3.0 { w.tell_seen(i) }
     if w.audience.viewers[i].lap > manners.patience * 0.8 {
         w.audience.viewers[i].lap = 0.0
         w.audience.viewers[i].nearest = 0
@@ -423,16 +424,21 @@ priv fn Live.choose(mut w: Live, i: u64, dtime: f32, mut out: Vec<Choice>) {
     let far = std.num.min(zoomed(manners.far, zoom), range)
     let far_air = std.num.min(zoomed(manners.far_air, zoom), range)
     let far_dense = std.num.min(zoomed(manners.far_dense, zoom), range)
-    let far_new = std.num.min(zoomed(manners.far_new, zoom), range)
     let hides = manners.hides
+    let far_new = std.num.min(zoomed(manners.far_new, zoom), range)
     let most_near = manners.most_flying
     let last = std.num.min(far, start + if start < far_dense * 2 { 2 } else { 1 })
     // Who moves forward sees less at the sides.
     angle = angle / (1.0 + std.num.clamp(dot(facing, speed), 0.0, 300.0) / 300.0)
-    let camera = Pos.at(node_near(eye[0]), node_near(eye[1]), node_near(eye[2]))
+    let camera = w.audience.viewers[i].camera()
     let sight = Cone.new(eye, facing, angle, far.to_f32() * 160.0)
     let path = Cone.new(eye, ahead, 0.1, far.to_f32() * 160.0)
     while w.audience.shells.len() <= std.num.max(last, 0).to_u64() { w.audience.shells.push(shell(w.audience.shells.len().to_i32())) }
+    if w.audience.viewers[i].recall.moves(center, far, far_air) { w.tell_seen(i) }
+    let r = std.mem.take(mut w.audience.viewers[i].recall)
+    r.turn(center, camera, far, far_air)
+    let aimed = false
+    let near_end = beyond(center, WORLD_END / 16 - far - 1)
 
     let nearest_asked: i32 = -1
     let nearest_chosen: i32 = -1
@@ -441,40 +447,70 @@ priv fn Live.choose(mut w: Live, i: u64, dtime: f32, mut out: Vec<Choice>) {
     while d <= last && !full {
         let most = if d <= 1 { most_near } else { most_far }
         let make = d <= far_new
-        for k in 0..w.audience.shells[d.to_u64()].len() {
-            let p = w.audience.shells[d.to_u64()][k].plus(center)
-            if beyond(p, WORLD_END / 16) { continue }
-            let distance: f32 = 0.0
-            if sight.sees(p) is .Some(away) { distance = away } else if !(fast > 10.0 && path.sees(p) is .Some(_)) { continue }
-            let slot = w.map.find(p)
-            if slot != NOWHERE { w.map.blocks[slot.to_u64()].used = w.map.now }
-            if selected >= most {
-                full = true
-                break
-            }
-            let name = place_key(p)
-            if w.audience.viewers[i].flying.contains(name) || w.audience.viewers[i].sent.contains(name) { continue }
-            let there = slot != NOWHERE && w.map.blocks[slot.to_u64()].generated
-            if slot != NOWHERE {
-                if !there && !make { continue }
-                if d >= far_air && w.map.blocks[slot.to_u64()].is_air() { continue }
-            }
-            if there || !w.audience.queued.contains(name) {
-                if w.audience.viewers[i].hidden.contains(name) { continue }
-                if hides && w.map.hides(w.world.nodes, p, camera, d >= far_dense) {
-                    let _ = w.audience.viewers[i].hidden.insert(name)
+        let k: u64 = 0
+        while k < w.audience.shells[d.to_u64()].count && !full {
+            // Eight places at a time, in order. Most are not in sight, and most others need nothing.
+            let left = w.audience.shells[d.to_u64()].in_sight(k, center, sight)
+            if fast > 10.0 { left = left | w.audience.shells[d.to_u64()].in_sight(k, center, path) }
+            let first = k
+            k += 8
+            while left != 0 {
+                let p = w.audience.shells[d.to_u64()].place(first + std.u32.trailing_zeros(left).to_u64()).plus(center)
+                left = left & (left - 1)
+                if near_end && beyond(p, WORLD_END / 16) { continue }
+                if r.bits == 0 { r.rows[0] = Row {} }
+                let (at, bit) = r.spot(p)
+                r.rows[at].seen = r.rows[at].seen | bit
+                if r.bits == 0 { w.map.touch(p) }
+                if selected >= most {
+                    full = true
+                    break
+                }
+                let row = r.rows[at]
+                if (row.done | row.airy | row.there & (row.hid | row.covered)) & bit != 0 {
+                    r.rows[at].hid = row.hid | row.covered & bit & ~(row.done | row.airy)
                     continue
                 }
+                let name = place_key(p)
+                if w.audience.viewers[i].flying.contains(name) || w.audience.viewers[i].sent.contains(name) {
+                    r.rows[at].done = row.done | bit
+                    continue
+                }
+                let slot = w.map.find(p)
+                let there = slot != NOWHERE && w.map.blocks[slot.to_u64()].generated
+                if there { r.rows[at].there = row.there | bit }
+                if slot != NOWHERE {
+                    if !there && !make { continue }
+                    if d >= far_air && w.map.blocks[slot.to_u64()].is_air() {
+                        r.rows[at].airy = row.airy | bit
+                        continue
+                    }
+                }
+                if there || !w.audience.queued.contains(name) {
+                    if r.was_hid(p) { continue }
+                    if hides {
+                        let dense = d >= far_dense
+                        let known = row.covered & bit != 0
+                        if !known && !aimed {
+                            w.audience.outlook.aim(camera, far)
+                            aimed = true
+                        }
+                        if known || w.audience.outlook.hides(mut w.map, w.world.nodes, p, camera, dense) {
+                            r.hide(p, !dense)
+                            continue
+                        }
+                    }
+                }
+                if !there {
+                    if nearest_asked == -1 { nearest_asked = d }
+                    if w.queue(i, p, make) { continue }
+                    full = true
+                    break
+                }
+                if nearest_chosen == -1 { nearest_chosen = d }
+                out.push(Choice { distance: sight.sees(p) ?? 0.0, at: p, viewer: i })
+                selected += 1
             }
-            if !there {
-                if nearest_asked == -1 { nearest_asked = d }
-                if w.queue(i, p, make) { continue }
-                full = true
-                break
-            }
-            if nearest_chosen == -1 { nearest_chosen = d }
-            out.push(Choice { distance, at: p, viewer: i })
-            selected += 1
         }
         if !full { d += 1 }
     }
@@ -488,12 +524,15 @@ priv fn Live.choose(mut w: Live, i: u64, dtime: f32, mut out: Vec<Choice>) {
     }
     if w.audience.viewers[i].nearest != next {
         w.audience.viewers[i].nearest = next
-        w.audience.viewers[i].hidden.clear()
+        r.unhide()
     }
+    w.audience.viewers[i].recall = move r
 }
 
 /// Chooses blocks for all viewers and packs them, the nearest first.
 pub fn Live.send_blocks(mut w: Live, dtime: f32, mut out: Vec<Letter>) {
+    let changed = std.mem.take(mut w.map.changes)
+    for i in 0..w.audience.viewers.len() { w.audience.viewers[i].refresh(changed, changed.len() >= MOST_CHANGES) }
     let chosen: Vec<Choice> = []
     let flying: u64 = 0
     for i in 0..w.audience.viewers.len() {

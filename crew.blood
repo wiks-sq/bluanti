@@ -211,6 +211,7 @@ priv fn Live.take_over(mut w: Live, mut m: Maker, lo: Pos) needs { std.sys.Fs } 
         let s = slot.to_u64()
         w.map.blocks[s].dirty = true
         w.map.blocks[s].edition += 1
+        w.map.note_change(p)
         w.outdate(p, false)
         if x >= lo.x && x <= last.x && y >= lo.y && y <= last.y && z >= lo.z && z <= last.z {
             w.map.blocks[s].generated = true
