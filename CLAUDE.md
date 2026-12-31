@@ -17,7 +17,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `volume.blood`, `map.blood` | The box of nodes being generated, and the blocks in memory |
 | `live.blood`, `world_calls.blood` | The running world: loading, generating, changing and saving blocks; the functions Lua calls on it |
 | `keeper.blood` | The thread that saves blocks, and letting go of blocks nobody needs |
-| `ahead.blood` | The thread that reads blocks which are wanted soon, with several helpers |
+| `ahead.blood` | The threads that read blocks which are wanted soon, and ask the file which ones it has |
 | `ledger.blood` | Which blocks the file of the map has, for when it is away or was never asked |
 | `lend.blood`, `native/lend.c` | How other threads read blocks while the server's thread may change them, and what to check afterwards |
 | `crew.blood` | Threads that generate chunks, and which chunk is next |

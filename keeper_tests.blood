@@ -145,8 +145,9 @@ test "blocks that are read in advance are the ones on disk" {
         for round in 0..2u32 {
             w.next_wanted = 0
             w.scouting.at = 0
-            // It finds out about one cube at a time.
-            for _ in 0..7 { w.read_ahead() }
+            // It finds out about the cubes first, in any order.
+            for x in 0..100i32 { while !w.ledger.knows(Pos.at(x, 0, 0)) { w.read_ahead() } }
+            w.read_ahead()
             assert w.scouting.sent > 0 && w.scouting.has(Pos.at(40, 0, 0)) && !w.scouting.has(Pos.at(3, 0, 0))
             if round == 1 { while w.scouting.done < w.scouting.sent { w.read_ahead() } }
             // One is changed and leaves again, and one is deleted, while they are read or lie ready.
@@ -172,6 +173,39 @@ test "blocks that are read in advance are the ones on disk" {
             w.next_wanted = w.wanted.len()
             while w.scouting.done < w.scouting.sent { w.read_ahead() }
             assert w.scouting.ready.is_empty()
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "answers of the file that are out of date are not believed" {
+    provide { Lending, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+        let dir: str = std.os.temp_dir("/tmp", "bluanti_answers")?
+        {
+            let w = stored_world(dir)?
+            defer Live.close(move w)
+            for x in 0..100i32 { if x % 7 != 3 { let _ = w.map.insert(Pos.at(x, 0, 0), marked_block(Pos.at(x, 0, 0), 0)) } }
+            w.save(true)?
+            // Something changes while the thread looks, or everything is forgotten and asked again.
+            for round in 0..3u32 {
+                let other = stored_world(dir)?
+                defer Live.close(move other)
+                for x in 0..100i32 { other.wanted.push(Wanted { at: Pos.at(x, 0, 0), ticket: 0 }) }
+                other.read_ahead()
+                assert other.scouting.asking.len() == 7 && !other.ledger.knows(Pos.at(0, 0, 0))
+                if round == 1 { other.ledger.note(Pos.at(500, 0, 0), true) }
+                if round == 2 {
+                    other.scouting.rest()
+                    other.ledger.note(Pos.at(3, 0, 0), true)
+                }
+                other.wanted.clear()
+                while other.scouting.done < other.scouting.sent { other.read_ahead() }
+                assert other.scouting.asking.is_empty() && other.trouble is .None
+                for x in 0..100i32 {
+                    assert other.ledger.knows(Pos.at(x, 0, 0)) == (round == 0)
+                    if round == 0 { assert other.ledger.lacks(Pos.at(x, 0, 0)) == (x % 7 == 3) }
+                }
+            }
         }
         std.sys.Fs.remove_tree(dir)?
     }

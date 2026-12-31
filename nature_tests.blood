@@ -76,17 +76,25 @@ test "liquids that can flow in a loaded block are found in Luanti's order" {
             }
             let _ = m.insert(b.plus(Pos.at(x, y, z)), move block)
         } } }
-        let want: Vec<Pos> = []
-        for z in 0..16i32 { for x in 0..16i32 { slow_column(m, nodes, rules, b, x, z, mut want) } }
-        for i in 0..16i32 {
-            slow_column(m, nodes, rules, b, i, -1, mut want)
-            slow_column(m, nodes, rules, b, i, 16, mut want)
-            slow_column(m, nodes, rules, b, -1, i, mut want)
-            slow_column(m, nodes, rules, b, 16, i, mut want)
+        for _ in 0..3u32 {
+            let want: Vec<Pos> = []
+            for z in 0..16i32 { for x in 0..16i32 { slow_column(m, nodes, rules, b, x, z, mut want) } }
+            for i in 0..16i32 {
+                slow_column(m, nodes, rules, b, i, -1, mut want)
+                slow_column(m, nodes, rules, b, i, 16, mut want)
+                slow_column(m, nodes, rules, b, -1, i, mut want)
+                slow_column(m, nodes, rules, b, 16, i, mut want)
+            }
+            let got = m.scan_flow(nodes, rules, m.find(b))
+            assert got == want
+            found += got.len()
+            // What was noted about the rows must not outlive a change.
+            for s in 0..m.blocks.len() {
+                if r.range(0, 2) == 0 { continue }
+                for _ in 0..r.range(1, 5) { m.blocks[s].ids[r.range(0, 4095).cast_unsigned().to_u64()] = kinds[r.range(0, most).cast_unsigned().to_u64()] }
+                m.blocks[s].edition += 1
+            }
         }
-        let got = m.scan_flow(nodes, rules, m.find(b))
-        assert got == want
-        found += got.len()
     }
     assert found > 1000
 }

@@ -52,6 +52,9 @@ pub struct Block {
     /// The kinds of nodes in it, as of the edition `counted`; see [[Block.count_kinds]].
     pub kinds: Vec<Tally> = []
     priv counted: Option<u32> = .None
+    /// Where liquids end in it, as of the edition `surveyed`; see [[Block.find_shores]].
+    pub shores: Shores = Shores {}
+    priv surveyed: Option<u32> = .None
     /// The page of [[Outlook]] that tells which nodes are solid, as of an edition.
     pub page: u32 = 0
     pub page_since: Option<u32> = .None
@@ -159,12 +162,48 @@ pub fn Block.count_kinds(mut b: Block) {
     }
 }
 
+/// Where liquids end in a block, for each z.
+pub struct Shores {
+    /// Bit `down` when the row that is so far below the highest one differs from the one above it.
+    pub rows: [u16; 16] = [0; 16]
+    /// Which nodes of the highest and of the lowest row are liquids.
+    pub top: [u16; 16] = [0; 16]
+    pub bottom: [u16; 16] = [0; 16]
+}
+
+/// Brings [[Block.shores]] and [[Block.kinds]] up to date.
+@overflow(wrap)
+pub fn Block.find_shores(mut b: Block, nodes: Nodes) {
+    b.count_kinds()
+    if b.surveyed == .Some(b.edition) { return }
+    b.surveyed = .Some(b.edition)
+    let liquids: Vec<u16> = []
+    for t in b.kinds { if nodes.has(t.id, LIQUID) { liquids.push(t.id) } }
+    let all: u16 = if !liquids.is_empty() && liquids.len() == b.kinds.len() { 0xffff } else { 0 }
+    b.shores = Shores { top: [all; 16], bottom: [all; 16] }
+    if liquids.is_empty() || all != 0 { return }
+    for z in 0..16u64 {
+        let before = row_hits(b.ids, z << 8 | 240, liquids)
+        b.shores.top[z] = before.to_u16()
+        let ends: u16 = 0
+        for down in 1..16u64 {
+            let here = row_hits(b.ids, z << 8 | (15 - down) << 4, liquids)
+            if here != before { ends = ends | 1u16 << down.to_u16() }
+            before = here
+        }
+        b.shores.rows[z] = ends
+        b.shores.bottom[z] = before.to_u16()
+    }
+}
+
 /// Notes that light in the block has changed, and nothing else.
 @overflow(wrap)
 pub fn Block.relit(mut b: Block) {
     let counted = b.counted == .Some(b.edition)
+    let surveyed = b.surveyed == .Some(b.edition)
     b.edition += 1
     if counted { b.counted = .Some(b.edition) }
+    if surveyed { b.surveyed = .Some(b.edition) }
 }
 
 pub fn Block.set_timer(mut b: Block, at: u16, timeout: f64, elapsed: f64) {

@@ -109,7 +109,7 @@ pub fn Live.sketch(move world: World, chunk: Pos, limit: i32) -> Live {
 pub fn Live.close(move w: Live) needs { std.sys.Fs } {
     w.dismiss_crew()
     w.dismiss_keeper()
-    w.dismiss_scout()
+    w.dismiss_scouts()
     if w.file != 0 { MapFile.close(std.hot.box_into_inner<MapFile>(w.file)) }
 }
 

@@ -11,6 +11,8 @@ pub struct Ledger {
     priv bits: Vec<u64>
     /// Which one of a group has to go next. Somebody can ask about it again.
     priv next: Vec<u8>
+    /// Goes up with everything that is noted. What the file said before that may be out of date.
+    pub edition: u64 = 0
 }
 
 pub fn Ledger.new() -> Ledger { Ledger { keys: Vec.filled(GROUPS * GROUP, 0), bits: Vec.filled(GROUPS * GROUP * 64, 0), next: Vec.filled(GROUPS, 0) } }
@@ -67,6 +69,7 @@ pub fn Ledger.learn(mut l: Ledger, p: Pos, bits: [u64; 64]) {
 /// Notes that a block is on disk, or that it is not any more. If nobody has asked about its cube, somebody will ask the file.
 @overflow(wrap)
 pub fn Ledger.note(mut l: Ledger, p: Pos, there: bool) {
+    l.edition += 1
     let .Some(at) = l.find(p) else { return }
     let (word, bit) = bit_in_cube(p)
     let i = at * 64 + word

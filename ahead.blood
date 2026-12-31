@@ -1,160 +1,196 @@
-/// Reads blocks that are wanted soon, on a thread of its own with the help of several others, while the world goes on.
+/// Reads blocks that are wanted soon on threads of their own, while the world goes on.
 namespace bluanti
 
-/// How many blocks are read in one go, how many of those the thread has at a time, and how many wanted blocks are looked at
-/// for one.
-priv const HANDED_OUT: u64 = 128
-priv const ERRANDS: u32 = 3
-priv const GLANCE: u64 = 1024
-/// Fewer than this are not worth waking other threads for.
+/// How many blocks a thread reads in one go. Locking the file takes as long as reading a few blocks, but nobody should wait
+/// long for the last one either.
+priv const ARMFUL: u64 = 16
+/// How many portions a thread has at a time, so that it need not wait for the next one.
+priv const AT_A_TIME: u32 = 3
+/// Fewer than this are not worth waking a thread for.
 priv const FEW_TO_READ: u64 = 8
 priv const MOST_HELPERS: u64 = 8
-/// The least that a helper gets. Locking the file for it takes as long as reading a few blocks.
-priv const SMALL_SHARE: u64 = 16
+/// How many wanted blocks are looked at for one portion, and how many blocks may lie ready.
+priv const GLANCE: u64 = 1024
+priv const MOST_READY: u64 = 384
 
-/// Blocks to read. `nodes` when there are nodes the thread has not heard of.
-priv struct Errand { number: u32, places: Vec<Pos>, nodes: Option<Nodes> }
-/// The blocks that could be read, each with its key.
-priv struct Find { number: u32, places: Vec<Pos>, parts: Vec<Vec<(u64, Block)>> }
+/// Fewer wanted blocks than this are not worth asking the file ahead of time.
+priv const FEW_TO_ASK: u64 = 64
+/// How far down the list cubes are asked about, and how many at a time.
+priv const FAR: u64 = 16384
+priv const MOST_ASKED: u64 = 8
 
-priv linear struct ScoutKit { folder: str, errands: std.sync.Receiver<Errand>, finds: std.sync.Sink<Find> }
+/// A block whose cube the file is asked about, and [[Ledger.edition]] at that time.
+@derive(Copy)
+priv struct Question { at: Pos, edition: u64 }
+/// Blocks to read, and a question. `nodes` when there are names of nodes that the thread has not heard of.
+priv struct Errand { number: u32, places: Vec<Pos>, question: Option<Question>, nodes: Option<Nodes> }
+/// The blocks that could be read, each with its key, and the answer to the question if there is one.
+priv struct Find { helper: u64, number: u32, places: Vec<Pos>, blocks: Vec<(u64, Block)>, question: Option<Question>, bits: Option<[u64; 64]> }
 
-/// The thread as the world sees it.
-pub linear struct Scout {
-    priv errands: std.sync.Channel<Errand>
-    priv finds: std.sync.Channel<Find>
-    priv thread: std.sys.Thread<()>
-}
+priv linear struct HelperKit { me: u64, folder: str, errands: std.sync.Receiver<Errand>, finds: std.sync.Sink<Find> }
+
+/// A thread that reads.
+priv linear struct Helper { errands: std.sync.Channel<Errand>, thread: std.sys.Thread<()> }
+
+/// The threads as the world sees them. They start when there is work that the others have no time for.
+pub linear struct Scouts { priv helpers: Vec<Helper>, priv finds: std.sync.Channel<Find> }
+
+/// What a thread has to do: how many portions, and how many nodes had names when it last heard of them.
+@derive(Copy)
+priv struct Duty { portions: u32 = 0, names: u64 = 0 }
 
 /// What was read in advance.
 pub struct Scouting {
-    /// The [[Scout]], once there is one.
-    pub scout: u64 = 0
+    /// The [[Scouts]], once there are any, and what each has to do.
+    pub scouts: u64 = 0
+    priv duties: Vec<Duty> = []
     /// Blocks that were read and wait to be wanted. They are on disk only, so nobody can have changed them.
     pub ready: Map<u64, Block> = Map.new()
     /// Blocks that are being read, with the number of the errand.
     pub fetching: Map<u64, u32> = Map.new()
+    /// Cubes that a thread asks the file about, with the number of the errand.
+    pub asking: Map<u64, u32> = Map.new()
+    /// Up to where the wanted blocks were looked at for cubes.
+    pub asked: u64 = 0
     /// How many errands were given, and how many are done.
     pub sent: u32 = 0
     pub done: u32 = 0
     /// Up to where the wanted blocks were looked at.
     pub at: u64 = 0
-    /// How many nodes had names when the thread last heard of them.
-    pub names: u64 = 0
 }
 
-priv fn Scout.start(folder: str) -> Scout needs { Lending, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
+priv fn Scouts.hire(mut s: Scouts, folder: str) needs { Lending, std.sys.Fs, std.sys.Threads } fails { BadWorld } {
     let errands: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
-    let finds: std.sync.Channel<Find> = std.sync.Channel.unbounded()
-    let kit = ScoutKit { folder: folder.clone(), errands: errands.with_receiver(|r| r.share()), finds: finds.sink() }
+    let kit = HelperKit { me: s.helpers.len(), folder: folder.clone(), errands: errands.with_receiver(|r| r.share()), finds: s.finds.sink() }
     match std.sys.Thread.spawn(move kit, std.sys.Thread.Options { name: .Some("scout") }, { move kit => scout(move kit) }) {
-        .Ok(thread) => Scout { errands: move errands, finds: move finds, thread: move thread }
+        .Ok(thread) => s.helpers.push_linear(Helper { errands: move errands, thread: move thread })
         .Err(refusal) => {
             let std.sys.Thread.SpawnError { arg, error } = move refusal
-            ScoutKit.drop(move arg)
+            let HelperKit { me: _, folder: _, errands: theirs, finds } = move arg
+            std.sync.Receiver.release(move theirs)
+            std.sync.Sink.release(move finds)
             std.sync.Channel.release(move errands)
-            std.sync.Channel.release(move finds)
             fail BadWorld { why: "cannot start a thread: ${error}" }
         }
     }
 }
 
-priv fn ScoutKit.drop(move kit: ScoutKit) {
-    let ScoutKit { folder: _, errands, finds } = move kit
+priv fn Scouts.dismiss(move s: Scouts) {
+    let Scouts { helpers, finds } = move s
+    std.Vec.drain_with(move helpers) { move h =>
+        let Helper { errands, thread } = move h
+        std.sync.Channel.close(errands)
+        std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move errands)
+    }
+    std.sync.Channel.release(move finds)
+}
+
+// The threads ---------------------------------------------------------------------------------------------------------
+
+/// The work of a thread, until there is none left.
+priv fn scout(move kit: HelperKit) needs { Lending, std.sys.Fs } {
+    let HelperKit { me, folder, errands, finds } = move kit
+    match try MapReader.open(folder) {
+        .Ok(file) => {
+            let packer = Packer.new()
+            let nodes = Nodes.new()
+            while (try errands.recv()) is .Ok(Errand { number, places, question, nodes: news }) {
+                if news is .Some(newer) { nodes = newer }
+                // Without an answer the world asks for itself.
+                let bits: Option<[u64; 64]> = .None
+                if question is .Some(q) { if (try file.cube(q.at)) is .Ok(found) { bits = .Some(found) } }
+                let blocks = if places.is_empty() { [] } else { read_some(mut file, mut packer, places, nodes) }
+                if finds.send(Find { helper: me, number, places, blocks, question, bits }) is .Err(_) { break }
+            }
+            MapReader.close(move file)
+        }
+        // Then it finds nothing, and the world reads its blocks one by one.
+        .Err(_) => while (try errands.recv()) is .Ok(Errand { number, places, question, nodes: _ }) {
+            if finds.send(Find { helper: me, number, places, blocks: [], question, bits: .None }) is .Err(_) { break }
+        }
+    }
     std.sync.Receiver.release(move errands)
     std.sync.Sink.release(move finds)
 }
 
-priv fn Scout.dismiss(move s: Scout) {
-    let Scout { errands, finds, thread } = move s
-    std.sync.Channel.close(errands)
-    std.sys.Thread.join(move thread)
-    std.sync.Channel.release(move errands)
-    std.sync.Channel.release(move finds)
-}
-
-// The thread ----------------------------------------------------------------------------------------------------------
-
-/// What one processor needs to read and unpack blocks.
-priv linear struct Helper { file: MapReader, packer: Packer }
-
-priv fn Helper.close(move h: Helper) needs { std.sys.Fs } {
-    let Helper { file, packer: _ } = move h
-    MapReader.close(move file)
-}
-
-/// As many helpers as there can be. With none, the world reads its blocks one by one.
-priv fn hire_helpers(folder: str) -> Vec<u64> needs { std.os.Libc, std.sys.Fs } {
-    let out: Vec<u64> = []
-    for _ in 0..std.num.min(std.os.cpu_count(), MOST_HELPERS) {
-        let .Ok(file) = try MapReader.open(folder) else { break }
-        match std.hot.try_box_new_shared<Helper>(Helper { file, packer: Packer.new() }) {
-            .Ok(handle) => out.push(handle)
-            .Err(helper) => {
-                Helper.close(move helper)
-                break
+priv fn read_some(mut file: MapReader, mut packer: Packer, places: [Pos], nodes: view Nodes) -> Vec<(u64, Block)> needs { Lending, std.sys.Fs } {
+    let out: Vec<(u64, Block)> = []
+    Lending.stock_up((places.len() + 1) * 17_000)
+    // What does not work here is left for [[Live.load]], which knows what to do about it: damaged blocks, those with
+    // nodes that nobody has defined, and a file that cannot be read.
+    if (try file.load(places)) is .Ok(list) {
+        for (i, data) in list {
+            if (try packer.unpack(data, nodes)) is .Ok(b) {
+                // The nodes are at hand here, and far away for the thread of the world.
+                b.find_shores(nodes)
+                out.push((key_of(places[i]), b))
             }
         }
     }
     out
 }
 
-/// The work of the thread, until there is none left.
-priv fn scout(move kit: ScoutKit) needs { Lending, std.os.Libc, std.sys.Fs, std.tasks.Tasks } {
-    let ScoutKit { folder, errands, finds } = move kit
-    let helpers = hire_helpers(folder)
-    let nodes = Nodes.new()
-    while (try errands.recv()) is .Ok(Errand { number, places, nodes: news }) {
-        if news is .Some(newer) { nodes = newer }
-        let parts = if helpers.is_empty() { [] } else { read_all(helpers, places, nodes) }
-        if finds.send(Find { number, places, parts }) is .Err(_) { break }
-    }
-    for handle in helpers { Helper.close(std.hot.box_into_inner<Helper>(handle)) }
-    std.sync.Receiver.release(move errands)
-    std.sync.Sink.release(move finds)
-}
-
-priv fn read_all(helpers: [u64], places: view Vec<Pos>, nodes: view Nodes) -> Vec<Vec<(u64, Block)>> needs { Lending, std.sys.Fs, std.tasks.Tasks } {
-    let share = std.num.max((places.len() + helpers.len() - 1) / helpers.len(), SMALL_SHARE)
-    let shares: Vec<(u64, u64)> = []
-    for n in 0..helpers.len() { if n * share < places.len() { shares.push((helpers[n], n * share)) } }
-    if shares.len() == 1 { return [read_some(helpers[0], places[0..places.len()], nodes)] }
-    std.tasks.par_map_dynamic(shares, 1, { one =>
-        let (handle, from) = one
-        read_some(handle, places[from..std.num.min(from + share, places.len())], nodes)
-    })
-}
-
-/// The work of one helper.
-priv fn read_some(handle: u64, places: [Pos], nodes: view Nodes) -> Vec<(u64, Block)> needs { Lending, std.sys.Fs } {
-    Lending.stock_up((places.len() + 1) * 17_000)
-    let helper = std.hot.box_take<Helper>(handle)
-    let out: Vec<(u64, Block)> = []
-    // What does not work here is left for [[Live.load]], which knows what to do about it: damaged blocks, those with
-    // nodes that nobody has defined, and a file that cannot be read.
-    if (try helper.file.load(places)) is .Ok(list) {
-        for (i, data) in list { if (try helper.packer.unpack(data, nodes)) is .Ok(b) { out.push((key_of(places[i]), b)) } }
-    }
-    std.hot.box_put<Helper>(handle, move helper)
-    out
-}
-
 // The side of the world ------------------------------------------------------------------------------------------------
 
 /// Has the next wanted blocks read. They stay in [[Scouting.ready]] until [[Live.load]] takes them.
-pub fn Live.read_ahead(mut w: Live) needs { Lending, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } {
-    if w.scouting.sent != w.scouting.done { w.hear_scout(false) }
-    if w.file == 0 || w.saving.away || w.trouble is .Some(_) || w.scouting.sent - w.scouting.done >= ERRANDS { return }
-    if w.scouting.ready.len() > HANDED_OUT * ERRANDS.to_u64() { return }
-    let i = std.num.max(w.scouting.at, w.next_wanted)
+pub fn Live.read_ahead(mut w: Live) needs { Lending, std.os.Libc, std.sys.Fs, std.sys.Threads } {
+    if w.scouting.sent != w.scouting.done { w.hear_scouts(false) }
+    if w.file == 0 || w.saving.away { return }
+    w.ask_ahead()
+    while w.trouble is .None && w.scouting.ready.len() <= MOST_READY {
+        let .Some(who) = w.scouting.free_helper() else { return }
+        let places = w.pick_portion()
+        if places.is_empty() { return }
+        if (try w.send_scout(who, places, .None)) is .Err(BadWorld { why }) { w.trouble = .Some(why.clone()) }
+    }
+}
+
+/// Has the file asked about cubes with blocks that are wanted later.
+priv fn Live.ask_ahead(mut w: Live) needs { Lending, std.os.Libc, std.sys.Fs, std.sys.Threads } {
+    if w.wanted.len() < w.next_wanted + FEW_TO_ASK { return }
+    let i = std.num.max(w.scouting.asked, w.next_wanted)
+    let end = std.num.min(w.wanted.len(), std.num.min(i + GLANCE, w.next_wanted + FAR))
+    let last: Option<Pos> = .None
+    while i < end && w.trouble is .None && w.scouting.asking.len() < MOST_ASKED {
+        let p = w.wanted[i].at
+        let cube = cube_of(p)
+        if last != .Some(cube) && !w.ledger.knows(p) && !w.scouting.asking.contains(key_of(cube)) && w.map.find(p) == NOWHERE {
+            let .Some(who) = w.scouting.free_helper() else { break }
+            w.scouting.asking.insert(key_of(cube), w.scouting.sent)
+            if (try w.send_scout(who, [], .Some(Question { at: p, edition: w.ledger.edition }))) is .Err(BadWorld { why }) { w.trouble = .Some(why.clone()) }
+        }
+        last = .Some(cube)
+        i += 1
+    }
+    w.scouting.asked = i
+}
+
+/// Who has the least to do. A number that nobody has yet stands for a new thread.
+priv fn Scouting.free_helper(s: Scouting) -> Option<u64> needs { std.os.Libc } {
+    let who: u64 = 0
+    for k in 0..s.duties.len() { if s.duties[k].portions < s.duties[who].portions { who = k } }
+    if who < s.duties.len() && s.duties[who].portions == 0 { return .Some(who) }
+    if s.duties.len() < std.num.min(std.os.cpu_count(), MOST_HELPERS) { return .Some(s.duties.len()) }
+    if s.duties[who].portions < AT_A_TIME { .Some(who) } else { .None }
+}
+
+/// The next wanted blocks that are on disk only, or none when it is not worth it.
+priv fn Live.pick_portion(mut w: Live) -> Vec<Pos> needs { std.sys.Fs } {
+    let from = std.num.max(w.scouting.at, w.next_wanted)
+    let i = from
     let end = std.num.min(w.wanted.len(), i + GLANCE)
     let places: Vec<Pos> = []
     let asked = false
-    while i < end && places.len() < HANDED_OUT {
+    let later = false
+    while i < end && places.len() < ARMFUL {
         let p = w.wanted[i].at
         if !w.ledger.knows(p) {
             // Finding out takes as long as reading ten blocks, so not everything at once.
-            if asked { break }
+            if asked || w.scouting.asking.contains(key_of(cube_of(p))) {
+                later = true
+                break
+            }
             asked = true
             w.survey(p)
             if w.trouble is .Some(_) { break }
@@ -167,55 +203,75 @@ pub fn Live.read_ahead(mut w: Live) needs { Lending, std.os.Libc, std.sys.Fs, st
         places.push(p)
     }
     w.scouting.at = i
-    if places.len() < FEW_TO_READ {
-        for p in places { let _ = w.scouting.fetching.remove(key_of(p)) }
-        return
-    }
-    if (try w.send_scout(places)) is .Err(BadWorld { why }) { w.trouble = .Some(why.clone()) }
+    if places.len() >= FEW_TO_READ { return places }
+    for p in places { let _ = w.scouting.fetching.remove(key_of(p)) }
+    // There may be more next time.
+    if later { w.scouting.at = from }
+    []
 }
 
-priv fn Live.send_scout(mut w: Live, move places: Vec<Pos>) needs { Lending, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
-    if w.scouting.scout == 0 {
-        match std.hot.try_box_new<Scout>(Scout.start(w.folder)?) {
-            .Ok(handle) => w.scouting.scout = handle
+priv fn Live.send_scout(mut w: Live, who: u64, move places: Vec<Pos>, question: Option<Question>) needs { Lending, std.sys.Fs, std.sys.Threads } fails { BadWorld } {
+    if w.scouting.scouts == 0 {
+        match std.hot.try_box_new<Scouts>(Scouts { helpers: std.Vec.new_linear<Helper>(), finds: std.sync.Channel.unbounded() }) {
+            .Ok(handle) => w.scouting.scouts = handle
             .Err(s) => {
-                Scout.dismiss(move s)
+                Scouts.dismiss(move s)
                 fail BadWorld { why: "too many open worlds" }
             }
         }
     }
-    let known = w.world.nodes.ids.len()
-    let nodes: Option<Nodes> = if w.scouting.names == known { .None } else { .Some(w.world.nodes.clone()) }
-    w.scouting.names = known
-    let s = std.hot.box_take<Scout>(w.scouting.scout)
-    let sent = s.errands.send(Errand { number: w.scouting.sent, places, nodes }) is .Ok(_)
-    std.hot.box_put<Scout>(w.scouting.scout, move s)
-    if !sent { fail BadWorld { why: "the thread that reads the world is gone" } }
-    w.scouting.sent += 1
+    let s = std.hot.box_take<Scouts>(w.scouting.scouts)
+    let done = try {
+        if who == s.helpers.len() {
+            s.hire(w.folder)?
+            w.scouting.duties.push(Duty {})
+        }
+        let known = w.world.nodes.ids.len()
+        let nodes: Option<Nodes> = .None
+        if !places.is_empty() && w.scouting.duties[who].names != known {
+            nodes = .Some(w.world.nodes.clone())
+            w.scouting.duties[who].names = known
+        }
+        if s.helpers[who].errands.send(Errand { number: w.scouting.sent, places, question, nodes }) is .Err(_) { fail BadWorld { why: "a thread that reads the world is gone" } }
+        w.scouting.duties[who].portions += 1
+        w.scouting.sent += 1
+    }
+    std.hot.box_put<Scouts>(w.scouting.scouts, move s)
+    done?
 }
 
-/// Takes what the thread has read. With `wait` at least one errand has to be done.
-priv fn Live.hear_scout(mut w: Live, wait: bool) {
-    let s = std.hot.box_take<Scout>(w.scouting.scout)
+/// Takes what the threads have read. With `wait` at least one portion has to be done.
+priv fn Live.hear_scouts(mut w: Live, wait: bool) {
+    let s = std.hot.box_take<Scouts>(w.scouting.scouts)
     if wait {
         match try s.finds.recv() {
-            .Ok(f) => w.scouting.note(f)
-            .Err(_) => w.trouble = .Some("the thread that reads the world is gone")
+            .Ok(f) => w.hear(f)
+            .Err(_) => w.trouble = .Some("the threads that read the world are gone")
         }
     }
-    while s.finds.try_recv() is .Ok(f) { w.scouting.note(f) }
-    std.hot.box_put<Scout>(w.scouting.scout, move s)
+    while s.finds.try_recv() is .Ok(f) { w.hear(f) }
+    std.hot.box_put<Scouts>(w.scouting.scouts, move s)
+}
+
+priv fn Live.hear(mut w: Live, move f: Find) {
+    if f.question is .Some(q) && f.bits is .Some(bits) {
+        // Unless something was saved or deleted since, which the answer may not know.
+        if q.edition == w.ledger.edition && !w.ledger.knows(q.at) { w.ledger.learn(q.at, bits) }
+    }
+    w.scouting.note(f)
 }
 
 priv fn Scouting.note(mut s: Scouting, move f: Find) {
     s.done += 1
-    let Find { number, places, parts } = f
-    std.Vec.drain_with(parts, { move part => std.Vec.drain_with(part, { move one =>
+    let Find { helper, number, places, blocks, question, bits: _ } = f
+    s.duties[helper].portions -= 1
+    std.Vec.drain_with(blocks, { move one =>
         let (key, b) = one
         // Unless it was deleted or is not wanted any more.
         if s.fetching.lookup(key) == .Some(number) { s.ready.insert(key, b) }
-    }) })
+    })
     for p in places { if s.fetching.lookup(key_of(p)) == .Some(number) { let _ = s.fetching.remove(key_of(p)) } }
+    if question is .Some(q) { if s.asking.lookup(key_of(cube_of(q.at))) == .Some(number) { let _ = s.asking.remove(key_of(cube_of(q.at))) } }
 }
 
 /// Whether [[Live.take_ready]] may have the block at `p`.
@@ -224,7 +280,7 @@ pub fn Scouting.has(s: Scouting, p: Pos) -> bool { s.ready.contains(key_of(p)) |
 /// The block at `p`, if it was read in advance. Waits when it is being read.
 pub fn Live.take_ready(mut w: Live, p: Pos) -> Option<Block> {
     let key = key_of(p)
-    while w.scouting.fetching.contains(key) && w.trouble is .None { w.hear_scout(true) }
+    while w.scouting.fetching.contains(key) && w.trouble is .None { w.hear_scouts(true) }
     if w.scouting.ready.is_empty() { .None } else { w.scouting.ready.remove(key) }
 }
 
@@ -238,10 +294,12 @@ pub fn Scouting.forget(mut s: Scouting, p: Pos) {
 pub fn Scouting.rest(mut s: Scouting) {
     s.ready.clear()
     s.fetching.clear()
+    s.asking.clear()
     s.at = 0
+    s.asked = 0
 }
 
-pub fn Live.dismiss_scout(mut w: Live) {
-    if w.scouting.scout != 0 { Scout.dismiss(std.hot.box_into_inner<Scout>(w.scouting.scout)) }
+pub fn Live.dismiss_scouts(mut w: Live) {
+    if w.scouting.scouts != 0 { Scouts.dismiss(std.hot.box_into_inner<Scouts>(w.scouting.scouts)) }
     w.scouting = Scouting {}
 }

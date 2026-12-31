@@ -297,10 +297,11 @@ priv fn Flood.find_dim(mut f: Flood, nodes: Nodes, vol: Volume) {
     let plane = nx * vol.ny.to_u64()
     for r in 0..vol.rows.len() {
         if vol.rows[r].glow == 0 || vol.rows[r].any & CLEAR == 0 { continue }
+        // Nothing can make a lamp of level 14 brighter.
+        let least: u8 = if far_from_sun(vol, r) { 13 } else { 14 }
         for i in r * nx..(r + 1) * nx {
-            // Nothing can make a lamp of level 14 brighter.
             let glow = nodes.glow[vol.ids[i].to_u64()]
-            if glow == 0 || glow >= 14 || vol.mark[i] & CLEAR == 0 { continue }
+            if glow == 0 || glow >= least || vol.mark[i] & CLEAR == 0 { continue }
             let old: [u8; 3] = [0; 3]
             for k in 0..3u64 {
                 let step = [1u64, nx, plane][k]
@@ -496,40 +497,35 @@ priv fn shine(mut vol: Volume, sky: Sky) {
 fn tangled(nodes: Nodes, vol: Volume, sky: Sky) -> bool {
     let nx = vol.nx.to_u64()
     let ny = vol.ny.to_u64()
-    let steps = [1u64, nx, nx * ny]
-    // Lamps that the sun may shine on, and those that others can see.
+    // Lamps that the sun may shine on.
     let sunny: Vec<Pos> = []
-    let bright: Vec<Pos> = []
     for r in 0..vol.rows.len() {
         if vol.rows[r].glow == 0 || vol.rows[r].any & CLEAR == 0 { continue }
+        // Lakes of lava in the dark are large, so they must not take long.
+        let dark = far_from_sun(vol, r)
         for i in r * nx..(r + 1) * nx {
             let glow = lamp_at(nodes, vol, i)
             if glow == 0 { continue }
+            let more = vol.light[i] & 15 > glow || vol.light[i] >> 4 > glow
+            // Only the sun itself is brighter than the light next to these.
+            if glow >= 13 && dark && !more { continue }
             let p = Pos.at((i - r * nx).to_i32(), (r % ny).to_i32(), (r / ny).to_i32())
             if vol.mark[i] & SUN != 0 { sunny.push(p) }
-            if glow > 1 { bright.push(p) }
-            if gives_old_light(vol, p, glow) { return true }
-            let inside = [p.x + 1 < vol.nx, p.y + 1 < vol.ny, p.z + 1 < vol.nz]
-            for k in 0..3u64 {
-                if !inside[k] { continue }
-                let other = lamp_at(nodes, vol, i + steps[k])
-                if other == 0 { continue }
-                let least = std.num.min(glow, other)
-                if least < 13 { return true }
-                // Only the sun itself is brighter than these.
-                if least == 13 && (touches_sun(vol, sky, p) || touches_sun(vol, sky, p.plus(ONWARD[k]))) { return true }
-            }
+            if more && gives_old_light(vol, p, glow) { return true }
+            if glow < 14 && touches_lamp(nodes, vol, p) && (glow < 13 || touches_sun(vol, sky, p)) { return true }
         }
     }
     if sunny.is_empty() { return false }
     // How many lamps are in and around each part of the box, 16 nodes wide. Light goes less far than that.
     let (wx, wy, wz) = (vol.nx / 16 + 1, vol.ny / 16 + 1, vol.nz / 16 + 1)
     let seen: Vec<u32> = Vec.filled((wx * wy * wz).to_u64(), 0)
-    for p in bright {
+    for r in 0..vol.rows.len() { if vol.rows[r].glow > 1 { for i in r * nx..(r + 1) * nx {
+        if lamp_at(nodes, vol, i) < 2 { continue }
+        let p = Pos.at((i - r * nx).to_i32(), (r % ny).to_i32(), (r / ny).to_i32())
         for z in p.z / 16 - 1..p.z / 16 + 2 { for y in p.y / 16 - 1..p.y / 16 + 2 { for x in p.x / 16 - 1..p.x / 16 + 2 {
             if x >= 0 && y >= 0 && z >= 0 && x < wx && y < wy && z < wz { seen[((z * wy + y) * wx + x).to_u64()] += 1 }
         } } }
-    }
+    } } }
     for p in sunny {
         let own: u32 = if lamp_at(nodes, vol, p.z.to_u64() * nx * ny + p.y.to_u64() * nx + p.x.to_u64()) > 1 { 1 } else { 0 }
         let alone = seen[((p.z / 16 * wy + p.y / 16) * wx + p.x / 16).to_u64()] == own
@@ -567,7 +563,28 @@ priv fn Volume.place_of(v: Volume, i: u64) -> Pos {
 @inline
 priv fn lamp_at(nodes: Nodes, vol: Volume, i: u64) -> u8 { if vol.mark[i] & CLEAR != 0 { nodes.glow[vol.ids[i].to_u64()] } else { 0 } }
 
-priv const ONWARD: [Pos; 3] = [Pos { x: 1, y: 0, z: 0 }, Pos { x: 0, y: 1, z: 0 }, Pos { x: 0, y: 0, z: 1 }]
+/// Whether the sun can shine neither on the nodes of a row nor on those next to them. Nothing makes a lamp of level 13 brighter
+/// then.
+@inline
+@overflow(wrap)
+priv fn far_from_sun(vol: Volume, r: u64) -> bool {
+    let around = vol.rows[r].any
+    for step in [1u64, vol.ny.to_u64()] {
+        if r >= step { around = around | vol.rows[r - step].any }
+        if r + step < vol.rows.len() { around = around | vol.rows[r + step].any }
+    }
+    around & SUN == 0
+}
+
+/// Whether there is a lamp next to this node.
+@overflow(wrap)
+priv fn touches_lamp(nodes: Nodes, vol: Volume, p: Pos) -> bool {
+    for d in SIX_SIDES {
+        let at = vol.min.plus(p).plus(d)
+        if vol.contains(at.x, at.y, at.z) && lamp_at(nodes, vol, vol.index(at.x, at.y, at.z)) != 0 { return true }
+    }
+    false
+}
 
 /// Whether the sun shines on a node next to this one. Both count from the corner of the box.
 @overflow(wrap)

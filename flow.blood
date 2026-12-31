@@ -368,6 +368,20 @@ priv fn WorldMap.row_of(m: WorldMap, slot: u32, at: u64, liquids: [u16]) -> (u32
     (row_hits(b.ids, at, liquids), equal16(b.ids, at, IGNORE))
 }
 
+/// Which rows at `z` in the block in `slot` have a liquid where the row above them has none, or the other way round: bit 0 is
+/// the highest row, and bit 16 the one below the block. [[Block.find_shores]] must have seen the block and those above and
+/// below it.
+@inline
+priv fn WorldMap.shores_at(m: WorldMap, slot: u32, z: u64) -> u32 {
+    let above = m.near[slot.to_u64()][1]
+    let below = m.near[slot.to_u64()][4]
+    let s: view Shores = m.blocks[slot.to_u64()].shores
+    let out = s.rows[z].to_u32()
+    if above != NOWHERE && m.blocks[above.to_u64()].shores.bottom[z] != s.top[z] { out = out | 1 }
+    if below != NOWHERE && m.blocks[below.to_u64()].shores.top[z] != s.bottom[z] { out = out | 1u32 << 16 }
+    out
+}
+
 /// Looks for liquids that could flow in the columns `mask` of row `z` in the block in `slot`, from the node above the block
 /// to the one below. `key` and `unit` give each place its turn.
 @overflow(wrap)
@@ -375,11 +389,23 @@ priv fn WorldMap.scan_columns(m: WorldMap, nodes: Nodes, rules: [Fluid], slot: u
     let b = m.places[slot.to_u64()]
     let above = m.near[slot.to_u64()][1]
     let below = m.near[slot.to_u64()][4]
-    let (was_wet, was_dim) = if above == NOWHERE { (0u32, 0xffffu32) } else { m.row_of(above, z << 8, liquids) }
+    let (was_wet, was_dim) = (0u32, 0u32)
     let looked: u32 = 0
     let pushed: u32 = 0
-    for down in 0..17u64 {
-        if down == 16 && below == NOWHERE { break }
+    // The last row that was looked at, counted from the one above the block.
+    let last: u64 = 0
+    let ends = m.shores_at(slot, z)
+    while ends != 0 {
+        let down = ends.trailing_zeros().to_u64()
+        ends = ends & (ends - 1)
+        if down == 0 || last != down {
+            looked = 0
+            pushed = 0
+            let (w, d) = if down == 0 { m.row_of(above, z << 8, liquids) } else { m.row_of(slot, z << 8 | (16 - down) << 4, liquids) }
+            was_wet = w
+            was_dim = d
+        }
+        last = down + 1
         let (wet, dim) = if down == 16 { m.row_of(below, z << 8 | 240, liquids) } else { m.row_of(slot, z << 8 | (15 - down) << 4, liquids) }
         let edge = (wet ^ was_wet) & ~(dim | was_dim) & mask
         looked = looked & edge
@@ -416,7 +442,7 @@ priv fn WorldMap.liquids_near(mut m: WorldMap, nodes: Nodes, slot: u32) -> Vec<u
     let out: Vec<u16> = []
     for near in [slot, m.near[slot.to_u64()][1], m.near[slot.to_u64()][4]] {
         if near == NOWHERE { continue }
-        m.blocks[near.to_u64()].count_kinds()
+        m.blocks[near.to_u64()].find_shores(nodes)
         for t in m.blocks[near.to_u64()].kinds { if nodes.has(t.id, LIQUID) && !out.contains(t.id) { out.push(t.id) } }
     }
     out

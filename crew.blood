@@ -405,7 +405,7 @@ pub fn Live.wait_for_crew(mut w: Live, ns: u64) {
 }
 
 /// Looks after the next wanted block.
-pub fn Live.advance(mut w: Live) -> Progress needs { Lending, LuaGate, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } {
+pub fn Live.advance(mut w: Live) -> Progress needs { Lending, LuaGate, std.os.Libc, std.sys.Fs, std.sys.Threads } {
     w.tend_keeper()
     if w.crew == 0 && w.wanted.is_empty() { return .Idle }
     if (try w.gather_crew()) is .Err(BadWorld { why }) {
@@ -418,7 +418,7 @@ pub fn Live.advance(mut w: Live) -> Progress needs { Lending, LuaGate, std.os.Li
     progress
 }
 
-priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lending, std.os.Libc, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } {
+priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lending, std.os.Libc, std.sys.Fs, std.sys.Threads } {
     if crew.collect() is .Some(why) { w.trouble = .Some(why) }
     if w.trouble is .Some(_) { return .Idle }
     let next: Option<Wanted> = .None
