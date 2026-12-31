@@ -10,8 +10,9 @@ priv enum Chore { Pack(Batch), Write(u64), Tidy }
 
 /// Gives memory that was freed back to the system. See `native/lua.c`.
 pub shareable extern service Tidiness { fn tidy() = "lu_tidy" }
-/// What the thread has done. The file is back after `Written`, and the memory of the copies after `Packed`.
-priv enum Report { Packed(Vec<(Pos, Block)>), Written(Option<str>) }
+/// What the thread has done. The file is back after `Written`, and the memory of the copies after `Packed`. After `Refused`
+/// the file is back too, but another program has it locked, and the thread still has the batch.
+priv enum Report { Packed(Vec<(Pos, Block)>), Written(Option<str>), Refused }
 
 priv linear struct KeeperKit { chores: std.sync.Receiver<Chore>, reports: std.sync.Sink<Report> }
 
@@ -43,6 +44,12 @@ pub struct Saving {
     pub quiet: f64 = 0.0
     /// Where [[Live.unload]] goes on.
     pub at: u64 = 0
+    /// Since when another program has the file locked, or 0, when to try again, and when to complain. In nanoseconds.
+    pub locked: u64 = 0
+    pub again: u64 = 0
+    pub complain: u64 = 0
+    /// Something for the log.
+    pub news: Option<str> = .None
 }
 
 /// Writing one takes about 30 ms, of which 9 ms are waiting for the disk.
@@ -55,6 +62,16 @@ priv const SPARE: u64 = 500
 priv const MANY: u64 = 256
 /// How many of them a processor takes in one go.
 priv const PORTION: u64 = 64
+
+/// A program that makes a copy of the map keeps it locked, and Luanti gives up after three seconds of that. Here the thread
+/// tries for a moment and then gives the file back for a while, because blocks can still be read from it.
+priv const TRY_MS: i64 = 100
+priv const PAUSE: u64 = 400_000_000
+/// When to say so for the first time, and how often after that.
+priv const NOTICEABLE: u64 = 3_000_000_000
+priv const REMIND: u64 = 30_000_000_000
+/// How long a server that is about to stop waits for the file.
+priv const LAST_CHANCE: u64 = 60_000_000_000
 
 priv fn Keeper.start() -> Keeper needs { Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
     let chores: std.sync.Channel<Chore> = std.sync.Channel.unbounded()
@@ -104,11 +121,14 @@ priv fn keep(move kit: KeeperKit) needs { Tidiness, std.sys.Fs, std.tasks.Tasks 
                 .Packed(blocks)
             }
             .Write(handle) => {
-                let blocks = ready.try_remove(0) ?? []
                 let file = std.hot.box_take<MapFile>(handle)
-                let done = try file.save(blocks)
+                if ready.is_empty() { ready.push([]) }
+                let done = try file.save(ready[0], TRY_MS)
                 std.hot.box_put<MapFile>(handle, move file)
-                .Written(if done is .Err(BadWorld { why }) { .Some(why.clone()) } else { .None })
+                if done is .Ok(false) { .Refused } else {
+                    let _ = ready.try_remove(0)
+                    .Written(if done is .Err(BadWorld { why }) { .Some(why.clone()) } else { .None })
+                }
             }
             .Tidy => continue
         }
@@ -173,6 +193,24 @@ priv fn Live.heed(mut w: Live, move r: Report) {
             w.saving.kept += 1
             if w.saving.round.is_empty() && w.saving.kept == w.saving.handed { w.saving.spare.truncate(SPARE) }
             if problem is .Some(why) { w.trouble = .Some(why.clone()) }
+            if w.saving.locked != 0 {
+                let waited = std.perf.now_ns() - w.saving.locked
+                if waited >= NOTICEABLE { w.saving.news = .Some("the map can be saved again after ${waited / 1_000_000_000} seconds") }
+                w.saving.locked = 0
+            }
+        }
+        .Refused => {
+            let now = std.perf.now_ns()
+            w.saving.away = false
+            w.saving.again = now + PAUSE
+            if w.saving.locked == 0 {
+                w.saving.locked = now
+                w.saving.complain = now + NOTICEABLE
+            }
+            if now >= w.saving.complain {
+                w.saving.complain = now + REMIND
+                w.saving.news = .Some("another program has had map.sqlite locked for ${(now - w.saving.locked) / 1_000_000_000} seconds; changes stay in memory until it lets go")
+            }
         }
     }
 }
@@ -209,7 +247,7 @@ priv fn Live.hand_over(mut w: Live, k: Keeper) {
 /// Gives the thread what it can do next.
 priv fn Live.supply(mut w: Live, k: Keeper) {
     if w.trouble is .Some(_) { return }
-    if !w.saving.away && w.saving.packed != w.saving.kept {
+    if !w.saving.away && w.saving.packed != w.saving.kept && (w.saving.locked == 0 || std.perf.now_ns() >= w.saving.again) {
         w.saving.away = true
         if k.chores.send(.Write(w.file)) is .Err(_) { w.trouble = .Some("the thread that saves the world is gone") }
     }
@@ -248,10 +286,20 @@ pub fn Live.call_back(mut w: Live) {
 pub fn Live.finish_saving(mut w: Live) {
     if w.saving.keeper == 0 { return }
     let k = std.hot.box_take<Keeper>(w.saving.keeper)
+    let begun = std.perf.now_ns()
     loop {
         w.supply(k)
         if w.trouble is .Some(_) || w.saving.handed == w.saving.kept { break }
-        w.await_keeper(k)
+        if w.saving.away || w.saving.locked == 0 {
+            w.await_keeper(k)
+            continue
+        }
+        let now = std.perf.now_ns()
+        if now - begun > LAST_CHANCE {
+            w.trouble = .Some("another program still has map.sqlite locked after ${LAST_CHANCE / 1_000_000_000} seconds; the last changes are not saved")
+            break
+        }
+        if k.reports.recv_timeout(if w.saving.again > now { w.saving.again - now } else { 1 }) is .Ok(r) { w.heed(move r) }
     }
     std.hot.box_put<Keeper>(w.saving.keeper, move k)
 }

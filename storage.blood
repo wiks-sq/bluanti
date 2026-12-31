@@ -20,12 +20,16 @@ priv const WRITE: str = "REPLACE INTO `blocks` (`x`, `y`, `z`, `data`) VALUES (?
 /// Takes 12 us where replacing takes 21, because the block keeps its number and its entry in the index.
 priv const CHANGE: str = "UPDATE `blocks` SET `data` = ?4 WHERE `x` = ?1 AND `z` = ?3 AND `y` = ?2"
 
+/// How long to wait while another program has a file of the world locked. Luanti gives up after the same time.
+pub const PATIENCE_MS: i64 = 3000
+
 priv fn trouble(path: str, doing: str, e: bsqlite.Error) -> BadWorld { BadWorld { why: "${path}: ${doing}: ${e}" } }
 
 /// Opens the map of the world in `dir`, creating it when there is none.
 pub fn MapFile.open(dir: str) -> MapFile needs { std.sys.Fs } fails { BadWorld } {
     let path = "${dir}/map.sqlite"
     let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail trouble(path, "cannot open", e) }
+    db.set_busy_timeout(std.time.millis(PATIENCE_MS))
     try { let _ = db.exec(SCHEMA)? } catch { e => {
         bsqlite.Database.close(move db)
         fail trouble(path, "cannot create the table", e)
@@ -98,31 +102,39 @@ pub fn MapFile.rest(mut m: MapFile) needs { std.sys.Fs } fails { BadWorld } {
 /// A block as it is stored. `known` when there probably is an older one on disk.
 pub struct Stored { pub at: Pos, pub data: Vec<u8>, pub known: bool = false }
 
-/// Saves blocks in one transaction: after a crash either all of them are there or none.
-pub fn MapFile.save(mut m: MapFile, blocks: [Stored]) needs { std.sys.Fs } fails { BadWorld } {
+/// Saves blocks in one transaction: after a crash either all of them are there or none. Returns false, with nothing saved,
+/// when another program has the file locked for longer than `patience_ms`.
+pub fn MapFile.save(mut m: MapFile, blocks: [Stored], patience_ms: i64) -> bool needs { std.sys.Fs } fails { BadWorld } {
     m.rest()?
-    try {
-        let _ = m.db.exec("BEGIN IMMEDIATE")?
-        for b in blocks {
-            if b.known {
-                bind_pos(mut m.change, b.at)?
-                m.change.bind(4, bsqlite.OwnedVal.blob(b.data))?
-                let _ = m.change.step(mut m.db)?
-                m.change.reset(mut m.db)?
-                if m.db.changes() == 1 { continue }
-            }
-            bind_pos(mut m.write, b.at)?
-            m.write.bind(4, bsqlite.OwnedVal.blob(b.data))?
-            let _ = m.write.step(mut m.db)?
-            m.write.reset(mut m.db)?
-        }
-        let _ = m.db.exec("COMMIT")?
-    } catch { e => {
+    m.db.set_busy_timeout(std.time.millis(patience_ms))
+    let done = try m.write_all(blocks)
+    m.db.set_busy_timeout(std.time.millis(PATIENCE_MS))
+    if done is .Err(e) {
         if m.db.is_in_transaction() {
             try { let _ = m.db.exec("ROLLBACK")? } catch { undo => fail trouble(m.path, "cannot undo a save that failed (${e})", undo) }
         }
+        if e is .Busy { return false }
         fail trouble(m.path, "cannot save", e)
-    } }
+    }
+    true
+}
+
+priv fn MapFile.write_all(mut m: MapFile, blocks: [Stored]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = m.db.exec("BEGIN IMMEDIATE")?
+    for b in blocks {
+        if b.known {
+            bind_pos(mut m.change, b.at)?
+            m.change.bind(4, bsqlite.OwnedVal.blob(b.data))?
+            let _ = m.change.step(mut m.db)?
+            m.change.reset(mut m.db)?
+            if m.db.changes() == 1 { continue }
+        }
+        bind_pos(mut m.write, b.at)?
+        m.write.bind(4, bsqlite.OwnedVal.blob(b.data))?
+        let _ = m.write.step(mut m.db)?
+        m.write.reset(mut m.db)?
+    }
+    let _ = m.db.exec("COMMIT")?
 }
 
 /// Forgets a block.

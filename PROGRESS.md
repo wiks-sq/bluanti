@@ -40,6 +40,7 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   followed eight at a time. The search costs a fifth of the processor time it took before, and its choices are the same as
   those of Luanti's method, step by step
 - [ ] Many players: only about 2.5 times less processor time than Luanti. Sending is the largest part now
-- [ ] Deployment: service file, backups, configuration
+- [x] Deployment (`tools/deploy`): systemd services that start again after a crash or a hang, access to their own files
+  only, backups while the server runs, restoring, updating and going back. `./dev service` tries it all
 - [ ] Generator with many threads: only 4 times faster than Luanti with 14 threads. It needs less memory traffic
 - [ ] Further speedups until measurements show none are left

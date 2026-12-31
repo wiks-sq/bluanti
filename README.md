@@ -85,6 +85,34 @@ sent the same number of new blocks (277 and 280 a second), and Luanti sent anoth
 - Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
   its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
 
+## Running a server
+
+On Linux with systemd, as a normal user. The tools need Python 3.11.
+
+```sh
+./dev build && ./dev install
+bluantictl=~/.local/lib/bluanti/current/bluantictl
+$bluantictl create home --game /path/to/minetest_game --port 30000
+systemctl --user enable --now bluanti@home bluanti-backup@home.timer
+journalctl --user -u bluanti@home -f
+```
+
+- **Settings** are in `~/.config/bluanti/home/server.conf`, in the format of `minetest.conf`. A new server accepts only
+  players on the same computer, and none without a password. `loginctl enable-linger` keeps it running when you log out.
+- **It comes back** after a crash, and when it says nothing to systemd for a minute, for example because a mod is stuck in a loop.
+- **Backups** are made four times a day while the server runs, in `~/.local/share/bluanti/backups/home`. The newest 8 stay,
+  and one for each of 14 days before. Each is a complete world, checked after copying. They are on the same disk, so copy
+  them somewhere else too. `$bluantictl restore home` puts the newest one in place and keeps the world that was there.
+- **While a program copies the map**, SQLite keeps it locked. Luanti stops with an error after three seconds of that. Here
+  changes stay in memory until the file is free. A server that is told to stop waits up to a minute for it.
+- **Updating**: `./dev build && ./dev install`, then `systemctl --user restart bluanti@home`. `$bluantictl rollback` goes
+  back to the build before.
+- **What a break-in could reach**: the server can read the system's programs, its game and its settings, and write only to
+  its world (Landlock, through `setpriv` of util-linux 2.41 or later; without it the log has a warning). System calls and
+  kinds of sockets are limited too. It can still open network connections.
+
+`./dev service` checks all of this but the timer.
+
 ## Building
 
 You need the [Blood toolchain](https://github.com/anomalyco/blood) 0.0.28. The comparisons also need Docker and
@@ -107,6 +135,8 @@ Python 3.14.
 ./dev wire         # joins both servers with a test client and compares every message
 ./dev play         # the same while the client digs, places, crafts, cooks and fills in forms
 ./dev client       # the official client joins on a hidden screen and takes pictures
+./dev service      # installs a service in a folder of its own; crashes, hangs, backs up and restores it
+./dev install      # puts this build in place as services of the current user
 ./dev gate         # everything that must pass before a commit
 ```
 

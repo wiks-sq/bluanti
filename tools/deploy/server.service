@@ -1,0 +1,37 @@
+[Unit]
+Description=bluanti server %i
+Documentation=https://github.com/wiks-sq/bluanti
+# After five failures in ten minutes it stays off, so that a broken world is not tried forever.
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=notify
+EnvironmentFile=@CONF@/%i/service.env
+ExecStart=@LIB@/current/start %i
+Restart=on-failure
+RestartSec=5
+# Loading many mods takes long. After that, the server says every five seconds that it is alive.
+TimeoutStartSec=5min
+WatchdogSec=60
+# When another program has the map locked, a server that stops waits for up to 60 seconds.
+TimeoutStopSec=90
+UMask=0077
+LimitNOFILE=4096
+MemoryMax=80%
+
+# These work for services of a user on every system. LuaJIT writes machine code, so MemoryDenyWriteExecute is not possible.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Which files it can reach is up to `start`: the settings of systemd for that do nothing for services of a user when the
+# system does not let users make namespaces, as on Ubuntu, and nothing says so.
+
+[Install]
+WantedBy=default.target

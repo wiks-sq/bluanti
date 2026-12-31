@@ -107,7 +107,7 @@ pub fn resave(dir: str, mut nodes: Nodes) -> Resaved needs { std.sys.Clock, std.
         r.blocks += 1
     }
     let t = std.sys.Clock.now()
-    file.save(done)?
+    if !file.save(done, PATIENCE_MS)? { fail BadWorld { why: "${dir}: another program is using the map" } }
     r.save = std.sys.Clock.now() - t
     r
 }

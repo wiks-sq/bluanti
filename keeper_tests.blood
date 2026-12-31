@@ -83,3 +83,35 @@ test "a block that somebody needs stays in memory" {
         std.sys.Fs.remove_tree(dir)?
     }
 }
+
+test "while another program copies the map, changes wait and nothing is lost" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+        let dir: str = std.os.temp_dir("/tmp", "bluanti_locked")?
+        let w = stored_world(dir)?
+        for x in 0..40i32 { let _ = w.map.insert(Pos.at(x, 0, 0), marked_block(Pos.at(x, 0, 0), 0)) }
+        w.save(true)?
+        let _ = w.map.take(w.map.find(Pos.at(39, 0, 0)))
+        {
+            // Reads in a transaction, like a backup that takes long.
+            let other = bsqlite.Database.open_rw("${dir}/map.sqlite")?
+            defer bsqlite.Database.close(move other)
+            let _ = other.exec("BEGIN")?
+            assert other.query("SELECT count(*) FROM blocks")?.rows.len() == 1
+            for x in 0..20i32 { w.map.blocks[w.map.find(Pos.at(x, 0, 0)).to_u64()] = marked_block(Pos.at(x, 0, 0), 1) }
+            w.save(false)?
+            let begun = std.perf.now_ns()
+            while std.perf.now_ns() - begun < 1_200_000_000 { w.tend_keeper() }
+            assert w.saving.locked != 0 && w.saving.kept < w.saving.handed && w.trouble is .None
+            // The world can still be read, and a block whose last state is not on disk stays in memory.
+            assert is_marked(mut w, Pos.at(39, 0, 0), 0)
+            assert !w.unload(100.0, 29.0)?.contains(Pos.at(3, 0, 0))
+        }
+        w.save(true)?
+        assert w.saving.locked == 0 && w.saving.kept == w.saving.handed && w.trouble is .None
+        Live.close(move w)
+        let again = stored_world(dir)?
+        for x in 0..40i32 { assert is_marked(mut again, Pos.at(x, 0, 0), if x < 20 { 1 } else { 0 }) }
+        Live.close(move again)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

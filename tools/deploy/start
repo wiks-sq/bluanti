@@ -1,0 +1,28 @@
+#!/bin/bash
+# Starts a server so that it can only read the system's libraries, its game and its settings, and only write to its world.
+# usage: start NAME [COMMAND...]     with a command, runs that instead of the server, to see what it may do
+# The folders come from service.env, which bluantictl writes.
+set -euo pipefail
+here=$(dirname "$(readlink -f "$0")")
+name=$1
+shift
+: "${WORLD:?}" "${GAME:?}" "${SETTINGS:?}"
+[[ $# -gt 0 ]] || set -- "$here/bin/bluanti" serve "$GAME" "$WORLD" "$here/share" "$SETTINGS"
+
+look=read-file,read-dir
+change=$look,write-file,truncate,make-reg,make-dir,make-sym,remove-file,remove-dir,refer
+fence=(setpriv --no-new-privs --landlock-access fs)
+allow() { fence+=(--landlock-rule "path-beneath:$1:$2"); }
+allow "$look,execute" /usr
+allow "$look,execute" "$here"
+allow "$look" /etc
+allow "$look" /sys/devices/system/cpu
+allow read-file /dev/urandom
+allow read-file,write-file /dev/null
+allow "$look" "$GAME"
+allow read-file "$SETTINGS"
+allow "$change" "$WORLD"
+
+if why=$("${fence[@]}" /usr/bin/true 2>&1); then exec "${fence[@]}" "$@"; fi
+echo "WARNING: $name runs without file protection, because this system's setpriv or kernel cannot do it: $why" >&2
+exec "$@"

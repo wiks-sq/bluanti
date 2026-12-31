@@ -48,6 +48,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `tools/load/` | A crowd of test clients that walks around on both servers, and what that costs (`./dev load`) |
 | `tools/client/` | What the official client does on a hidden screen (`./dev client`) |
 | `tools/reference/` | The real Luanti in Docker, the mod that dumps its definitions, and the games `probe` and `nature` that run in both servers |
+| `tools/deploy/` | Services, backups and updates: `bluantictl`, the units, `start` (which files a server may reach), and `check.py` (`./dev service`) |
 | `vendor/`, `tools/bsqlite.patch` | LuaJIT and Blood's SQLite package, both made by `./dev setup`; the change to the latter |
 
 ## Lua notes

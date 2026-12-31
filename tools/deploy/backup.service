@@ -1,0 +1,15 @@
+[Unit]
+Description=Back up the world of bluanti server %i
+Documentation=https://github.com/wiks-sq/bluanti
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I @LIB@/current/bluantictl @ROOT@ backup %i
+TimeoutStartSec=1h
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

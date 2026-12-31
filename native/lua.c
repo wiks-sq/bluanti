@@ -3,9 +3,13 @@
 #define _POSIX_C_SOURCE 200809L
 #include <malloc.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include "lua.h"
 #include "lauxlib.h"
 #include "lualib.h"
@@ -30,6 +34,21 @@ void lu_watch_signals(void) {
 	sigaction(SIGTERM, &how, NULL);
 }
 int32_t lu_stop_signal(void) { return stop_signal; }
+
+/* Tells systemd how the server is doing, as sd_notify(3) describes. Without systemd there is nobody to tell. */
+void lu_notify(const uint8_t *text, size_t n) {
+	const char *to = getenv("NOTIFY_SOCKET");
+	struct sockaddr_un where = { .sun_family = AF_UNIX };
+	size_t length = to ? strlen(to) : 0;
+	if (length < 2 || length >= sizeof where.sun_path || (to[0] != '/' && to[0] != '@')) return;
+	memcpy(where.sun_path, to, length);
+	if (to[0] == '@') where.sun_path[0] = 0;
+	int s = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (s < 0) return;
+	/* A message that gets lost is not worth stopping for: systemd acts when none arrive. */
+	(void)!sendto(s, text, n, MSG_NOSIGNAL | MSG_DONTWAIT, (struct sockaddr *)&where, offsetof(struct sockaddr_un, sun_path) + length);
+	close(s);
+}
 
 /* The allocator keeps freed memory for later. This gives back what is not in use. */
 void lu_tidy(void) { malloc_trim(0); }

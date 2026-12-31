@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Installs bluanti as services of the current user, and makes and restores backups of its worlds.
+
+  bluantictl install                              put this build in place, for the next start of each server
+  bluantictl rollback                             go back to the build before
+  bluantictl create NAME --game DIR [--port N]    prepare a server
+  bluantictl backup NAME                          copy its world, also while it runs
+  bluantictl backups NAME                         list the copies
+  bluantictl check NAME [COPY]                    see whether a copy (by default the newest) is whole
+  bluantictl restore NAME [COPY]                  put a copy in place of the world, which is kept under another name
+
+Servers are started with `systemctl --user start bluanti@NAME`, and their log is in `journalctl --user -u bluanti@NAME`.
+With `--root DIR` before the command everything lives in DIR, and the units last until the computer starts again.
+"""
+import argparse, contextlib, datetime, fcntl, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+STAMP = "%Y-%m-%dT%H-%M-%S"
+MANIFEST = "backup.json"
+# The newest copies, and after those the last one of each day.
+KEEP, KEEP_DAYS = 8, 14
+KEEP_RELEASES = 3
+# What must be left on the disk after a copy.
+SPARE = 1 << 30
+SIDE_FILES = ("-journal", "-wal", "-shm")
+
+
+class Problem(Exception):
+    pass
+
+
+class Places:
+    def __init__(self, root):
+        self.root = Path(root).resolve() if root else None
+        home = Path.home()
+        self.product = "bluanti-check" if root else "bluanti"
+        self.lib = self.root / "lib" if root else home / ".local/lib/bluanti"
+        self.conf = self.root / "conf" if root else home / ".config/bluanti"
+        self.data = self.root / "data" if root else home / ".local/share/bluanti"
+        if root:
+            self.units = Path(os.environ["XDG_RUNTIME_DIR"]) / "systemd/user"
+        else:
+            self.units = home / ".config/systemd/user"
+
+    def world(self, name): return self.data / "worlds" / name
+    def backups(self, name): return self.data / "backups" / name
+    def unit(self, name): return f"{self.product}@{name}.service"
+
+
+def sync(path):
+    """Makes sure that a file or folder is on the disk."""
+    fd = os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def write_new(path, text, mode=0o600):
+    """Writes a file that does not exist yet, and never half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def systemctl(*args, check=True):
+    done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+    if check and done.returncode: raise Problem(f"systemctl {' '.join(args)}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+# Builds ----------------------------------------------------------------------------------------------------------------
+
+def point(link, target):
+    """Changes where a link leads in one step, so that it always leads somewhere."""
+    tmp = link.with_name(link.name + ".new")
+    tmp.unlink(missing_ok=True)
+    tmp.symlink_to(target)
+    os.replace(tmp, link)
+
+
+def install(at, _args):
+    source = HERE.parent.parent
+    binary = source / "bin/bluanti"
+    if not binary.is_file(): raise Problem(f"{binary} is missing: run ./dev build first")
+    commit = subprocess.run(["git", "-C", source, "describe", "--always", "--dirty"], capture_output=True, text=True).stdout.strip()
+    releases = at.lib / "releases"
+    releases.mkdir(parents=True, exist_ok=True)
+    release = releases / f"{datetime.datetime.now().strftime(STAMP)}-{commit or 'unknown'}"
+    if release.exists(): raise Problem(f"{release} exists already")
+    tmp = Path(tempfile.mkdtemp(dir=releases, prefix=".new-"))
+    try:
+        (tmp / "bin").mkdir()
+        shutil.copy2(binary, tmp / "bin/bluanti")
+        shutil.copytree(source / "share", tmp / "share")
+        for name in ("start", "bluantictl", "server.service", "backup.service", "backup.timer", "server.conf"): shutil.copy2(HERE / name, tmp / name)
+        for path in tmp.rglob("*"):
+            if path.is_file(): sync(path)
+        tmp.chmod(0o755)
+        tmp.rename(release)
+    except BaseException:
+        shutil.rmtree(tmp)
+        raise
+    current = at.lib / "current"
+    before = current.resolve() if current.is_symlink() else None
+    use(at, release)
+    if before: point(at.lib / "previous", before.relative_to(at.lib))
+    keep = {release, before}
+    for old in sorted(p for p in releases.iterdir() if not p.name.startswith("."))[:-KEEP_RELEASES]:
+        if old not in keep: shutil.rmtree(old)
+    print(f"installed {release.name}")
+    for unit in systemctl("list-units", "--plain", "--no-legend", f"{at.product}@*.service", check=False).splitlines():
+        print(f"still runs the build before, until: systemctl --user restart {unit.split()[0]}")
+
+
+def use(at, release):
+    """Makes a build the one that starts next, with its units."""
+    at.units.mkdir(parents=True, exist_ok=True)
+    root = f"--root {at.root}" if at.root else ""
+    for source, unit in (("server.service", "@.service"), ("backup.service", "-backup@.service"), ("backup.timer", "-backup@.timer")):
+        text = (release / source).read_text().replace("@LIB@", str(at.lib)).replace("@CONF@", str(at.conf)).replace("@ROOT@ ", root + " " if root else "")
+        write_new(at.units / (at.product + unit), text, 0o644)
+    point(at.lib / "current", release.relative_to(at.lib))
+    systemctl("daemon-reload")
+
+
+def rollback(at, _args):
+    current, previous = at.lib / "current", at.lib / "previous"
+    if not previous.exists(): raise Problem("there is no build before this one")
+    now, before = current.resolve(), previous.resolve()
+    use(at, before)
+    point(previous, now.relative_to(at.lib))
+    print(f"{before.name} starts next, instead of {now.name}")
+
+
+# Servers ---------------------------------------------------------------------------------------------------------------
+
+def create(at, args):
+    release = at.lib / "current"
+    if not release.exists(): raise Problem("install a build first: bluantictl install")
+    game = Path(args.game).resolve()
+    if not (game / "game.conf").is_file(): raise Problem(f"{game} is not a game: it has no game.conf")
+    if not 1024 <= args.port <= 65535: raise Problem("the port has to be between 1024 and 65535")
+    folder = at.conf / args.name
+    if (folder / "service.env").exists(): raise Problem(f"there is a server {args.name} already: {folder}")
+    own_game = at.data / "games" / game.name
+    if not own_game.exists():
+        own_game.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(dir=own_game.parent, prefix=".new-"))
+        try:
+            shutil.copytree(game, tmp / "game", ignore=shutil.ignore_patterns(".git"), symlinks=True)
+            (tmp / "game").rename(own_game)
+        finally: shutil.rmtree(tmp)
+    world = at.world(args.name)
+    world.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for path in (own_game, world, folder):
+        if re.search(r"[\s\"'\\$#]", str(path)): raise Problem(f"systemd cannot be told about a path with such characters: {path}")
+    settings = (release / "server.conf").read_text()
+    for key, value in (("@NAME@", args.name), ("@PORT@", str(args.port)), ("@LIB@", str(at.lib))): settings = settings.replace(key, value)
+    if not (folder / "server.conf").exists(): write_new(folder / "server.conf", settings)
+    write_new(folder / "service.env", f"GAME={own_game}\nWORLD={world}\nSETTINGS={folder / 'server.conf'}\n")
+    print(f"settings: {folder / 'server.conf'}\nworld:    {world}\nstart it: systemctl --user enable --now {at.unit(args.name)} {at.product}-backup@{args.name}.timer")
+
+
+# Backups ---------------------------------------------------------------------------------------------------------------
+
+def digest(path):
+    with open(path, "rb") as f: return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def copies(at, name):
+    folder = at.backups(name)
+    if not folder.is_dir(): return []
+    return sorted(p for p in folder.iterdir() if (p / MANIFEST).is_file() and not p.name.startswith("."))
+
+
+def files_of(world):
+    """The files of a world, databases last and the largest of them at the end. Links are not followed."""
+    plain, databases = [], []
+    for folder, _, names in os.walk(world):
+        for name in names:
+            path = Path(folder, name)
+            if name.endswith(SIDE_FILES): continue
+            (databases if name.endswith(".sqlite") and not path.is_symlink() else plain).append(path)
+    return plain, sorted(databases, key=lambda p: p.stat().st_size)
+
+
+def copy_database(source, target):
+    """Copies a database that others may be changing. The copy is as of one moment."""
+    with contextlib.closing(sqlite3.connect(f"{source.as_uri()}?mode=rw", uri=True, timeout=60)) as old, contextlib.closing(sqlite3.connect(target)) as new:
+        old.backup(new)
+        found = new.execute("PRAGMA quick_check").fetchone()[0]
+        if found != "ok": raise Problem(f"{source} is damaged: {found}")
+
+
+@contextlib.contextmanager
+def alone(at, name):
+    """Only one program at a time works on the backups of a server."""
+    folder = at.backups(name)
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(folder / ".lock", "w") as f:
+        try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: raise Problem(f"another backup or restore of {name} is running") from None
+        yield folder
+
+
+def backup(at, args):
+    world = at.world(args.name)
+    if not (world / "world.mt").is_file(): raise Problem(f"{world} is not a world")
+    with alone(at, args.name) as folder:
+        # What a copy that was interrupted left behind.
+        for old in folder.glob(".partial-*"): shutil.rmtree(old)
+        plain, databases = files_of(world)
+        size = sum(p.lstat().st_size for p in plain + databases)
+        free = shutil.disk_usage(folder).free
+        if free < size + SPARE: raise Problem(f"not enough room for a backup: it takes {size >> 20} MB, and of the {free >> 20} MB that are free, {SPARE >> 20} have to stay")
+        before = copies(at, args.name)
+        known = json.loads((before[-1] / MANIFEST).read_text())["files"] if before else {}
+        tmp = Path(tempfile.mkdtemp(dir=folder, prefix=".partial-"))
+        try:
+            files, links = {}, {}
+            for path in plain + databases:
+                name = str(path.relative_to(world))
+                target = tmp / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if path.is_symlink():
+                    links[name] = os.readlink(path)
+                    target.symlink_to(links[name])
+                    continue
+                if path in databases: copy_database(path, target)
+                else:
+                    try: shutil.copy2(path, target)
+                    except FileNotFoundError: continue  # The server has just removed it.
+                files[name] = digest(target)
+                if known.get(name) == files[name] and digest(before[-1] / name) == files[name]:
+                    # The same as last time: both copies share the room.
+                    target.unlink()
+                    os.link(before[-1] / name, target)
+                else: sync(target)
+            release = (at.lib / "current").resolve().name
+            (tmp / MANIFEST).write_text(json.dumps({"files": files, "links": links, "release": release}, indent=1))
+            sync(tmp / MANIFEST)
+            sync(tmp)
+            done = folder / datetime.datetime.now().strftime(STAMP)
+            tmp.rename(done)
+            sync(folder)
+        except BaseException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        print(f"{done}: {len(files)} files, {size >> 20} MB")
+        thin_out(at, args.name)
+
+
+def thin_out(at, name):
+    """Removes old copies: all but the newest, and the last one of each of the last days."""
+    rest = copies(at, name)[:-KEEP]
+    last = {}
+    for p in rest: last[p.name[:10]] = p
+    keep = set(sorted(last.values())[-KEEP_DAYS:])
+    for p in rest:
+        if p not in keep: shutil.rmtree(p)
+
+
+def choose(at, args):
+    known = copies(at, args.name)
+    if not known: raise Problem(f"there are no backups of {args.name}")
+    if not args.copy: return known[-1]
+    for p in known:
+        if p.name == args.copy: return p
+    raise Problem(f"there is no backup {args.copy}; see: bluantictl backups {args.name}")
+
+
+def list_copies(at, args):
+    for p in copies(at, args.name):
+        files = json.loads((p / MANIFEST).read_text())["files"]
+        print(f"{p.name}  {sum((p / f).stat().st_size for f in files) >> 20} MB")
+
+
+def verify(copy):
+    listed = json.loads((copy / MANIFEST).read_text())
+    for name, want in listed["files"].items():
+        path = copy / name
+        if not path.is_file(): raise Problem(f"{copy}: {name} is missing")
+        if digest(path) != want: raise Problem(f"{copy}: {name} is not as it was")
+        if name.endswith(".sqlite"):
+            with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as db:
+                found = db.execute("PRAGMA integrity_check").fetchone()[0]
+                if found != "ok": raise Problem(f"{copy}: {name} is damaged: {found}")
+    return listed
+
+
+def check(at, args):
+    copy = choose(at, args)
+    print(f"{copy.name}: {len(verify(copy)['files'])} files are whole")
+
+
+def restore(at, args):
+    state = systemctl("is-active", at.unit(args.name), check=False)
+    if state not in ("inactive", "failed"): raise Problem(f"stop the server first: systemctl --user stop {at.unit(args.name)}")
+    with alone(at, args.name):
+        copy = choose(at, args)
+        listed = verify(copy)
+        world = at.world(args.name)
+        tmp = Path(tempfile.mkdtemp(dir=world.parent, prefix=f".{args.name}-"))
+        try:
+            for name in listed["files"]:
+                (tmp / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(copy / name, tmp / name)
+                sync(tmp / name)
+            for name, target in listed["links"].items():
+                (tmp / name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp / name).symlink_to(target)
+            sync(tmp)
+        except BaseException:
+            shutil.rmtree(tmp)
+            raise
+        if world.exists():
+            aside = world.with_name(f"{args.name}.before-{datetime.datetime.now().strftime(STAMP)}")
+            world.rename(aside)
+            print(f"the world until now: {aside}")
+        tmp.rename(world)
+        sync(world.parent)
+        print(f"{args.name} is as it was at {copy.name}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", help=argparse.SUPPRESS)
+    commands = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    for name, run in (("install", install), ("rollback", rollback), ("create", create), ("backup", backup), ("backups", list_copies), ("check", check), ("restore", restore)):
+        c = commands.add_parser(name)
+        c.set_defaults(run=run)
+        if name not in ("install", "rollback"): c.add_argument("name")
+        if name in ("check", "restore"): c.add_argument("copy", nargs="?")
+        if name == "create":
+            c.add_argument("--game", required=True)
+            c.add_argument("--port", type=int, default=30000)
+    args = p.parse_args()
+    os.umask(0o077)
+    try:
+        if hasattr(args, "name") and not NAME.fullmatch(args.name): raise Problem("a name has up to 32 small letters, digits, - and _")
+        args.run(Places(args.root), args)
+    except (Problem, OSError, sqlite3.Error) as e:
+        print(f"bluantictl: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__": sys.exit(main())
