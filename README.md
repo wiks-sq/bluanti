@@ -52,6 +52,13 @@ Both sides show the best of several runs. Luanti is 5.18.1 built with `-O3` and 
 | valleys | 50.1 ms | 4.0 ms | 12.4× |
 | fractal | 47.2 ms | 5.7 ms | 8.3× |
 | v7 with floatlands | 58.0 ms | 5.7 ms | 10.2× |
+| v6, meadows and taiga | 24.3 ms | 3.5 ms | 6.9× |
+| v6, jungle and desert | 24.4 ms | 3.4 ms | 7.1× |
+| v6, tundra and taiga | 24.2 ms | 3.6 ms | 6.6× |
+| v6, flat, without flowing mud | 14.6 ms | 2.8 ms | 5.3× |
+| v6 with devtest | 30.1 ms | 3.1 ms | 9.7× |
+
+v6 gains less than most: Luanti itself needs only about half as long for it as for the others.
 
 These numbers cover the C++ part of map generation only: no Lua, no saving, no network. Repeat them with `./dev speed`.
 
@@ -97,6 +104,8 @@ where everybody is, and most networks end before that.
 - Rollback recording. Functions about it answer as in a server that has it turned off.
 - Schematic decorations and the trees of v6 roll their odds from a generator seeded per chunk. Luanti uses one seeded with
   the time, so its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
+- A lamp that lets the sun through, with a second lamp shining on it or standing on it, can give its neighbours one level of
+  light more or less than in Luanti. In the two test games the generators place no such lamps.
 
 ## Running a server
 

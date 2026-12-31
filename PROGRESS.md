@@ -8,8 +8,12 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   players start included, 8–13 times faster per thread
 - [x] Generator v6, which has its own caves, mud, grass and trees: identical in six worlds with different flags, places and
   games. In the original its trees come from a generator seeded with the time, so they are compared with a build that seeds
-  it per chunk. minetest_game registers other ores and decorations for v6; those definitions are the same too
-- [x] Light around lamps that the sun or other light reaches, such as mushrooms: a test holds it against a port of the
+  it per chunk. minetest_game registers other ores and decorations for v6; those definitions are the same too.
+  5.3 to 9.7 times faster per thread
+  - [ ] Make it 10 times faster. A quarter of its time goes to laying the ground and noting where mud is, a sixth each to
+    ores and to looking at every node before there is grass. Tried and dropped, because they gained nothing: laying rows
+    of one node at once, leaving marks alone that the chunk before had too, choosing the places of many ores first
+- [x] Light around lamps that the sun or other light reaches: a test holds it against a port of the
   original in 120 random boxes. No comparison world has such a lamp, and two cases were wrong for all generators
   - [ ] What a sunlit lamp gives to others when a second lamp shines on it or stands on it can be off by one level
 - [x] Generate chunks on all cores: chunks that touch never at the same time, so the result is what one thread makes
