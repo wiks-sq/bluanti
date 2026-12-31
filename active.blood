@@ -14,6 +14,8 @@ pub struct Active {
     pub woken: Vec<Pos> = []
     /// How many at the start of `woken` have to wake up. The others only do if they are in memory.
     priv urgent: u64 = 0
+    /// Which of `list` turned out to stay asleep, once there are any. They leave it all at once.
+    priv idle: Vec<bool> = []
     /// How far the current pass over all blocks has come.
     pub at: u64 = 0
 }
@@ -47,8 +49,27 @@ priv fn take_from(mut list: Vec<Pos>, p: Pos) {
 }
 
 pub fn Active.has(a: Active, block: Pos) -> bool {
-    let (_, there) = place_in(a.list, block)
-    there
+    let (at, there) = place_in(a.list, block)
+    there && (a.idle.is_empty() || !a.idle[at])
+}
+
+priv fn Active.leave(mut a: Active, block: Pos) {
+    let (at, there) = place_in(a.list, block)
+    if !there { return }
+    if a.idle.is_empty() { a.idle = Vec.filled(a.list.len(), false) }
+    a.idle[at] = true
+}
+
+/// Takes the blocks out of the list that stay asleep. It has to be done before anybody walks through it.
+pub fn Active.settle(mut a: Active) {
+    if a.idle.is_empty() { return }
+    let n: u64 = 0
+    for i in 0..a.list.len() { if !a.idle[i] {
+        a.list[n] = a.list[i]
+        n += 1
+    } }
+    a.list.truncate(n)
+    a.idle.clear()
 }
 
 pub fn Active.force(mut a: Active, block: Pos, on: bool) { if on { put_in(mut a.forced, block) } else { take_from(mut a.forced, block) } }
@@ -67,6 +88,7 @@ priv fn without(a: [Pos], b: [Pos]) -> Vec<Pos> {
 /// Works out anew which blocks are awake: those up to `range` blocks around each of the players' blocks, and the blocks
 /// `seen` if they are in memory.
 pub fn Active.update(mut a: Active, players: [Pos], range: i32, seen: [Pos]) {
+    a.settle()
     let keys: Vec<u64> = []
     for p in a.forced { keys.push(place_key(p)) }
     for p in players {
@@ -119,7 +141,7 @@ pub fn Live.wake_next(mut w: Live, now: u32, cleared: u32) -> Option<Woken> {
         w.active.at += 1
         let slot = w.map.find(p)
         if slot == NOWHERE {
-            take_from(mut w.active.list, p)
+            w.active.leave(p)
             if w.active.at <= w.active.urgent { w.wanted.push(Wanted { at: p, ticket: 0 }) }
             continue
         }
@@ -171,6 +193,7 @@ pub fn Block.run_clock(mut b: Block, place: Pos, seconds: f32, mut out: Vec<Rung
 /// Lets the clocks run in the awake blocks from the current one on, up to a block where timers end.
 pub fn Live.next_timers(mut w: Live, now: u32, seconds: f32) -> Vec<Rung> {
     let out: Vec<Rung> = []
+    w.active.settle()
     while w.active.at < w.active.list.len() && out.is_empty() {
         let p = w.active.list[w.active.at]
         w.active.at += 1

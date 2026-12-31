@@ -26,6 +26,8 @@ pub struct WorldMap {
     /// Places of blocks that came, went or got other nodes since viewers were last asked. Those after the first
     /// [[MOST_CHANGES]] are missing.
     pub changes: Vec<Pos> = []
+    /// Those of them where a node may have gone that stopped light. The others can only have hidden more than before.
+    pub openings: Vec<Pos> = []
     /// Pages of [[Outlook]] whose blocks have left.
     pub loose_pages: Vec<u32> = []
     /// Slots filled since [[show]] last told Lua about them.
@@ -113,6 +115,17 @@ pub fn WorldMap.note_change(mut m: WorldMap, p: Pos) {
     if n < MOST_CHANGES && (n == 0 || m.changes[n - 1] != p) { m.changes.push(p) }
 }
 
+/// Notes that a node changed in the block at `p`, from one with the optics `old` to one with `new`.
+@inline
+pub fn WorldMap.note_node(mut m: WorldMap, p: Pos, old: u8, new: u8) { if new & ~old & CLEAR != 0 { m.note_opening(p) } else { m.note_change(p) } }
+
+/// Notes a change after which one may see through the block where one could not before.
+pub fn WorldMap.note_opening(mut m: WorldMap, p: Pos) {
+    m.note_change(p)
+    let n = m.openings.len()
+    if n < MOST_CHANGES && (n == 0 || m.openings[n - 1] != p) { m.openings.push(p) }
+}
+
 /// Somebody needs the block at `p`, if there is one, so it stays in memory.
 @inline
 pub fn WorldMap.touch(mut m: WorldMap, p: Pos) {
@@ -179,7 +192,8 @@ pub fn WorldMap.take(mut m: WorldMap, slot: u32) -> Block {
     m.keys[hole] = 0
     m.slots[hole] = NOWHERE
     m.free.push(slot)
-    m.note_change(p)
+    // Where there is no block, nothing stops light.
+    if m.blocks[slot.to_u64()].is_known_clear() { m.note_change(p) } else { m.note_opening(p) }
     m.count -= 1
     m.version += 1
     if m.blocks[slot.to_u64()].page >= FIRST_PAGE { m.loose_pages.push(m.blocks[slot.to_u64()].page) }
@@ -234,7 +248,7 @@ pub fn WorldMap.write(mut m: WorldMap, vol: Volume) {
         vol.take_block(p, mut m.blocks[s].ids, mut m.blocks[s].light, mut m.blocks[s].param2)
         m.blocks[s].dirty = true
         m.blocks[s].edition += 1
-        m.note_change(p)
+        m.note_opening(p)
         if bx > 0 && by > 0 && bz > 0 && bx < ex - 1 && by < ey - 1 && bz < ez - 1 { m.blocks[s].generated = true }
     } } }
 }

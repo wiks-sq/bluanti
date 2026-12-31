@@ -284,7 +284,7 @@ priv fn Live.wash(mut w: Live, a: Pour) {
     w.map.blocks[s].param2[i] = a.new_param2
     if w.world.nodes.optics[a.new.to_u64()] & CLEAR != 0 { w.map.blocks[s].light[i] = 0 }
     w.map.blocks[s].edition += 1
-    w.map.note_change(w.map.places[s])
+    w.map.note_node(w.map.places[s], w.world.nodes.optics[a.old.to_u64()], w.world.nodes.optics[a.new.to_u64()])
     w.map.blocks[s].dirty = true
     w.flow.washed.push(Washed { at: a.at, id: a.old, light: a.light, param2: a.param2 })
     let wet = w.flow.rules[a.new.to_u64()].kind != 0

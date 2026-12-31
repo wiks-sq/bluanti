@@ -52,6 +52,9 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] Players are saved by what changed about them. Writing all slots of 80 players stopped the server for 0.2 s every five
   seconds. `./dev meet` compares the tables with those that Luanti wrote after the same play
 - [x] Lua's calls no longer copy the whole world structure (5.8 KB) in and out of its box
+- [x] The search for visible blocks again: what is remembered has the order of the search and moves along with the player,
+  a block that comes into memory uncovers nothing, the table of solid nodes stays valid until a block changes, and the last
+  rays to a block's corners are followed eight steps at a time. A third less time than before, with the same choices
 - [ ] Many players: about 3.6 times less processor time than Luanti. Nearly three quarters of it is the server's own thread,
   and 40% of that is the search for visible blocks
 - [x] Deployment (`tools/deploy`): systemd services that start again after a crash or a hang, access to their own files

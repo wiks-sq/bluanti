@@ -4,6 +4,10 @@ namespace bluanti
 /// Hills with caves and leaves, with some blocks missing and some made of one kind of node.
 priv fn rough_world(mut r: Pcg, nodes: Nodes) -> WorldMap {
     let m = WorldMap.new()
+    roughen(mut m, mut r, nodes, Pos {})
+    m
+}
+priv fn roughen(mut m: WorldMap, mut r: Pcg, nodes: Nodes, middle: Pos) {
     for x in -4..4i32 { for y in -3..3i32 { for z in -4..4i32 {
         let kind = r.range(0, 9)
         if kind == 0 { continue }
@@ -16,9 +20,8 @@ priv fn rough_world(mut r: Pcg, nodes: Nodes) -> WorldMap {
             if i & 3 == 0 || share == 0 || share == 100 { last = if r.range(1, 100) <= share { if share != 100 && r.range(0, 5) == 0 { 201 } else { 200 } } else { AIR } }
             b.ids[i] = last
         }
-        let _ = m.insert(Pos.at(x, y, z), move b)
+        let _ = m.insert(Pos.at(x, y, z).plus(middle), move b)
     } } }
-    m
 }
 
 test "the fast search hides the same blocks as the slow one" {
@@ -31,11 +34,16 @@ test "the fast search hides the same blocks as the slow one" {
     let seen: u64 = 0
     for round in 0..6u64 {
         let m = rough_world(mut r, nodes)
-        for turn in 0..12u64 {
-            let camera = Pos.at(r.range(-70, 70), r.range(-50, 50), r.range(-70, 70))
+        // Places that are 64 blocks from each other share an entry in the table of the fast search.
+        let others = [Pos {}, Pos.at(64, 0, 0), Pos.at(0, -64, 0), Pos.at(0, 0, 64)]
+        for i in 1..4u64 { roughen(mut m, mut r, nodes, others[i]) }
+        o.forget_all()
+        for turn in 0..24u64 {
+            let middle = others[r.range(0, 3).to_u64()]
+            let camera = Pos.at(r.range(-70, 70), r.range(-50, 50), r.range(-70, 70)).plus(node_in(middle, 0))
             let far = if turn % 3 == 0 { 20 } else { 10 }
             o.aim(camera, far)
-            for _ in 0..300u64 {
+            for _ in 0..200u64 {
                 let c = block_of(camera)
                 let p = Pos.at(c.x + r.range(0 - far, far), c.y + r.range(-6, 6), c.z + r.range(0 - far, far))
                 let dense = turn % 2 == 0
@@ -44,11 +52,13 @@ test "the fast search hides the same blocks as the slow one" {
                 if want { hidden += 1 } else { seen += 1 }
             }
             // A change must be noticed at the next look.
-            let slot = m.find(Pos.at(r.range(-4, 3), r.range(-3, 2), r.range(-4, 3)))
+            let place = Pos.at(r.range(-4, 3), r.range(-3, 2), r.range(-4, 3)).plus(middle)
+            let slot = m.find(place)
             if slot != NOWHERE {
                 let s = slot.to_u64()
                 for i in 0..BLOCK { m.blocks[s].ids[i] = if i % 7 == 0 { AIR } else { 200 } }
                 m.blocks[s].edition += 1
+                o.forget(place)
             }
         }
     }
@@ -244,10 +254,11 @@ priv fn outing(slow: bool, far: i32, steps: u64) -> Vec<u64> {
         w.tell_edits(mut letters)
         let chosen: Vec<Choice> = []
         let changed = std.mem.take(mut w.map.changes)
+        let openings = std.mem.take(mut w.map.openings)
+        w.audience.refresh(changed, openings, step % 17 == 0)
         for i in 0..5u64 {
             let dtime: f32 = if step % 10 == 0 { 2.0 } else { 0.1 }
             if slow { w.choose_slowly(i, dtime, mut hidden[i], mut chosen) } else {
-                w.audience.viewers[i].refresh(changed, step % 17 == 0)
                 w.choose(i, dtime, mut chosen)
             }
             let v: view Viewer = w.audience.viewers[i]
@@ -258,7 +269,7 @@ priv fn outing(slow: bool, far: i32, steps: u64) -> Vec<u64> {
         for c in chosen {
             log.push(place_key(c.at))
             log.push(c.viewer << 32 | c.distance.to_bits().to_u64())
-            let _ = w.audience.viewers[c.viewer].flying.insert(place_key(c.at))
+            w.audience.viewers[c.viewer].sends(c.at)
         }
     }
     if !slow { for i in 0..5u64 { w.tell_seen(i) } }
@@ -345,7 +356,10 @@ test "a changed block only matters to those behind it" {
             let p = targets[i]
             if m.hides_slowly(nodes, p, camera, false) == before[i] { continue }
             turned += 1
-            assert crosses(c.x, there.x, p.x) && crosses(c.y, there.y, p.y) && crosses(c.z, there.z, p.z)
+            for (from, over, to) in [(c.x, there.x, p.x), (c.y, there.y, p.y), (c.z, there.z, p.z)] {
+                let (least, most) = beyond_it(from, over)
+                assert to >= least && to <= most
+            }
         }
     }
     assert turned > 300
@@ -357,5 +371,80 @@ test "remembering what was found out changes no choice" {
         let fast = outing(false, far, steps)
         assert fast.len() > 1000
         assert fast == outing(true, far, steps)
+    }
+}
+
+test "what a wall hides is forgotten when somebody digs, and only then" {
+    let world = Registry.new().finish(1, V7 {})
+    world.nodes.define("t:stone", 200, WALKABLE | GROUND, 0, .None)
+    world.nodes.define("t:slab", 202, WALKABLE, 0, .None)
+    let w = Live.sketch(world, Pos.at(5, 5, 5), 31007)
+    let r = Pcg.new(11)
+    for x in 0..4i32 { for y in -4..4i32 { for z in -4..4i32 {
+        let b = Block.blank()
+        // Five nodes thick, so that rays are stopped by hardly more than they need.
+        for i in 0..BLOCK { b.ids[i] = if x == 1 && i & 15 >= 4 && i & 15 < 9 { 200 } else { AIR } }
+        let _ = w.map.insert(Pos.at(x, y, z), move b)
+    } } }
+    let camera = Pos.at(3, 5, 2)
+    let shells: Vec<Shell> = []
+    for d in 0..14i32 { shells.push(shell(d)) }
+    let recall = Recall {}
+    recall.turn(shells, Pos.at(0, 0, 0), camera, 13, 4)
+    let (dug, uncovered, kept) = (0u64, 0u64, 0u64)
+    for step in 0..90u64 {
+        let before: Vec<Pos> = []
+        for x in 2..5i32 { for y in -3..=3i32 { for z in -3..=3i32 {
+            let p = Pos.at(x, y, z)
+            let (g, bit) = recall.spot(p) ?? (0, 0)
+            if recall.groups[g].covered & bit != 0 { before.push(p) } else if w.map.hides_slowly(w.world.nodes, p, camera, false) {
+                recall.hide(g, bit, p, true)
+                before.push(p)
+            }
+        } } }
+        let digs = step % 3 != 0
+        let corner = Pos.at(20, r.range(-20, 25), r.range(-20, 25))
+        for x in 0..5i32 { for y in 0..4i32 { for z in 0..4i32 {
+            assert w.set_node(corner.plus(Pos.at(x, y, z)), if digs { AIR } else if step % 2 == 0 { 200 } else { 202 }, 0, 0, NODE_ADDED)
+        } } }
+        if digs { dug += 1 }
+        // A block without solid nodes comes and goes.
+        if step % 5 == 0 {
+            let far = Pos.at(3, 3, 3)
+            let slot = w.map.find(far)
+            if slot == NOWHERE {
+                let b = Block.blank()
+                for i in 0..BLOCK { b.ids[i] = AIR }
+                let _ = w.map.insert(far, move b)
+            } else { let _ = w.map.take(slot) }
+        }
+        let changed = std.mem.take(mut w.map.changes)
+        let openings = std.mem.take(mut w.map.openings)
+        recall.refresh(shells, changed, openings, false, camera)
+        for q in before {
+            let (g, bit) = recall.spot(q) ?? (0, 0)
+            let hides = w.map.hides_slowly(w.world.nodes, q, camera, false)
+            if !hides { uncovered += 1 }
+            if recall.groups[g].covered & bit != 0 {
+                kept += 1
+                assert hides
+            }
+        }
+    }
+    assert dug == 60
+    assert uncovered > 20
+    assert kept > 500
+}
+
+test "every place is where its number says" {
+    let before: u64 = 0
+    for d in 0..30i32 {
+        assert groups_before(d) == before
+        let places = places_at(d)
+        for i in 0..places.len() {
+            assert shell_of(places[i]) == d
+            assert number_in_shell(places[i]) == i
+        }
+        before += (places.len() + 7) / 8
     }
 }

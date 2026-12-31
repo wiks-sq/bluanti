@@ -36,7 +36,7 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `mailbag.blood`, `native/post.c` | Many datagrams in one system call. Both declare the same structs |
 | `srp.blood`, `sql.blood` | Logins without sending passwords; SQLite for Lua (players, accounts, mod storage) |
 | `viewers.blood`, `viewer_calls.blood` | Which block each client gets next, and node changes for those who have them |
-| `sight.blood`, `recall.blood` | What hides a block from a camera; what is remembered about the places around each client |
+| `walk.blood`, `sight.blood`, `recall.blood` | The order in which places around a client are looked at; what hides a block from a camera; what is remembered about those places |
 | `settings.blood`, `mods.blood` | Configuration files; finding a game's mods and their loading order |
 | `host.blood`, `native/` | Blood functions that Lua calls, and the C glue to LuaJIT. `native/bridge.def` lists every one |
 | `share/engine/` | The Lua side of the engine: sandbox, item stacks, inventories, crafting, definitions |

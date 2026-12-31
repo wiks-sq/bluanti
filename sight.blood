@@ -35,36 +35,51 @@ priv fn dense_steps() -> u64 {
 priv const ALL_CLEAR: u32 = 0
 priv const MISSING: u32 = 1
 priv const ALL_SOLID: u32 = 2
-/// Nobody looked at the block since [[Outlook.aim]].
-priv const UNMET: u32 = 3
 /// Pages from here on belong to one block.
-pub const FIRST_PAGE: u32 = 4
+pub const FIRST_PAGE: u32 = 3
 
-/// What is solid around a camera. Each block is looked up once.
+/// What is solid around cameras. A block is looked up once until it changes.
 pub struct Outlook {
-    /// The page of each block of a cube with `1 << bits` on each side. A block is where the last bits of its position say.
-    priv pages: Vec<u32> = []
+    /// The pages of blocks, in a cube with `1 << bits` on each side. A block is where the last bits of its position say, and the
+    /// upper half of the entry has the bits before those, because blocks that are far from each other share a place.
+    priv pages: Vec<u64> = []
     priv bits: i32 = 0
+    /// Whether the cube is large enough for the camera.
+    priv fits: bool = false
     /// Pages of 64 numbers with one bit for each node, set if it stops light.
     priv solid: Vec<u64> = []
-    /// The step at which the last ray was stopped. The next one is likely to be stopped near it.
+    /// The step at which the last ray was stopped, and at the next one again if possible. Other rays are likely to be stopped
+    /// there too.
     priv hint: u64 = 0
 }
 
-/// Turns to another camera, or to a map that has changed. `far` is how many blocks away the ones are that it will be asked
-/// about.
+/// An entry that belongs to no block.
+priv const NO_ENTRY: u64 = 0xffff_ffff_0000_0000
+
+/// Turns to another camera. `far` is how many blocks away the ones are that it will be asked about.
 pub fn Outlook.aim(mut o: Outlook, camera: Pos, far: i32) {
-    o.bits = bits_for(far)
-    if beyond(camera, WORLD_END + 100) { o.bits = 0 }
-    if o.bits == 0 { return }
+    let bits = bits_for(far)
+    o.fits = bits != 0 && !beyond(camera, WORLD_END + 100)
+    if !o.fits { return }
     if o.solid.is_empty() { for page in 0..FIRST_PAGE { for _ in 0..64u64 { o.solid.push(if page == ALL_SOLID { ~0u64 } else { 0 }) } } }
-    let size = 1u64 << (3 * o.bits).to_u64()
-    if o.pages.len() != size { o.pages = Vec.filled(size, UNMET) } else { std.slice.fill(mut o.pages, UNMET) }
+    if bits > o.bits {
+        o.bits = bits
+        o.pages = Vec.filled(1u64 << (3 * bits).to_u64(), NO_ENTRY)
+    }
 }
+
+/// A block came, went or got other nodes.
+@overflow(wrap)
+pub fn Outlook.forget(mut o: Outlook, p: Pos) {
+    if o.pages.is_empty() { return }
+    let mask = (1 << o.bits) - 1
+    o.pages[((((p.z & mask) << o.bits | (p.y & mask)) << o.bits) | (p.x & mask)).to_u64()] = NO_ENTRY
+}
+pub fn Outlook.forget_all(mut o: Outlook) { std.slice.fill(mut o.pages, NO_ENTRY) }
 
 /// Whether other nodes hide a whole block from the camera.
 pub fn Outlook.hides(mut o: Outlook, mut m: WorldMap, nodes: Nodes, block: Pos, camera: Pos, dense: bool) -> bool {
-    if o.bits == 0 { return m.hides_slowly(nodes, block, camera, dense) }
+    if !o.fits { return m.hides_slowly(nodes, block, camera, dense) }
     let lo = node_in(block, 0)
     let (x, beside_x) = facing_side(camera.x, lo.x)
     let (y, beside_y) = facing_side(camera.y, lo.y)
@@ -106,14 +121,18 @@ priv fn Outlook.solid_at(mut o: Outlook, mut m: WorldMap, nodes: Nodes, at: Eigh
     let up = std.simd.i32x8.splat(o.bits)
     let four = std.simd.i32x8.splat(4)
     let low = std.simd.i32x8.splat(15)
-    let where = std.simd.i32x8.to_array((((z >> four) & mask) << up | ((y >> four) & mask)) << up | ((x >> four) & mask))
+    let (bx, by, bz) = (x >> four, y >> four, z >> four)
+    let where = std.simd.i32x8.to_array(((bz & mask) << up | (by & mask)) << up | (bx & mask))
+    let ten = std.simd.i32x8.splat(10)
+    let some = std.simd.i32x8.splat(1023)
+    let whose = std.simd.i32x8.to_array(((((bz >> up) & some) << ten | ((by >> up) & some)) << ten) | ((bx >> up) & some))
     let node = std.simd.i32x8.to_array(((z & low) << four | (y & low)) << four | (x & low))
     // No branches in here: it is hard to foresee what a ray meets.
-    let (solid, gone, unmet) = o.bits_at(where, node)
+    let (solid, gone, unmet) = o.bits_at(where, whose, node)
     if unmet & real != 0 {
-        let (xs, ys, zs) = (std.simd.i32x8.to_array(x), std.simd.i32x8.to_array(y), std.simd.i32x8.to_array(z))
-        for i in 0..8u64 { if real >> i.to_u32() & 1 != 0 && o.pages[where[i].to_u64()] == UNMET { o.meet(mut m, nodes, where[i].to_u64(), Pos.at(xs[i] >> 4, ys[i] >> 4, zs[i] >> 4)) } }
-        let (now, without, _) = o.bits_at(where, node)
+        let (xs, ys, zs) = (std.simd.i32x8.to_array(bx), std.simd.i32x8.to_array(by), std.simd.i32x8.to_array(bz))
+        for i in 0..8u64 { if unmet & real & 1u32 << i.to_u32() != 0 { o.meet(mut m, nodes, where[i].to_u64(), whose[i], Pos.at(xs[i], ys[i], zs[i])) } }
+        let (now, without, _) = o.bits_at(where, whose, node)
         solid = now
         gone = without
     }
@@ -123,14 +142,15 @@ priv fn Outlook.solid_at(mut o: Outlook, mut m: WorldMap, nodes: Nodes, at: Eigh
 /// Which of eight nodes are solid, which are in no block, and which are in one that has to be looked up first.
 @inline
 @overflow(wrap)
-priv fn Outlook.bits_at(o: Outlook, where: [i32; 8], node: [i32; 8]) -> (u32, u32, u32) {
+priv fn Outlook.bits_at(o: Outlook, where: [i32; 8], whose: [i32; 8], node: [i32; 8]) -> (u32, u32, u32) {
     let (solid, gone, unmet) = (0u32, 0u32, 0u32)
     for i in 0..8u64 {
-        let page = o.pages[where[i].to_u64()]
+        let entry = o.pages[where[i].to_u64()]
+        let page = (entry & 0xffff_ffff).to_u32()
         let n = node[i].to_u64()
         solid = solid | (o.solid[(page.to_u64() << 6) + (n >> 6)] >> (n & 63) & 1).to_u32() << i.to_u32()
         gone = gone | (if page == MISSING { 1u32 } else { 0 }) << i.to_u32()
-        unmet = unmet | (if page == UNMET { 1u32 } else { 0 }) << i.to_u32()
+        unmet = unmet | (if entry >> 32 != whose[i].to_u64() { 1u32 } else { 0 }) << i.to_u32()
     }
     (solid, gone, unmet)
 }
@@ -164,14 +184,20 @@ priv fn Outlook.stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, from: Pos
         }
         distance = DENSE
     }
+    o.stopped_twice(mut m, nodes, ways, from, distance)
+}
+
+/// Whether two steps on one way that begin before `end` are solid. All of `ways` are that one.
+@overflow(wrap)
+priv fn Outlook.stopped_twice(mut o: Outlook, mut m: WorldMap, nodes: Nodes, ways: Eight, from: Pos, end: f32) -> bool {
     // The last eight steps that begin before the end.
-    let last = 8 * (std.simd.f32x8.from_array(EIGHTHS) < std.simd.f32x8.splat(distance)).bitmask().popcount().to_u64()
-    while last < 120 && MARKS[last + 8] < distance { last += 8 }
+    let last = 8 * (std.simd.f32x8.from_array(EIGHTHS) < std.simd.f32x8.splat(end)).bitmask().popcount().to_u64()
+    while last < 120 && MARKS[last + 8] < end { last += 8 }
     let likely = std.num.min(o.hint & ~7u64, last)
-    let solid = o.solid_steps(mut m, nodes, ways, from, likely, distance)
+    let solid = o.solid_steps(mut m, nodes, ways, from, likely, end)
     let first = last
     while solid < 2 {
-        if first != likely { solid += o.solid_steps(mut m, nodes, ways, from, first, distance) }
+        if first != likely { solid += o.solid_steps(mut m, nodes, ways, from, first, end) }
         if first == 0 { break }
         first -= 8
     }
@@ -183,7 +209,11 @@ priv fn Outlook.stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, from: Pos
 priv fn Outlook.solid_steps(mut o: Outlook, mut m: WorldMap, nodes: Nodes, ways: Eight, from: Pos, first: u64, end: f32) -> u32 {
     let at = std.simd.f32x8.load_slice(MARKS, first)
     let met = o.solid_at(mut m, nodes, ways.along(from, at), (at < std.simd.f32x8.splat(end)).bitmask(), false)
-    if met != 0 { o.hint = first + std.u32.trailing_zeros(met).to_u64() }
+    if met != 0 {
+        // The deeper in the ground the better: rays to the corners go apart, but rarely leave it.
+        let twice = met & met >> 1
+        o.hint = first + (if twice != 0 { 31 - std.u32.leading_zeros(twice) } else { std.u32.trailing_zeros(met) }).to_u64()
+    }
     met.popcount()
 }
 
@@ -216,36 +246,41 @@ priv fn Outlook.corners_stopped(mut o: Outlook, mut m: WorldMap, nodes: Nodes, f
         end = std.simd.f32x8.splat(DENSE)
     }
     let once: u32 = 0
-    let begin = std.num.min(o.hint, 127)
-    let k = begin
-    let up = true
-    loop {
+    // Two steps from where it is likely, then the ones before them, then the ones after.
+    let begin = std.num.min(o.hint, 126)
+    for n in 0..128u64 {
+        let k = if n < 2 { begin + n } else if n < begin + 2 { begin + 1 - n } else { n }
         let at = std.simd.f32x8.splat(MARKS[k])
         let open = (at < end).bitmask() & ~stopped
-        if open != 0 {
-            let met = o.solid_at(mut m, nodes, ways.along(from, at), open, false)
-            stopped = stopped | met & once
-            if once == 0 && met != 0 { o.hint = k }
-            once = once | met
-            if stopped == 255 { return true }
+        if open == 0 {
+            if n < begin + 2 { continue }
+            return false
         }
-        if up && (open == 0 || k == 127) {
-            up = false
-            k = begin
-        } else if up { k += 1 }
-        if !up {
-            if k == 0 { return false }
-            k -= 1
-        }
+        let met = o.solid_at(mut m, nodes, ways.along(from, at), open, false)
+        stopped = stopped | met & once
+        once = once | met
+        if stopped == 255 { return true }
+        // Following the last ways one by one, but eight steps at once, takes less. If one is free, nothing else matters.
+        if n > 0 && 2 * (255 & ~stopped).popcount() <= n.to_u32() + 1 { break }
     }
+    let (xs, ys, zs, ends) = (std.simd.f32x8.to_array(ways.x), std.simd.f32x8.to_array(ways.y), std.simd.f32x8.to_array(ways.z), std.simd.f32x8.to_array(end))
+    let left = 255 & ~stopped
+    while left != 0 {
+        let i = std.u32.trailing_zeros(left).to_u64()
+        left = left & (left - 1)
+        let way = Eight { x: std.simd.f32x8.splat(xs[i]), y: std.simd.f32x8.splat(ys[i]), z: std.simd.f32x8.splat(zs[i]) }
+        if !o.stopped_twice(mut m, nodes, way, from, ends[i]) { return false }
+    }
+    true
 }
 
-/// Looks up a block that a ray meets for the first time.
+/// Looks up a block that the table does not know. It gets the entry `j`, and `whose` says that it is this one.
 @cold
-priv fn Outlook.meet(mut o: Outlook, mut m: WorldMap, nodes: Nodes, j: u64, block: Pos) {
+priv fn Outlook.meet(mut o: Outlook, mut m: WorldMap, nodes: Nodes, j: u64, whose: i32, block: Pos) {
+    let mine = whose.to_u64() << 32
     let slot = m.find(block)
     if slot == NOWHERE {
-        o.pages[j] = MISSING
+        o.pages[j] = mine | MISSING.to_u64()
         return
     }
     let s = slot.to_u64()
@@ -262,8 +297,11 @@ priv fn Outlook.meet(mut o: Outlook, mut m: WorldMap, nodes: Nodes, j: u64, bloc
         m.blocks[s].page = page
         m.blocks[s].page_since = .Some(m.blocks[s].edition)
     }
-    o.pages[j] = m.blocks[s].page
+    o.pages[j] = mine | m.blocks[s].page.to_u64()
 }
+
+/// Whether an [[Outlook]] found that nothing in the block stops light, as it is now.
+pub fn Block.is_known_clear(b: Block) -> bool { b.page == ALL_CLEAR && b.page_since == .Some(b.edition) }
 
 priv fn Outlook.new_page(mut o: Outlook) -> u32 {
     let page = (o.solid.len() >> 6).to_u32()

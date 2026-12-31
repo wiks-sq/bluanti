@@ -269,6 +269,7 @@ pub fn bl_active_blocks(world: u64) -> i64 {
     provide { std.Unsafe, LuaVm } {
         with_live<i64>(world, |mut w: Live| -> i64 {
             let out: Vec<u8> = []
+            w.active.settle()
             for p in w.active.list { push_place(mut out, p) }
             w.answer(out)
         }) ?? 0
