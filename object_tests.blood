@@ -32,7 +32,7 @@ test "searching for objects finds the same as looking at each one" {
         let lo = somewhere(mut r)
         let size = r.range(0, 400).to_f32()
         let hi = [lo[0] + size, lo[1] + size, lo[2] + size]
-        assert b.within(lo, hi) == slowly(b, lo, hi)
+        assert b.within(lo, hi, GONE) == slowly(b, lo, hi)
     }
 }
 

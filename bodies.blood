@@ -12,6 +12,8 @@ pub const FACES: u32 = 16
 pub const HOME: u32 = 128
 /// May be written down.
 pub const KEPT: u32 = 256
+/// Belongs to a client.
+pub const PLAYER: u32 = 512
 /// How it climbs steps: 0 for legacy, 1 for floaty, 2 for rigid.
 pub const STEP_MODE: u32 = 5
 
@@ -128,16 +130,16 @@ priv fn between(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> bool {
     !(p[0] < lo[0] || p[0] > hi[0] || p[1] < lo[1] || p[1] > hi[1] || p[2] < lo[2] || p[2] > hi[2])
 }
 
-/// Numbers of the bodies whose position lies between two corners, lowest first. Those that are gone do not count. A corner
-/// that is not a number sets no limit, as in Luanti.
-pub fn Bodies.within(b: Bodies, lo: [f32; 3], hi: [f32; 3]) -> Vec<u32> {
+/// Numbers of the bodies whose position lies between two corners, lowest first, without those that have one of the flags in
+/// `but`. A corner that is not a number sets no limit, as in Luanti.
+pub fn Bodies.within(b: Bodies, lo: [f32; 3], hi: [f32; 3], but: u32) -> Vec<u32> {
     let out: Vec<u32> = []
     if b.count == 0 { return out }
     let parts: f32 = 1.0
     for i in 0..3u64 { parts *= (hi[i] - lo[i]) / PART + 1.0 }
     // Written so that boxes that are not numbers are looked at one by one.
     if !(parts <= std.num.min(b.count.to_f32(), 4096.0) && lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) {
-        for i in 1..b.list.len() { if b.list[i].flags & (PRESENT | GONE) == PRESENT && between(b.list[i].pos, lo, hi) { out.push(i.to_u32()) } }
+        for i in 1..b.list.len() { if b.list[i].flags & (PRESENT | but) == PRESENT && between(b.list[i].pos, lo, hi) { out.push(i.to_u32()) } }
         return out
     }
     let from = part_of(lo)
@@ -148,7 +150,7 @@ pub fn Bodies.within(b: Bodies, lo: [f32; 3], hi: [f32; 3]) -> Vec<u32> {
         while id != NOBODY {
             let c: view Body = b.list[id.to_u64()]
             // Other parts can share the bucket.
-            if c.flags & GONE == 0 && between(c.pos, lo, hi) && part_of(c.pos) == part { out.push(id) }
+            if c.flags & but == 0 && between(c.pos, lo, hi) && part_of(c.pos) == part { out.push(id) }
             id = c.next
         }
     } } }

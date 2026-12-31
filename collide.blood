@@ -164,7 +164,7 @@ priv fn gather_objects(bodies: Bodies, id: u32, b: Box, pos: [f32; 3], way: [f32
         lo[i] = pos[i] + b.lo[i] - 15.0 + std.num.min(way[i], 0.0)
         hi[i] = pos[i] + b.hi[i] + 15.0 + std.num.max(way[i], 0.0)
     }
-    for other in bodies.within(lo, hi) {
+    for other in bodies.within(lo, hi, GONE) {
         let o: view Body = bodies.list[other.to_u64()]
         // Not itself, and not what is attached to it.
         if other == id || o.parent == id || o.flags & (BUMPS | PHYSICAL) != BUMPS | PHYSICAL { continue }

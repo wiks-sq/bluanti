@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Many players at once: crowd.py PORT PLAYERS CPU_FILE OUT [--range BLOCKS] [--window SECONDS]
+"""Many players at once: crowd.py PORT PLAYERS CPU_FILE OUT [--range BLOCKS] [--window SECONDS] [--rate JOINS]
 
-They join ten each second, fly away from each other at walking speed and look around, like people exploring. When all of
+They join ten each second, or JOINS, fly away from each other at walking speed and look around, like people exploring. When all of
 them have been there for ten seconds, the window begins that counts. CPU_FILE says how much time the server has used: the
 cpu.stat of a control group, or the stat of a process. OUT gets one JSON object.
 """
@@ -41,7 +41,7 @@ def play(a, first, begin, start, out):
     marks = [start, end]
     while time.monotonic() < end + 0.5:
         now = time.monotonic()
-        while todo and now >= begin + todo[0] / 10:
+        while todo and now >= begin + todo[0] / a.rate:
             i = todo.pop(0)
             p = Visitor("127.0.0.1", a.port, f"visitor{i}")
             p.range, p.number, p.at_mark, p.first = a.range, i, [], None
@@ -75,9 +75,10 @@ def main():
     p.add_argument("out")
     p.add_argument("--range", type=int, default=10)
     p.add_argument("--window", type=float, default=15)
+    p.add_argument("--rate", type=float, default=10)
     a = p.parse_args()
     begin = time.monotonic() + 0.5
-    start = begin + a.players / 10 + 10
+    start = begin + a.players / a.rate + 10
     results = multiprocessing.Queue()
     crews = [multiprocessing.Process(target=play, args=(a, first, begin, start, results)) for first in range(0, a.players, EACH)]
     idle = cpu_seconds(a.cpu)

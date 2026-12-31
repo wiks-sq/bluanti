@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Lets the same crowd of test clients play on the real Luanti and on bluanti, one after the other, with the same world.
-# usage: run.sh PLAYERS... (EXTRA_SETTINGS adds lines to both configurations)
+# usage: run.sh PLAYERS... (EXTRA_SETTINGS adds lines to both configurations, RATE is how many join each second)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 cache=${LUANTI_REF:-$HOME/.cache/luanti-ref} game=$cache/minetest_game out=$cache/load
@@ -53,7 +53,7 @@ for players in "$@"; do
       memory() { awk '/^VmHWM/{print $2}' "/proc/$pid/status"; }
     fi
     failed=0
-    python3 tools/load/crowd.py 31010 "$players" "$cpu" "$here/crowd.json" || failed=1
+    python3 tools/load/crowd.py 31010 "$players" "$cpu" "$here/crowd.json" --rate "${RATE:-10}" || failed=1
     memory > "$here/memory"
     if [[ $side == luanti ]]; then docker kill -s INT "$container" >/dev/null; docker wait "$container" >/dev/null 2>&1 || true
     else kill -TERM $pid; wait $pid || failed=1; fi

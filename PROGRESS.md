@@ -55,8 +55,12 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] The search for visible blocks again: what is remembered has the order of the search and moves along with the player,
   a block that comes into memory uncovers nothing, the table of solid nodes stays valid until a block changes, and the last
   rays to a block's corners are followed eight steps at a time. A third less time than before, with the same choices
-- [ ] Many players: about 3.6 times less processor time than Luanti. Nearly three quarters of it is the server's own thread,
-  and 40% of that is the search for visible blocks
+- [x] Who knows which player is only worked out when that can have changed, and positions of players are written once for
+  all clients. With 480 players the server's thread has a third less to do
+- [x] The network's thread listens between portions of what it sends. With 480 players the system dropped thousands of
+  answers a second before, now none
+- [ ] Many players: 4 to 4.5 times less processor time than Luanti, and room for about six times as many. A third of the
+  time with 80 players is the system sending and receiving, two thirds of the rest is the search for visible blocks and Lua
 - [x] Deployment (`tools/deploy`): systemd services that start again after a crash or a hang, access to their own files
   only, backups while the server runs, restoring, updating and going back. `./dev service` tries it all
 - [ ] Generator with many threads: only 4 times faster than Luanti with 14 threads. It needs less memory traffic

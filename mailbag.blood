@@ -22,7 +22,7 @@ pub shareable extern service Mailmen {
     fn receive(fd: i32, mut room: [u8], mut list: [Arrival]) -> i32 = "lu_receive_many"
 }
 
-/// How many datagrams come with one call, and the room for each. Clients send at most 512 bytes.
+/// How many datagrams come and how many parcels leave with one call, and the room for each that comes. Clients send at most 512 bytes.
 priv const HANDFUL: u64 = 64
 priv const ROOM: u64 = 2048
 /// How many datagrams the kernel cuts a parcel into at most, and how large it can be.
@@ -44,6 +44,8 @@ fn Stamp.text(s: Stamp) -> str {
 struct Bag {
     priv bytes: Vec<u8> = []
     parcels: Vec<Parcel> = []
+    /// The first parcel that has not left yet.
+    priv next: u64 = 0
     /// Set once parcels of several datagrams turned out not to work here.
     single: bool = false
 }
@@ -72,13 +74,20 @@ fn Bag.put(mut b: Bag, to: Stamp, mut out: Outbox) {
     out.clear()
 }
 
-/// Sends what is in the bag and empties it.
-fn Bag.send(mut b: Bag, fd: i32) needs { Mailmen } {
-    if b.parcels.is_empty() { return }
-    if Mailmen.send(fd, b.bytes, b.parcels) == 1 { b.single = true }
+/// Sends some of what is in the bag. False when it is empty then.
+fn Bag.send_some(mut b: Bag, fd: i32) -> bool needs { Mailmen } {
+    let end = std.num.min(b.next + HANDFUL, b.parcels.len())
+    if end > b.next && Mailmen.send(fd, b.bytes, b.parcels[b.next..end]) == 1 { b.single = true }
+    b.next = end
+    if end < b.parcels.len() { return true }
+    b.next = 0
     b.bytes.clear()
     b.parcels.clear()
+    false
 }
+
+/// Sends what is in the bag and empties it.
+fn Bag.send(mut b: Bag, fd: i32) needs { Mailmen } { while b.send_some(fd) {} }
 
 /// Where datagrams arrive.
 struct Tray { priv room: Vec<u8>, priv list: Vec<Arrival>, priv count: u64 = 0 }

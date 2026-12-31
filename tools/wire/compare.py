@@ -349,9 +349,11 @@ COMMANDS = ["properties", "position", "texture modifier", "sprite", "punched", "
 
 def objects(side):
     """What the client hears of each object, by name and in order: how it looks when it appears and every change until it is
-    gone. Messages that repeat what the client knows do not count. Where it is at what time depends on how long the steps of the server take, so places are left out, except
-    where players appear."""
-    out, known, names, state = {}, {}, {}, {}
+    gone. Messages that repeat what the client knows do not count. Where it is at what time depends on how long the steps of
+    the server take, so places are left out, except where players appear and where the client heard of them last."""
+    out, known, names, state, last = {}, {}, {}, {}, {}
+    def ends(i):
+        if i in last: known[i].append(["last seen at", last.pop(i)])
     def news(i, message):
         # A bone has a name, and there may be several.
         key = (message[0], message[1][:40] if message[0] == "bone" else None)
@@ -368,12 +370,15 @@ def objects(side):
         r = Reader(data)
         if cmd == 0x32:
             while r.left():
-                i, message = r.take("H"), said(r.raw(r.take("H")))
+                i, data = r.take("H"), r.raw(r.take("H"))
+                message = said(data)
+                if data[0] == 1 and i in known and known[i][0][2]: last[i] = [round(c / 10) for c in struct.unpack(">3f", data[1:13])]
                 # Luanti also sends what a client has not heard of yet, and the client drops it.
                 if message and i in known and news(i, without_dice(names[i], message)): known[i].append(message)
             continue
         for _ in range(r.take("H")):
             i = r.take("H")
+            ends(i)
             known.pop(i, []).append("gone")
         for _ in range(r.take("H")):
             i, kind = r.take("H"), r.take("B")
@@ -385,6 +390,7 @@ def objects(side):
             for m in all: news(i, m)
             known[i] = [["appears", kind, player, own == i, hp, [round(c / 10) for c in place] if player else None], *all]
             out.setdefault(name, []).append(known[i])
+    for i in list(last): ends(i)
     for lives in out.values(): lives[:] = [bones_in_order(life) for life in lives]
     return out
 

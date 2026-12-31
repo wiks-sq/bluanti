@@ -123,9 +123,10 @@ wire() { ./tools/wire/wire.sh "$cache/wire" "$cache/minetest_game" 12 singer "ch
 play() { EXTRA_SETTINGS=$'default_privs = interact, shout, give, settime\nchat_message_limit_per_10sec = 0' PACE=0.3 TAIL=4 ./tools/wire/wire.sh "$cache/play" "$cache/minetest_game" 80 singer tools/wire/play.txt; }
 
 # The weather mod sends clouds every 8 seconds, which would fall into one of the short visits now and then, so it is off here.
-# Bones have a timer of 10. The tail lets the recording end well between two rounds of that.
+# Bones have a timer of 10. The tail lets the recording end soon after a round of that, so that the next one comes neither
+# while the worlds are saved nor in the visit of 6 seconds afterwards.
 meet() {
-  EXTRA_SETTINGS=$'enable_damage = true\nenable_mod_channels = true\nserver_map_save_interval = 0.5\nenable_weather = false\nchat_message_limit_per_10sec = 0' EXTRA_MODS=stage PASSWORD_AFTER=secret PACE=0.3 TAIL=3.5 \
+  EXTRA_SETTINGS=$'enable_damage = true\nenable_mod_channels = true\nserver_map_save_interval = 0.5\nenable_weather = false\nchat_message_limit_per_10sec = 0' EXTRA_MODS=stage PASSWORD_AFTER=secret PACE=0.3 TAIL=6.5 \
     ./tools/wire/wire.sh "$cache/meet" "$cache/minetest_game" 100 singer tools/wire/meet.txt
 }
 client() { ./tools/client/run.sh "$cache/client" "$cache/minetest_game"; }

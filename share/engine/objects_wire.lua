@@ -341,58 +341,69 @@ local function may_see(s, name)
 	end
 	return true
 end
+-- Counts one client less that sees an object.
+local function lose(s) if s.watchers then s.watchers = s.watchers > 1 and s.watchers - 1 or nil end end
+-- A client knows objects by their number. `things` has those of `known` that are not players.
 function E.unwatch(c)
-	for id in pairs(c.known or {}) do
-		local s = objects[id]
-		if s and s.watchers then s.watchers = s.watchers > 1 and s.watchers - 1 or nil end
-	end
-	c.known = {}
+	for id, s in pairs(c.known or {}) do if objects[id] == s then lose(s) end end
+	c.known, c.things, c.company = {}, {}, nil
 end
 
 local function setting_number(name) return tonumber(core.settings:get(name)) or 0 end
 -- Objects that nobody saw until this step.
 local fresh = {}
--- Tells a client which objects have come near it and which have gone.
-local function look_around(c, me)
-	local known = c.known
-	local radius = setting_number("active_object_send_range_blocks") * 16
+-- A client gets to know an object, unless it does already or must not. Adds it to the list `came`, which may not exist yet.
+local function meet(c, name, s, came)
+	if s.gone or c.known[s.id] or not may_see(s, name) then return came end
+	came = came or {}
+	came[#came + 1] = s
+	c.known[s.id] = s
+	if not s.watchers then fresh[#fresh + 1] = s end
+	s.watchers = (s.watchers or 0) + 1
+	return came
+end
+-- The opposite. Adds the number to the list `gone`.
+local function leave(c, id, s, gone)
+	gone = gone or {}
+	gone[#gone + 1] = id
+	c.known[id], c.things[id] = nil, nil
+	lose(s)
+	return gone
+end
+-- Tells a client which objects have come near it and which have gone. It sees things as far as `radius`, or less when it
+-- does not want that much, and players as far as `far`, where 0 means everywhere.
+local function look_around(c, me, radius, far)
+	local known, things, name, place = c.known, c.things, me.name, E.body_of(me).pos
 	local own = math.min(radius, (me.wanted_range or 0) * 16)
-	local near = own > 0 and own or radius
-	local limited = core.settings:has("unlimited_player_transfer_distance") and not core.settings:get_bool("unlimited_player_transfer_distance")
-	local far = setting_number("player_transfer_distance") * 16
-	if far == 0 and limited then far = radius end
-	local place = E.body_of(me).pos
-	if not may_see(me, me.name) then error("Player does not observe itself", 0) end
+	local near = (own > 0 and own or radius) * 10
+	-- Without a limit, a client knows the same players until something happens to one of them.
+	local again = far ~= 0 or c.company ~= E.company
+	if again and not may_see(me, name) then error("Player does not observe itself", 0) end
 	local gone, came = nil, nil
-	for id in pairs(known) do
-		local s = objects[id]
-		local fine = s and not s.gone and s == known[id]
-		if fine then
-			local reach = s.player and far or near
-			fine = (s.player and far == 0 or distance(E.body_of(s).pos, place) <= reach * 10) and may_see(s, me.name)
-		end
-		if not fine then
-			gone = gone or {}
-			gone[#gone + 1] = id
+	for id, s in pairs(things) do
+		if s.gone or objects[id] ~= s or distance(E.body_of(s).pos, place) > near or not may_see(s, name) then gone = leave(c, id, s, gone) end
+	end
+	if again then
+		for id, s in pairs(known) do
+			if s.player and (s.gone or objects[id] ~= s or far ~= 0 and distance(E.body_of(s).pos, place) > far or not may_see(s, name)) then gone = leave(c, id, s, gone) end
 		end
 	end
-	for _, id in ipairs(gone or {}) do
-		local s = known[id]
-		known[id] = nil
-		if s.watchers then s.watchers = s.watchers > 1 and s.watchers - 1 or nil end
+	local n, list = E.things_near(place, near)
+	for i = 0, n - 1 do
+		local s = objects[list[i]]
+		came = meet(c, name, s, came)
+		if known[s.id] == s then things[s.id] = s end
 	end
-	local function meet(s)
-		if s.gone or known[s.id] or not may_see(s, me.name) then return end
-		came = came or {}
-		came[#came + 1] = s
-		known[s.id] = s
-		if not s.watchers then fresh[#fresh + 1] = s end
-		s.watchers = (s.watchers or 0) + 1
-	end
-	E.each_object_near(place, near * 10, function(s) if not s.player then meet(s) end end)
-	for _, ref in pairs(E.players) do
-		local s = E.object_state(ref)
-		if s and (far == 0 or distance(E.body_of(s).pos, place) <= far * 10) then meet(s) end
+	if again then
+		c.everybody = true
+		for _, ref in pairs(E.players) do
+			local s = E.object_state(ref)
+			if s then
+				if far == 0 or distance(E.body_of(s).pos, place) <= far then came = meet(c, name, s, came) end
+				if known[s.id] ~= s then c.everybody = false end
+			end
+		end
+		c.company = far == 0 and E.company or nil
 	end
 	if not gone and not came then return end
 	gone, came = gone or {}, came or {}
@@ -410,10 +421,13 @@ end
 
 -- Sends everything about objects that this step brought.
 function E.send_objects()
+	local radius, far = setting_number("active_object_send_range_blocks") * 16, setting_number("player_transfer_distance") * 16
+	local limited = core.settings:has("unlimited_player_transfer_distance") and not core.settings:get_bool("unlimited_player_transfer_distance")
+	if far == 0 and limited then far = radius end
 	for _, c in pairs(clients) do
 		if c.player and not c.denied then
 			local me = E.object_state(c.player)
-			if me then look_around(c, me) end
+			if me then look_around(c, me, radius, far * 10) end
 		end
 	end
 	for i, s in ipairs(fresh) do
@@ -421,33 +435,44 @@ function E.send_objects()
 		fresh[i] = nil
 	end
 	if #talking == 0 then return end
+	-- Positions of players are the same for all who know everybody, except that nobody hears of themselves. So they are
+	-- written once, and `from` and `to` say where each one is.
+	local sayers, movers, others = {}, {}, {}
+	message(0x32)
 	for _, s in ipairs(talking) do
-		s.said = s.news[1] and table.concat(s.news) or nil
-		for i = #s.news, 1, -1 do s.news[i] = nil end
+		if s.news[1] then
+			sayers[#sayers + 1], s.said = s, table.concat(s.news)
+			for i = #s.news, 1, -1 do s.news[i] = nil end
+		end
+		if s.where and s.player and not s.parent and not s.gone then
+			movers[#movers + 1], s.from = s, W.length()
+			W.raw(s.where)
+			s.to = W.length()
+		elseif s.where then others[#others + 1] = s end
 	end
+	local all = W.stash()
 	for _, c in pairs(clients) do
 		if c.player and not c.denied then
-			local known, any = c.known, false
-			for _, s in ipairs(talking) do
-				if s.said and known[s.id] == s then
-					if not any then message(0x32) end
-					any = true
-					W.raw(s.said)
-				end
+			local known, me = c.known, E.object_state(c.player)
+			if sayers[1] then
+				message(0x32)
+				for _, s in ipairs(sayers) do if known[s.id] == s then W.raw(s.said) end end
+				if W.length() > 2 then send(c.peer) end
 			end
-			if any then send(c.peer) end
-			any = false
-			for _, s in ipairs(talking) do
-				if s.where and known[s.id] == s and s.ref ~= c.player and not (s.parent and known[s.parent.id]) then
-					if not any then message(0x32) end
-					any = true
-					W.raw(s.where)
-				end
+			message(0x32)
+			if me and c.everybody then
+				W.from_stash(2, me.from or all)
+				W.from_stash(me.to or all, all)
+			else
+				for _, s in ipairs(movers) do if known[s.id] == s and s.ref ~= c.player then W.raw(s.where) end end
 			end
-			if any then E.send_loose(c.peer, 1) end
+			for _, s in ipairs(others) do
+				if known[s.id] == s and s.ref ~= c.player and not (s.parent and known[s.parent.id]) then W.raw(s.where) end
+			end
+			if W.length() > 2 then E.send_loose(c.peer, 1) end
 		end
 	end
-	for i, s in ipairs(talking) do talking[i], s.talking, s.said, s.where = nil, nil, nil, nil end
+	for i, s in ipairs(talking) do talking[i], s.talking, s.said, s.where, s.from, s.to = nil, nil, nil, nil, nil, nil end
 end
 
 -- Right before a player is moved, their client must know that they are not attached any more.

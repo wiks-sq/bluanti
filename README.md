@@ -78,13 +78,18 @@ Players who walk away from each other through a finished world and look around, 
 
 | Players | Luanti | bluanti | Less |
 |---|---|---|---|
-| 10 | 0.34 | 0.10 | 3.6× |
-| 40 | 0.79 | 0.22 | 3.6× |
-| 80 | 1.46 | 0.40 | 3.7× |
+| 10 | 0.34 | 0.08 | 4.2× |
+| 40 | 0.78 | 0.20 | 4.0× |
+| 80 | 1.48 | 0.33 | 4.5× |
 
-With 80 players the longest step took 0.13 s in bluanti and 0.55 s in Luanti, and the slowest join 0.10 s and 1.26 s.
-bluanti sent 6 to 8% fewer new blocks (with 10 players 274 a second against 296, with 80 players 1756 against 1906), which
-is a small part of the difference. bluanti needs more memory here, 295 MB against 120 MB. Repeat this with `./dev load`.
+With 80 players the longest step took 0.11 s in bluanti and 0.49 s in Luanti, and the slowest join 0.12 s and 1.03 s.
+bluanti sent 3 to 7% fewer new blocks (with 10 players 272 a second against 289, with 80 players 1765 against 1907), which
+is a small part of the difference. bluanti needs more memory here, 294 MB against 120 MB. Repeat this with `./dev load`.
+
+Both servers want a step every 90 ms. Luanti needs 99 ms with 80 players, 104 ms with 120 and 116 ms with 160, where the
+longest step takes 1.1 s. bluanti needs 90 ms with 160 players, 92 ms with 480 and 98 ms with 640, where the longest takes
+0.3 s. So it holds about six to eight times as many. By then it sends more than 120 MB a second, because everybody hears
+where everybody is, and most networks end before that.
 
 ## Not supported yet
 

@@ -174,11 +174,7 @@ priv fn work(move kit: PostKit) needs { Mailmen, std.sys.Clock, std.sys.Net, std
             now = std.sys.Clock.now()
         }
         began = now
-        for _ in 0..16 {
-            let more = tray.fill(socket)
-            for i in 0..tray.len() { desk.arrived(tray.sender(i), tray.datagram(i), now, mut got, news) }
-            if !more { break }
-        }
+        desk.listen(socket, 16, now, mut tray, mut got, news)
         loop {
             match orders.try_recv() {
                 .Ok(order) => desk.obey(order, now)
@@ -208,7 +204,8 @@ priv fn work(move kit: PostKit) needs { Mailmen, std.sys.Clock, std.sys.Net, std
             }
             i += 1
         }
-        bag.send(socket)
+        // What arrives while a lot is sent must not wait until the end, because there is only so much room for it.
+        while bag.send_some(socket) { desk.listen(socket, 16, now, mut tray, mut got, news) }
     }
     for c in desk.callers { bag.put(c.address, mut goodbye()) }
     bag.send(socket)
@@ -219,6 +216,15 @@ priv fn goodbye() -> Outbox {
     let out = Outbox {}
     out.add(farewell())
     out
+}
+
+/// Handles the datagrams that are there, at most so many trays of them.
+priv fn Desk.listen(mut d: Desk, socket: i32, most: u32, now: u64, mut tray: Tray, mut got: Vec<Vec<u8>>, news: std.sync.Sink<News>) needs { Mailmen } {
+    for _ in 0..most {
+        let more = tray.fill(socket)
+        for i in 0..tray.len() { d.arrived(tray.sender(i), tray.datagram(i), now, mut got, news) }
+        if !more { return }
+    }
 }
 
 priv fn Desk.arrived(mut d: Desk, address: Stamp, data: [u8], now: u64, mut got: Vec<Vec<u8>>, news: std.sync.Sink<News>) {

@@ -213,6 +213,7 @@ local function new_player(c)
 	-- A mod may have allowed more before, but its properties do not come back with the player.
 	o.breath = min(s.breath, o.props.breath_max)
 	E.apply_properties(E.body_of(o), o.props)
+	E.mark_player(o)
 	E.body_of(o).turned[1] = s.yaw
 	if not on("enable_damage") then o.armor.immortal = 1 end
 	o.physics, o.wielded, o.wanted_range, o.fov, o.keys, o.walk_speed, o.walk_way = E.new_physics(), 0, 0, 0, 0, 0, 0
@@ -256,7 +257,7 @@ E.send_place = send_place
 function E.join_player(c)
 	local s, is_new = new_player(c)
 	if not s then return nil end
-	c.player, c.known, c.privs = s.ref, {}, E.privs_of(c.name)
+	c.player, c.known, c.things, c.privs = s.ref, {}, {}, E.privs_of(c.name)
 	by_name[c.name] = s.ref
 	E.hurry_blocks()
 	if is_new then core.run_callbacks(core.registered_on_newplayers, 0, s.ref) end

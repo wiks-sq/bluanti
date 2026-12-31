@@ -13,7 +13,7 @@ local Body = ffi.typeof([[struct {
 	int32_t home[3];
 }]])
 local view = ffi.cast(ffi.typeof("struct { const void *pages, *keys, *slots; uint32_t mask, version; $ *bodies; } *", Body), E.view)
-local GONE, HOME = 2, 128
+local GONE, HOME, PLAYER = 2, 128, 512
 local ENTITY = 7
 local world
 
@@ -49,6 +49,15 @@ local function call(s, name, ...)
 	if type(f) ~= "function" then error(("bad argument #-1 to '%s' (function expected, got %s)"):format(name, type(f)), 0) end
 	core.set_last_run_mod(entity.mod_origin or "??")
 	return f(entity, ...)
+end
+
+-- Changes whenever some client might see other players than before. An object without children cannot hide a player.
+E.company = 0
+local function mixed() E.company = E.company + 1 end
+function E.mark_player(s)
+	local body = view.bodies[s.id]
+	body.flags = bor(body.flags, PLAYER)
+	mixed()
 end
 
 -- Being attached -----------------------------------------------------------------------------------------------------
@@ -101,11 +110,13 @@ local function set_parent(s, parent, bone, position, rotation, visible)
 		end
 	end
 	local old = s.parent
+	if s.player or s.children[1] then mixed() end
 	s.parent, view.bodies[s.id].parent = nil, 0
 	s.changed.attachment = true
 	if old and old ~= parent then detached(s, old) end
 	-- A callback may have attached it to something else, or removed it.
 	if s.attach_count ~= count or s.gone then return end
+	if s.player or s.children[1] then mixed() end
 	s.parent, s.bone, s.attach_pos, s.attach_rot, s.force_visible = parent, bone, position, rotation, visible
 	view.bodies[s.id].parent = parent and parent.id or 0
 	if parent and old ~= parent then
@@ -127,6 +138,7 @@ local function mark(s, removal)
 	if s.registered and not s.gone then call(s, "on_deactivate", removal) end
 	s[removal and "removed" or "asleep"] = true
 	s.gone = true
+	if s.player then mixed() end
 	local body = view.bodies[s.id]
 	body.flags = bor(body.flags, GONE)
 end
@@ -445,11 +457,11 @@ function core.clear_objects(options)
 	E.env_state.last_clear_objects_time = ("%d"):format(E.clock.game)
 end
 
--- Calls `f` for the objects that are at most `radius` away. All in tenths of a node.
-function E.each_object_near(pos, radius, f)
-	local n = tonumber(E.bl_bodies_in(world, pos[0], pos[1], pos[2], 0, 0, 0, radius)) / 4
-	local list = ffi.cast("const uint32_t *", E.mail.p)
-	for i = 0, n - 1 do f(objects[list[i]]) end
+-- How many objects except players are at most `radius` away, in tenths of a node, and their numbers. These stay valid until
+-- the engine answers something else.
+function E.things_near(pos, radius)
+	local n = tonumber(E.bl_things_near(world, pos[0], pos[1], pos[2], radius)) / 4
+	return n, ffi.cast("const uint32_t *", E.mail.p)
 end
 -- The states of the objects between two corners, in tenths of a node.
 function E.objects_between(x1, y1, z1, x2, y2, z2)
@@ -877,6 +889,7 @@ end
 -- Who may see an object.
 function methods.set_observers(o, names)
 	local s = must_get(o, "set_observers")
+	mixed()
 	if names == nil then
 		s.observers = nil
 		return

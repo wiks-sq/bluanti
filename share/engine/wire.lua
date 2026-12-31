@@ -47,6 +47,22 @@ local function raw(s)
 	copy(buffer + size, s, n)
 	size = size + n
 end
+-- Bytes from `from` until before `to` of what `W.stash` took.
+local stash, stash_room = nil, 0
+local function from_stash(from, to)
+	local n = to - from
+	if size + n > room then grow(n) end
+	copy(buffer + size, stash + from, n)
+	size = size + n
+end
+W.from_stash = from_stash
+function W.length() return size end
+-- Puts the message away as bytes that many messages have in common. They stay until the next time.
+function W.stash()
+	if size > stash_room then stash, stash_room = ffi.new("uint8_t[?]", room), room end
+	copy(stash, buffer, size)
+	return size
+end
 -- Text with a length of 16 or 32 bits.
 local function text(s)
 	local n = #s
