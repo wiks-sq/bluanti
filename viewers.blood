@@ -580,7 +580,7 @@ pub fn Live.parcel(mut w: Live, p: Pos) -> Option<Vec<u8>> {
     let data: Vec<u8> = []
     data.push_u16_be(0x20)
     put_pos(mut data, p)
-    w.packer.pack_for_clients(w.map.blocks[slot.to_u64()], mut data)
+    w.packer.pack_for_clients(mut w.map.blocks[slot.to_u64()], mut data)
     .Some(data)
 }
 

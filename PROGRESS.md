@@ -47,6 +47,8 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] Many datagrams in one system call (`mailbag.blood`, `native/post.c`), rounds at least 1 ms apart, and more room for
   what waits. The network's thread needs less than half of the time it took, and no answers of clients get lost. Before,
   the system dropped 800 of them a second with 80 players
+- [x] A block keeps the form in which clients get it until something changes. With 80 players, 92% of the blocks that were
+  packed had been packed before without any change since
 - [ ] Many players: about 3 times less processor time than Luanti. Three quarters of it is the server's own thread now
 - [x] Deployment (`tools/deploy`): systemd services that start again after a crash or a hang, access to their own files
   only, backups while the server runs, restoring, updating and going back. `./dev service` tries it all

@@ -1,0 +1,82 @@
+/// The packed form of a block that is kept for the next client must never be an old one.
+namespace bluanti
+
+/// Whether each block goes to clients as if it was packed for the first time. Counts those that were kept.
+priv fn all_fresh(mut w: Live, mut fresh: Packer, mut before: Map<u64, Vec<u8>>, mut kept: u64) {
+    for slot in w.map.all() {
+        let p = w.map.places[slot.to_u64()]
+        let .Some(got) = w.parcel(p) else { continue }
+        // A copy has nothing kept.
+        let copy = Block.blank()
+        w.map.blocks[slot.to_u64()].snapshot(mut copy)
+        let wanted: Vec<u8> = []
+        wanted.push_u16_be(0x20)
+        put_pos(mut wanted, p)
+        fresh.pack_for_clients(mut copy, mut wanted)
+        assert got == wanted
+        let again = w.parcel(p) ?? []
+        assert again == wanted
+        if before.lookup(place_key(p)) is .Some(old) { if old == got { kept += 1 } }
+        before.insert(place_key(p), got)
+    }
+}
+
+test "clients get a block as it is now, whatever changed it" {
+    provide { std.sys.SystemFs } {
+        let world = Registry.new().finish(1, V7 {})
+        world.nodes.define("t:stone", 200, WALKABLE | GROUND, 0, .None)
+        world.nodes.define("t:lamp", 201, CLEAR, 14, .None)
+        world.nodes.define("t:glass", 202, WALKABLE | CLEAR | SUN, 0, .None)
+        world.nodes.define("t:source", 210, LIQUID | CLEAR, 0, .None)
+        world.nodes.define("t:stream", 211, LIQUID | FLOODABLE | CLEAR, 0, .None)
+        let w = Live.sketch(world, Pos.at(5, 5, 5), 31007)
+        let rules: Vec<Fluid> = Vec.filled(65536, Fluid {})
+        for (id, kind) in [(210u64, 2u8), (211, 1)] { rules[id] = Fluid { kind, range: 8, flowing: 211, source: 210 } }
+        w.flow.rules = rules
+        let r = Pcg.new(5)
+        for x in -1..=1i32 { for y in -1..=1i32 { for z in -1..=1i32 {
+            let b = Block.blank()
+            for i in 0..BLOCK { b.ids[i] = if y < 0 || y == 0 && i >> 4 & 15 < 5 { 200 } else { AIR } }
+            b.generated = y < 1
+            let _ = w.map.insert(Pos.at(x, y, z), move b)
+        } } }
+        let fresh = Packer.new()
+        let before: Map<u64, Vec<u8>> = Map.new()
+        let kept: u64 = 0
+        let (repaired, flowed) = (0u64, 0u64)
+        all_fresh(mut w, mut fresh, mut before, mut kept)
+        for round in 0..240u64 {
+            let p = Pos.at(r.range(-16, 31), r.range(-4, 9), r.range(-16, 31))
+            let s = w.map.find(block_of(p)).to_u64()
+            match round % 8 {
+                0 | 1 | 2 | 3 => {
+                    let what: [u16; 6] = [AIR, 200, 201, 202, 210, AIR]
+                    assert w.set_node(p, what[r.range(0, 5).to_u64()], 0, r.range(0, 3).to_u8(), NODE_ADDED)
+                }
+                4 => {
+                    w.flow_begin(false, 500)
+                    while w.flow_on() { w.flow_answer(false) }
+                    flowed += w.flow.washed.len()
+                    w.flow_end()
+                }
+                // Blocks that are not generated yet are left alone.
+                5 => if w.repair(block_of(p), block_of(p)) { repaired += 1 }
+                6 => {
+                    if round % 16 == 6 { w.map.blocks[s].generated = !w.map.blocks[s].generated } else { w.map.blocks[s].light_done = r.range(0, 4095).to_u16() }
+                }
+                // As `bl_meta_set` does it.
+                7 if round % 16 == 7 => {
+                    w.map.blocks[s].meta = [NodeMeta { at: within(p).to_u16(), vars: [MetaVar { name: b"infotext".to_vec(), value: b"${round}".to_vec(), hidden: false }], inventory: [] }]
+                    w.map.blocks[s].edition += 1
+                }
+                // Nothing that clients would see.
+                _ => w.map.blocks[s].set_timer(3, 5.0, 0.0)
+            }
+            all_fresh(mut w, mut fresh, mut before, mut kept)
+        }
+        // Most rounds change few of the 27 blocks. All of them were compared.
+        assert repaired > 5
+        assert flowed > 50
+        assert kept > 3000 && kept < 6480
+    }
+}

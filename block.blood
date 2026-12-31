@@ -63,7 +63,14 @@ pub struct Block {
     pub stored: bool = false
     /// The batch in which it was last given to the [[Keeper]].
     pub batch: u32 = 0
+    /// The block as clients got it the last time, and how it was then. Most blocks go to several clients unchanged.
+    priv letter: Vec<u8> = []
+    priv letter_of: Option<Look> = .None
 }
+
+/// All that decides what clients are told of a block. Its nodes, light and metadata go by the edition.
+@derive(Copy, Eq)
+priv struct Look { edition: u32, light_done: u16, generated: bool, underground: bool }
 
 /// Makes `to` a copy of what has to be saved of a block, in the memory it has already.
 pub fn Block.snapshot(b: Block, mut to: Block) {
@@ -366,11 +373,19 @@ pub fn Packer.pack(mut p: Packer, b: Block, names: view Vec<str>) -> Vec<u8> {
 }
 
 /// Appends the block as clients get it, which do not learn hidden text.
-pub fn Packer.pack_for_clients(mut p: Packer, b: Block, mut out: Vec<u8>) {
-    p.flatten(b, .None)
-    p.press(mut out)
-    // The version of what is only for the network, of which there is nothing yet.
-    out.push_byte(2)
+pub fn Packer.pack_for_clients(mut p: Packer, mut b: Block, mut out: Vec<u8>) {
+    let now = Look { edition: b.edition, light_done: b.light_done, generated: b.generated, underground: b.underground }
+    if b.letter_of != .Some(now) {
+        let from = out.len()
+        p.flatten(b, .None)
+        p.press(mut out)
+        // The version of what is only for the network, of which there is nothing yet.
+        out.push_byte(2)
+        b.letter = out[from..].to_vec()
+        b.letter_of = .Some(now)
+        return
+    }
+    out.push_bytes(b.letter)
 }
 
 priv fn Packer.press(mut p: Packer, mut out: Vec<u8>) {

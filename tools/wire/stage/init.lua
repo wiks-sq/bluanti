@@ -256,6 +256,7 @@ function acts.time()
 	core.chat_send_player("dancer", core.colorize("#ff0000", "only for the dancer"))
 	core.set_player_privs("dancer", { interact = true, shout = true, fly = true })
 end
+function acts.label() core.get_meta({ x = 5, y = 15, z = 70 }):set_string("infotext", "written later") end
 function acts.kick() core.kick_player("dancer", "The show is over") end
 
 core.register_chatcommand("stage", { func = function(name, act)

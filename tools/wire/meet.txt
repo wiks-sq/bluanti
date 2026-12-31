@@ -124,6 +124,13 @@ wait 1
 as dancer chat back again
 as dancer leave
 wait 1
+# Only the metadata of a node changes between two visits.
+chat /stage label
+wait 1
+join dancer
+wait 1
+as dancer leave
+wait 1
 join Singer
 wait 1
 join no!name

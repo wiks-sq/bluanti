@@ -122,9 +122,10 @@ wire() { ./tools/wire/wire.sh "$cache/wire" "$cache/minetest_game" 12 singer "ch
 # The player may use commands that give items, as often as it likes.
 play() { EXTRA_SETTINGS=$'default_privs = interact, shout, give, settime\nchat_message_limit_per_10sec = 0' PACE=0.3 TAIL=4 ./tools/wire/wire.sh "$cache/play" "$cache/minetest_game" 80 singer tools/wire/play.txt; }
 
-# The weather mod sends clouds every 8 seconds. The tail lets the recording end between two rounds of that.
+# The weather mod sends clouds every 8 seconds, and bones have a timer of 10. The tail lets the recording end well between
+# two of either.
 meet() {
-  EXTRA_SETTINGS=$'enable_damage = true\nenable_mod_channels = true\nchat_message_limit_per_10sec = 0' EXTRA_MODS=stage PASSWORD_AFTER=secret PACE=0.3 TAIL=5 \
+  EXTRA_SETTINGS=$'enable_damage = true\nenable_mod_channels = true\nchat_message_limit_per_10sec = 0' EXTRA_MODS=stage PASSWORD_AFTER=secret PACE=0.3 TAIL=3.5 \
     ./tools/wire/wire.sh "$cache/meet" "$cache/minetest_game" 100 singer tools/wire/meet.txt
 }
 client() { ./tools/client/run.sh "$cache/client" "$cache/minetest_game"; }
