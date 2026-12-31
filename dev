@@ -17,6 +17,7 @@
 #   load        let 10, 40 and 80 test clients walk around on each server, and measure what that costs
 #   wire        join both servers with the same client and compare every message they send
 #   play        the same while the client digs, places, crafts, cooks and fills in forms
+#   meet        the same with two players who fight, and a mod that sends everything a server can send
 #   client      let the official Luanti client join, dig and place on a hidden screen, and take pictures
 #   service     install as a systemd service in a folder of its own; crash, hang, back up and restore it
 #   install     put this build in place as services of the current user
@@ -121,6 +122,11 @@ wire() { ./tools/wire/wire.sh "$cache/wire" "$cache/minetest_game" 12 singer "ch
 # The player may use commands that give items, as often as it likes.
 play() { EXTRA_SETTINGS=$'default_privs = interact, shout, give, settime\nchat_message_limit_per_10sec = 0' PACE=0.3 TAIL=4 ./tools/wire/wire.sh "$cache/play" "$cache/minetest_game" 80 singer tools/wire/play.txt; }
 
+# The weather mod sends clouds every 8 seconds. The tail lets the recording end between two rounds of that.
+meet() {
+  EXTRA_SETTINGS=$'enable_damage = true\nenable_mod_channels = true\nchat_message_limit_per_10sec = 0' EXTRA_MODS=stage PASSWORD_AFTER=secret PACE=0.3 TAIL=5 \
+    ./tools/wire/wire.sh "$cache/meet" "$cache/minetest_game" 100 singer tools/wire/meet.txt
+}
 client() { ./tools/client/run.sh "$cache/client" "$cache/minetest_game"; }
 
 service() { ./tools/deploy/check.py "$cache/minetest_game" 31200; }
@@ -148,7 +154,7 @@ gate() { setup; together check tests build; together parity resave threads api n
 
 case ${1:-} in
   regenerate | speed) "$@" ;;
-  setup | check | build | reference | parity | api | nature | defs | resave | threads | explore | load | wire | play | client | service | install | gate) "$1" ;;
+  setup | check | build | reference | parity | api | nature | defs | resave | threads | explore | load | wire | play | meet | client | service | install | gate) "$1" ;;
   test) tests ;;
-  *) sed -n '2,23p' "$0"; exit 2 ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

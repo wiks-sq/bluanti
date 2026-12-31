@@ -296,25 +296,26 @@ function core.add_particle(t, vel, acc, time, size, collides, texture, player)
 	waiting[#waiting + 1] = { p.player, p.pos[1] * 10, p.pos[2] * 10, p.pos[3] * 10, data }
 end
 local function farthest() return (tonumber(core.settings:get("max_block_send_distance")) or 0) * 160 end
--- Sends each player the particles near them, in one message.
+-- Sends each player the particles near them: one message with those for this player alone, and one with those for all.
 function E.send_particles()
 	if #waiting == 0 then return end
 	local all, far, packed = waiting, farthest(), {}
 	waiting = {}
 	each_player(function(peer, s)
-		local mine = {}
-		for _, own in ipairs({ true, false }) do
+		for _, whose in ipairs({ s.name, "" }) do
+			local mine = {}
 			for i, p in ipairs(all) do
-				if (own and p[1] == s.name or not own and p[1] == "") and distance(s, p[2], p[3], p[4]) <= far then mine[#mine + 1] = i end
+				if p[1] == whose and distance(s, p[2], p[3], p[4]) <= far then mine[#mine + 1] = i end
+			end
+			if #mine > 0 then
+				-- Players who are together often see the same.
+				local key = table.concat(mine, " ")
+				packed[key] = packed[key] or core.compress(W.aside(function() for _, i in ipairs(mine) do W.long(all[i][5]) end end), "zstd")
+				message(0x64)
+				W.long(packed[key])
+				send(peer)
 			end
 		end
-		if #mine == 0 then return end
-		-- Players who are together often see the same.
-		local key = table.concat(mine, " ")
-		packed[key] = packed[key] or core.compress(W.aside(function() for _, i in ipairs(mine) do W.long(all[i][5]) end end), "zstd")
-		message(0x64)
-		W.long(packed[key])
-		send(peer)
 	end)
 end
 

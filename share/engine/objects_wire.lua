@@ -4,7 +4,8 @@ local ffi, bit, f32 = E.ffi, bit, E.f32
 local W = E.write
 local u8, u16, u32, float, text, long, flag, vec = W.u8, W.u16, W.u32, W.f32, W.text, W.long, W.flag, W.vec
 local message, send, aside = E.message, E.send, W.aside
-local pairs, ipairs, type, tonumber, abs, sqrt = pairs, ipairs, type, tonumber, math.abs, math.sqrt
+local pairs, ipairs, type, tonumber, abs, sqrt, min, max = pairs, ipairs, type, tonumber, math.abs, math.sqrt, math.min, math.max
+local sin, cos, asin, atan2, pi = math.sin, math.cos, math.asin, math.atan2, math.pi
 local objects, clients = E.objects, E.clients
 
 -- Kinds of messages about objects. See ActiveObjectCommand in Luanti.
@@ -99,12 +100,27 @@ local function write_animation(track, t)
 	u32(t.priority)
 	float(t.start_frame)
 end
+-- Angles go through a quaternion in Luanti, so the client gets the same turn in the form that has the smallest angles.
+-- Each step is rounded where C++ rounds.
+local function straighten(x, y, z)
+	local sr, cr, sp, cp, sy, cy = sin(x * 0.5), cos(x * 0.5), sin(y * 0.5), cos(y * 0.5), sin(z * 0.5), cos(z * 0.5)
+	local cpcy, spcy, cpsy, spsy = cp * cy, sp * cy, cp * sy, sp * sy
+	local X, Y, Z, W = f32(sr * cpcy - cr * spsy), f32(cr * spcy + sr * cpsy), f32(cr * cpsy - sr * spcy), f32(cr * cpcy + sr * spsy)
+	local scale = f32(1 / sqrt(f32(f32(f32(f32(X * X) + f32(Y * Y)) + f32(Z * Z)) + f32(W * W))))
+	X, Y, Z, W = f32(X * scale), f32(Y * scale), f32(Z * scale), f32(W * scale)
+	local test = 2 * f32(f32(Y * W) - f32(X * Z))
+	if abs(test - 1) <= 0.000001 then return 0, f32(pi / 2), f32(-2 * atan2(X, W)) end
+	if abs(test + 1) <= 0.000001 then return 0, f32(-pi / 2), f32(2 * atan2(X, W)) end
+	local xx, yy, zz, ww = f32(X * X), f32(Y * Y), f32(Z * Z), f32(W * W)
+	return f32(atan2(2 * f32(f32(Y * Z) + f32(X * W)), -xx - yy + zz + ww)), f32(asin(max(-1, min(1, test)))),
+		f32(atan2(2 * f32(f32(X * Y) + f32(Z * W)), xx - yy - zz + ww))
+end
 local function write_bone(name, b)
 	u8(BONE)
 	text(name)
 	vec(b.position.vec[1], b.position.vec[2], b.position.vec[3])
-	local r = b.rotation.vec
-	vec(r[1] * DEG, r[2] * DEG, r[3] * DEG)
+	local x, y, z = straighten(b.rotation.vec[1], b.rotation.vec[2], b.rotation.vec[3])
+	vec(x * DEG, y * DEG, z * DEG)
 	vec(b.scale.vec[1], b.scale.vec[2], b.scale.vec[3])
 	float(b.position.interpolation)
 	float(b.rotation.interpolation)
@@ -305,11 +321,11 @@ function E.tell_object(s, dtime)
 	if next(changed) then
 		if changed.properties then tell(s, write_properties, s) end
 		if changed.texture_mod then tell(s, write_texture_mod, s) end
+		if changed.physics then tell(s, write_physics, s) end
 		tell_rest(s, changed)
 	end
 	if s.player then
 		if changed.position then put_position(s, body, true, false) end
-		if changed.physics then tell(s, write_physics, s) end
 	else
 		tell_movement(s, body, dtime)
 	end

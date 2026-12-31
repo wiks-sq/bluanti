@@ -647,11 +647,14 @@ function methods.get_wielded_item(o)
 	local s = get(o, "get_wielded_item")
 	return s and E.wielded_item(s) or E.globals_item_stack()
 end
-function methods.set_wielded_item(o, item)
+function methods.set_wielded_item(o, item, still)
 	local s = get(o, "set_wielded_item")
 	if not s then return end
 	item = E.globals_item_stack(item)
-	return s.player and E.set_player_wields(s, item) or false
+	if not s.player or not E.set_player_wields(s, item) then return false end
+	-- Clients hear of it at once, `still` being whether the hand keeps still, and of what else changes with the step.
+	E.send_inventory(s, false, still)
+	return true
 end
 
 function methods.set_armor_groups(o, groups)

@@ -302,6 +302,8 @@ function core.create_detached_inventory_raw(name, player)
 	detached[name] = { inventory = {}, owner = player ~= nil and text(player, 2) or old and old.owner or "" }
 	local ref = E.inventory_ref("detached", name)
 	changed(ref)
+	-- Clients hear of it while it is still empty, and of what is put in with the step.
+	if E.detached_made then E.detached_made(name) end
 	return ref
 end
 function core.remove_detached_inventory_raw(name)

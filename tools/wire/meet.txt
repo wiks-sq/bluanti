@@ -1,0 +1,134 @@
+# What two players do in both servers for ./dev meet. The mod in tools/wire/stage has the acts.
+join dancer
+chat /stage places
+wait 1
+chat hello dancer
+as dancer chat hello singer
+as dancer chat /me dances
+chat /msg dancer psst
+chat /stage particles
+chat /stage spawners
+chat /stage sounds
+wait 1
+chat /stage no_spawners
+chat /stage quiet
+chat /stage sky
+chat /stage old_sky
+chat /stage camera
+chat /stage hud
+chat /stage moves
+# An entity that is dressed, attached, ridden, hit and killed.
+chat /stage things
+wait 1
+chat /stage dress
+wait 1
+chat /stage attach
+wait 1
+chat /stage ride
+wait 1
+chat /stage alight
+wait 1
+rightclick stage:thing
+as dancer punch stage:thing
+wait 1
+chat /stage hurt
+wait 1
+punch stage:thing
+wait 1
+as dancer punch stage:thing
+wait 1
+item 1
+use
+second
+item 0
+# Fighting: with a sword, too fast, without one, until somebody dies and comes back.
+punch dancer
+wait 1
+punch dancer
+wait 1
+item 3
+punch dancer
+wait 1
+item 0
+as dancer item 2
+as dancer punch singer
+wait 1
+rightclick dancer
+chat /stage heal
+chat /stage hide
+wait 1
+chat /stage show
+wait 1
+as dancer item 0
+as dancer punch singer
+wait 1
+as dancer punch singer
+wait 1
+as dancer punch singer
+wait 1
+as dancer punch singer
+wait 1
+as dancer punch singer
+wait 1
+as dancer punch singer
+wait 1
+fields __builtin:death btn_respawn=true
+wait 1
+# Mod channels: joining, talking, talking where nobody listens, leaving.
+channel join stage
+as dancer channel join stage
+channel say stage first
+chat /stage channel
+channel say stage second
+as dancer channel say stage third
+chat /stage speak
+channel say nowhere fourth
+channel join stage
+channel leave stage
+channel leave stage
+chat /stage no_channel
+as dancer channel leave stage
+# Files that come later, forms and inventories for one player.
+chat /stage media
+wait 1
+chat /stage who_has_media
+chat /stage hand
+chat /stage forms
+fields stage:form name=me ok=OK
+as dancer fields stage:form quit=true
+as dancer action Move 2 current_player main 2 detached:stage_bag main 1
+action Move 2 current_player main 2 detached:stage_bag main 1
+chat /stage no_bag
+chat /stage time
+# One digs and places, the other watches and takes what is left lying around.
+as dancer item 2
+as dancer place 2 15 66 2 16 66
+wait 1
+as dancer dig 2 16 66 2 17 66
+wait 1
+as dancer action Drop 1 current_player main 2
+wait 1
+as dancer place 2 15 66 2 16 66
+punch __builtin:item
+wait 1
+# Passwords: changing them with the wrong old one and with the right one.
+password wrong new
+wait 1
+password - secret
+wait 1
+# Leaving by oneself and against one's will, coming back, and those who may not come.
+chat /stage kick
+wait 1
+join dancer
+wait 1
+as dancer chat back again
+as dancer leave
+wait 1
+join Singer
+wait 1
+join no!name
+wait 1
+join dancer wrong
+wait 1
+chat still here
+wait 1

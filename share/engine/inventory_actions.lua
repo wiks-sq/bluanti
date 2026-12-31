@@ -390,8 +390,10 @@ E.on_message(0x31, function(c)
 	if kind ~= "Craft" then a.from_list, a.from_i = words[4] or "", short(number_in(words[5])) end
 	if moving then a.to, a.to_list, a.to_i = read_place(words[6] or "", s.name), words[7] or "", short(number_in(words[8])) end
 
-	-- Whatever happens, the client gets the lists again, because it may have guessed wrong.
+	-- Whatever happens, the client gets the lists again, because it may have guessed wrong. Not those of detached
+	-- inventories, which it does not guess about.
 	local function touch(place, list)
+		if place.kind == "detached" then return end
 		if place.kind ~= "player" or place.name == s.name then E.inventory_changed(place.ref) end
 		if place.kind == "player" and place.name == s.name and list then E.inventory_mispredicted(c.player, list) end
 	end

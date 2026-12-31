@@ -30,8 +30,10 @@ hours yet. See [PROGRESS.md](PROGRESS.md).
   from both servers, starting from a world that Luanti saved: it joins, digs, places, fills a chest, cooks, crafts, opens
   a door, writes a sign, pours water, drops items, eats, dies, and tries what is not allowed. Afterwards the real Luanti
   opens the worlds that both have saved, and they are the same to it. Where moving objects are on the way is not
-  compared here. The server listens on 127.0.0.1 unless `bind_address` says otherwise, and accepts protocol 54 only,
-  which is that of 5.18.
+  compared here. In a second play two players fight, die, trade blows with an entity, ride it, talk on mod channels,
+  change a password, are kicked and come back, while a mod sends particles, sounds, skies, HUDs, files and forms; each
+  player hears the same from both servers. The server listens on 127.0.0.1 unless `bind_address` says otherwise, and
+  accepts protocol 54 only, which is that of 5.18.
 
 ## Speed
 
@@ -86,8 +88,6 @@ sent the same number of new blocks (277 and 280 a second), and Luanti sent anoth
 ## Not supported yet
 
 - Rollback recording. Functions about it answer as in a server that has it turned off.
-- Fighting, particles, mod channels, attached objects and several players at once are written but not yet compared with
-  Luanti over the network.
 - The map generator v6. A world that was made with it is refused.
 - Schematic decorations roll their odds from a generator seeded per chunk. Luanti uses one seeded with the time, so
   its trees differ from run to run; the comparison uses a Luanti build patched to seed it per chunk as well.
@@ -141,6 +141,7 @@ Python 3.14.
 ./dev load         # measures both servers with 10, 40 and 80 players
 ./dev wire         # joins both servers with a test client and compares every message
 ./dev play         # the same while the client digs, places, crafts, cooks and fills in forms
+./dev meet         # the same with two players and a mod that sends everything a server can send
 ./dev client       # the official client joins on a hidden screen and takes pictures
 ./dev service      # installs a service in a folder of its own; crashes, hangs, backs up and restores it
 ./dev install      # puts this build in place as services of the current user

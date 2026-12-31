@@ -239,6 +239,9 @@ priv fn outing(slow: bool, far: i32, steps: u64) -> Vec<u64> {
                 w.outdate(p, false)
             }
         }
+        // As at the end of every step of the server.
+        let letters: Vec<Letter> = []
+        w.tell_edits(mut letters)
         let chosen: Vec<Choice> = []
         let changed = std.mem.take(mut w.map.changes)
         for i in 0..5u64 {
@@ -264,6 +267,34 @@ priv fn outing(slow: bool, far: i32, steps: u64) -> Vec<u64> {
     seen.sort()
     for name in seen { log.push(name) }
     log
+}
+
+test "clients hear of a changed node before its block changes as a whole" {
+    let world = Registry.new().finish(1, V7 {})
+    let w = Live.sketch(world, Pos.at(5, 5, 5), 31007)
+    let r = Pcg.new(1)
+    w.map = rough_world(mut r, w.world.nodes)
+    let block = Pos.at(0, 0, 0)
+    if w.map.find(block) == NOWHERE { let _ = w.map.insert(block, made_up(block)) }
+    w.audience.viewers.push(Viewer { peer: 2, angle: 1.4, range: 50 })
+    w.audience.viewers[0].sent.insert(place_key(block))
+    let letters: Vec<Letter> = []
+
+    // The node first, then the block: one message, and the block is needed again.
+    assert w.set_node(Pos.at(3, 4, 5), 200, 0, 0, NODE_ADDED)
+    w.outdate(block, false)
+    assert w.audience.viewers[0].has(block)
+    w.tell_edits(mut letters)
+    assert letters.len() == 1
+    assert !w.audience.viewers[0].has(block)
+
+    // The block first: the client gets it anew, so there is nothing to say about the node.
+    w.audience.viewers[0].sent.insert(place_key(block))
+    w.outdate(block, false)
+    assert !w.audience.viewers[0].has(block)
+    assert w.set_node(Pos.at(3, 4, 5), AIR, 0, 0, NODE_ADDED)
+    w.tell_edits(mut letters)
+    assert letters.len() == 1
 }
 
 test "eight places are in sight when each of them is" {

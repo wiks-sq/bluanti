@@ -6,7 +6,11 @@ client.py PORT NAME SECONDS OUT [--password P] [--do SCRIPT] [--media] [--host H
 SCRIPT is a file, or steps separated by ';'. Lines that start with # are left out. Each step runs PACE seconds after the one
 before unless `wait` says otherwise. `dig` takes a second:
   chat TEXT | pos X Y Z [PITCH YAW] | keys BITS | item N | wait S | dig X Y Z X2 Y2 Z2 (also startdig, enddig) | place X Y Z X2 Y2 Z2
-  punch ID | rightclick ID | use | action TEXT | fields FORM KEY=VALUE.. | node X Y Z KEY=VALUE.. | raw HEX
+  punch WHAT | rightclick WHAT | use | second | action TEXT | fields FORM KEY=VALUE.. | node X Y Z KEY=VALUE.. | raw HEX
+  channel join|leave NAME | channel say NAME TEXT | password OLD NEW | leave | join NAME [PASSWORD] | as NAME STEP
+WHAT is the number of an object or its name, for the one with that name that came last. `join` lets another player come, who is
+recorded in a file of their own (OUT.NAME.jsonl, OUT.NAME.2.jsonl when they come again), and `as` says who does a step: the
+first player if there is no `as`. A password - is an empty one.
 The FORM - is the player's own, the one of the inventory, and a VALUE has %20 for spaces. OUT gets one JSON object per line: {"t": seconds, "lane": n, "cmd": number, "data": hex}.
 """
 import argparse, hashlib, json, os, random, select, socket, struct, sys, time
@@ -116,6 +120,7 @@ class Player:
         self.start, self.joined, self.denied, self.blocks, self.files = time.monotonic(), None, None, 0, {}
         self.pos, self.pitch, self.yaw, self.keys, self.range = None, 0.0, 0.0, 0, 5
         self.next_pos, self.next_hello, self.item, self.got_media, self.wanted = 0, 0, 0, 0, 0
+        self.objects, self.pushed, self.new_password = {}, {}, None
         self.greet()
 
     def say(self, cmd, body=b"", lane=1, reliable=True): self.net.send(lane, struct.pack(">H", cmd) + body, reliable)
@@ -126,6 +131,15 @@ class Player:
 
     def secret(self, salt): return num(H(salt, H(self.name.lower() + b":" + self.password)))
 
+    def set_password(self):
+        salt = os.urandom(16)
+        self.say(0x50, text(salt) + text(raw(pow(2, self.secret(salt), N))) + bytes([not self.password]))
+
+    def prove_password(self):
+        self.a = num(os.urandom(32))
+        self.A = pow(2, self.a, N)
+        self.say(0x51, text(raw(self.A)) + b"\x01")
+
     def ready(self): self.say(0x43, bytes([5, 18, 1, 0]) + text(b"bluanti test client") + struct.pack(">H", 10))
 
     def handle(self, lane, m):
@@ -135,13 +149,11 @@ class Player:
         if cmd == 0x02:
             self.next_hello = float("inf")
             mechs = struct.unpack_from(">I", body, 5)[0]
-            if mechs & 4:
-                salt = os.urandom(16)
-                self.say(0x50, text(salt) + text(raw(pow(2, self.secret(salt), N))) + bytes([not self.password]))
-            else:
-                self.a = num(os.urandom(32))
-                self.A = pow(2, self.a, N)
-                self.say(0x51, text(raw(self.A)) + b"\x01")
+            if mechs & 4: self.set_password()
+            else: self.prove_password()
+        elif cmd == 0x04 and self.new_password is not None:
+            self.password, self.new_password = self.new_password, None
+            self.set_password()
         elif cmd == 0x60:
             n = struct.unpack_from(">H", body)[0]
             salt, B = body[2:2 + n], num(body[4 + n:])
@@ -173,6 +185,25 @@ class Player:
             self.pos = [v / 10 for v in struct.unpack_from(">3f", body)]
             self.pitch, self.yaw = struct.unpack_from(">2f", body, 12)
             if self.joined is None: self.joined = time.monotonic() - self.start
+        elif cmd == 0x2c:
+            # A file that a mod adds later: ask for it. What it is called and what it is for are in the message.
+            name = body[24:24 + struct.unpack_from(">H", body, 22)[0]]
+            self.pushed[name] = struct.unpack_from(">I", body, 25 + len(name))[0]
+            self.say(0x40, struct.pack(">H", 1) + text(name))
+        elif cmd == 0x38 and self.pushed:
+            # Each of these files is small, so it comes alone and whole.
+            name = body[10:10 + struct.unpack_from(">H", body, 8)[0]]
+            if name in self.pushed: self.say(0x41, struct.pack(">BI", 1, self.pushed.pop(name)))
+        elif cmd == 0x31:
+            gone = struct.unpack_from(">H", body)[0]
+            for i in struct.unpack_from(">%dH" % gone, body, 2): self.objects.pop(i, None)
+            at = 4 + 2 * gone
+            for _ in range(struct.unpack_from(">H", body, 2 + 2 * gone)[0]):
+                i, size = struct.unpack_from(">HxI", body, at)
+                n = struct.unpack_from(">H", body, at + 8)[0]
+                self.objects.pop(i, None)
+                self.objects[i] = body[at + 10:at + 10 + n].decode()
+                at += 7 + size
         elif cmd == 0x20:
             self.blocks += 1
             self.say(0x24, b"\x01" + body[:6], 2)
@@ -184,6 +215,13 @@ class Player:
 
     def interact(self, action, thing):
         self.say(0x39, struct.pack(">BH", action, self.item) + long_text(thing) + self.where(), 0)
+
+    def object(self, what):
+        """The number of an object with this name."""
+        if what.isdigit(): return struct.pack(">H", int(what))
+        known = [i for i, name in self.objects.items() if name == what]
+        if not known: sys.exit(f"{self.name.decode()} sees no {what}, only {sorted(set(self.objects.values()))}")
+        return struct.pack(">H", known[-1])
 
     def step(self, wait):
         for lane, m in self.net.pump(wait): self.handle(lane, m)
@@ -209,9 +247,20 @@ class Player:
         elif what == "enddig": self.interact(2, node(rest))
         elif what == "startdig": self.interact(0, node(rest))
         elif what == "place": self.interact(3, node(rest))
-        elif what == "punch": self.interact(0, b"\x00\x02" + struct.pack(">H", int(rest[0])))
-        elif what == "rightclick": self.interact(3, b"\x00\x02" + struct.pack(">H", int(rest[0])))
+        elif what == "punch": self.interact(0, b"\x00\x02" + self.object(rest[0]))
+        elif what == "rightclick": self.interact(3, b"\x00\x02" + self.object(rest[0]))
         elif what == "use": self.interact(4, b"\x00\x00")
+        elif what == "second": self.interact(5, b"\x00\x00")
+        elif what == "channel":
+            name = text(rest[1].encode())
+            if rest[0] == "say": self.say(0x19, name + text(" ".join(rest[2:]).encode()), 0)
+            else: self.say({"join": 0x17, "leave": 0x18}[rest[0]], name, 0)
+        elif what == "password":
+            self.password, self.new_password = (p.strip("-").encode() for p in rest)
+            self.prove_password()
+        elif what == "leave":
+            self.leave()
+            self.net.closed = True
         elif what == "action": self.say(0x31, " ".join(rest).encode(), 0)
         elif what in ("fields", "node"):
             head = struct.pack(">3h", *map(int, rest[:3])) + text(b"") if what == "node" else text(rest[0].strip("-").encode())
@@ -242,27 +291,49 @@ def main():
         with open(script) as f: script = ";".join(line for line in f.read().splitlines() if not line.startswith("#"))
     steps = []
     for words in filter(None, (s.split() for s in script.split(";"))):
-        if words[0] == "dig": steps += [["startdig", *words[1:]], ["wait", "1"], ["enddig", *words[1:]]]
-        else: steps.append(words)
-    with open(a.out, "w") as record:
-        player = Player(a.host, int(a.port), a.name, a.password, a.media, record, a.loss)
-        next_step = None
-        end = time.monotonic() + float(a.seconds)
-        while time.monotonic() < end and not player.net.closed and player.denied is None:
-            player.step(0.02)
-            if player.joined is None: continue
-            now = time.monotonic()
-            if next_step is None: next_step = now + 1
-            if steps and now >= next_step:
-                step = steps.pop(0)
-                if not steps and a.tail is not None: end = min(end, now + a.tail)
-                next_step = now + (float(step[1]) if step[0] == "wait" else a.pace)
-                if step[0] != "wait": player.do(step)
-        player.leave()
+        who = words[:2] if words[0] == "as" else []
+        words = words[len(who):]
+        if words[0] == "dig": steps += [[*who, "startdig", *words[1:]], ["wait", "1"], [*who, "enddig", *words[1:]]]
+        else: steps.append([*who, *words])
+    players, records, everybody = {}, [], []
+
+    def enter(name, password):
+        times = sum(p.name == name.encode() for p in everybody)
+        out = a.out if not players else f"{a.out.removesuffix('.jsonl')}.{name}{f'.{times + 1}' if times else ''}.jsonl"
+        records.append(open(out, "w"))
+        players[name] = Player(a.host, int(a.port), name, password, a.media, records[-1], a.loss)
+        everybody.append(players[name])
+
+    enter(a.name, a.password)
+    first, next_step = players[a.name], None
+    end = time.monotonic() + float(a.seconds)
+    while time.monotonic() < end and not first.net.closed and first.denied is None:
+        for player in players.values():
+            if not player.net.closed: player.step(0.02 / len(players))
+        # Nothing happens until everybody is there.
+        if any(player.joined is None and player.denied is None for player in players.values()): continue
+        now = time.monotonic()
+        if next_step is None: next_step = now + 1
+        if steps and now >= next_step:
+            step = steps.pop(0)
+            if not steps and a.tail is not None: end = min(end, now + a.tail)
+            next_step = now + (float(step[1]) if step[0] == "wait" else a.pace)
+            player = first
+            if step[0] == "as":
+                player, step = players[step[1]], step[2:]
+            if step[0] == "join":
+                # Whoever comes back is a new player with a record of their own.
+                enter(step[1], step[2].strip("-") if len(step) > 2 else "")
+                next_step = None
+            elif step[0] != "wait": player.do(step)
+    for player in players.values():
+        if not player.net.closed: player.leave()
+    for record in records: record.close()
     if steps: print(f"{len(steps)} steps were left, next: {' '.join(steps[0])}")
-    print(f"joined after {player.joined and round(player.joined, 2)} s, {player.blocks} blocks, {player.net.bytes} bytes"
-          + (f", denied: {player.denied}" if player.denied is not None else "") + (", closed by the server" if player.net.closed else ""))
-    return 0 if player.joined and not player.denied and not steps else 1
+    for player in everybody:
+        print(f"{player.name.decode()} joined after {player.joined and round(player.joined, 2)} s, {player.blocks} blocks, {player.net.bytes} bytes"
+              + (f", denied: {player.denied}" if player.denied is not None else "") + (", closed by the server" if player.net.closed else ""))
+    return 0 if all(player.joined or player.denied for player in everybody) and not first.denied and not steps else 1
 
 
 if __name__ == "__main__": sys.exit(main())

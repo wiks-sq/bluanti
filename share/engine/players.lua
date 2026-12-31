@@ -169,8 +169,10 @@ local function new_player(c)
 	if not known or abs(at[1]) > 310075 or abs(at[2]) > 310075 or abs(at[3]) > 310075 then at = { find_spawn() } end
 	local o = E.new_object(at[1], at[2], at[3], c.name)
 	if not o then return nil end
-	o.player, o.hp, o.breath, o.pitch, o.fields, o.inventory, o.dirty = c, s.hp, s.breath, s.pitch, s.fields, s.inventory, not known
+	o.player, o.hp, o.pitch, o.fields, o.inventory, o.dirty = c, s.hp, s.pitch, s.fields, s.inventory, not known
 	look_of_player(o.props)
+	-- A mod may have allowed more before, but its properties do not come back with the player.
+	o.breath = min(s.breath, o.props.breath_max)
 	E.apply_properties(E.body_of(o), o.props)
 	E.body_of(o).turned[1] = s.yaw
 	if not on("enable_damage") then o.armor.immortal = 1 end
@@ -344,6 +346,12 @@ local function send_detached(name, d, owner)
 	write_detached(name, d)
 	if owner == "" then return E.send_all(3) end
 	for _, c in pairs(E.clients) do if c.player and c.name == owner then send(c.peer) end end
+end
+function E.detached_made(name)
+	if E.loading then return end
+	local d = E.detached[name]
+	d.changed = false
+	send_detached(name, d, d.owner)
 end
 function E.detached_gone(name, owner) send_detached(name, nil, owner) end
 function E.send_detached_to(c)

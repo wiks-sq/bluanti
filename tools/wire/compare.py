@@ -5,7 +5,7 @@ Both files come from client.py. Messages are taken apart, and every difference i
 random numbers, is left out by name in `VARIES`. Exit code 1 when anything else differs. --saved-apart is for two worlds that were saved at
 different moments: how far furnaces are and the weather are left out too.
 """
-import json, re, struct, sys, zlib
+import itertools, json, re, struct, sys, zlib
 from compression import zstd
 
 
@@ -140,13 +140,13 @@ def media(r):
 
 
 def lists(data):
-    """An inventory by the names of its lists."""
-    out, name = {}, None
+    """An inventory by the names of its lists. What is in none of them is kept as "outside"."""
+    out, name = {"outside": []}, None
     for line in data.decode("latin1").split("\n"):
         if line.startswith(("List ", "KeepList ")):
             name = line.split(" ")[1]
             out[name] = []
-        if name: out[name].append(line)
+        out[name or "outside"].append(line)
         if line == "EndInventoryList" or line.startswith("KeepList "): name = None
     return out
 
@@ -174,6 +174,21 @@ def block(r):
     return where, {**head, "ids": b.raw(8192), "param1": b.raw(4096), "param2": b.raw(4096), "metadata": metadata(b), "tail": stream.unused_data.hex()}
 
 
+def particles(r):
+    """Every particle of a step, each taken for itself."""
+    b, out = Reader(zstd.decompress(r.long())), []
+    while b.left():
+        one = b.long()
+        # Up to the node: positions and times, texture, how it moves, animation, glow.
+        p = Reader(one)
+        p.take("3f3f3f2fB"), p.long(), p.take("2B")
+        p.raw({0: 0, 1: 8, 2: 6}[p.take("B")]), p.take("2B")
+        # Without a node (127, "ignore") Luanti sends whatever its memory held as the node's turn.
+        if p.take("H") == 127: one = one[:p.at] + b"\0" + one[p.at + 1:]
+        out.append(one.hex())
+    return out
+
+
 def properties(r):
     p = {"version": r.take("B"), "hp_max": r.take("H"), "physical": r.take("B"), "weight": r.take("I"), "collisionbox": r.take("6f"),
          "selectionbox": r.take("6f"), "pointable": r.take("B"), "visual": r.text(), "visual_size": r.take("3f"),
@@ -189,7 +204,10 @@ def without_dice(name, message):
     return message
 
 
-NAMES = {0x02: "HELLO", 0x03: "AUTH_ACCEPT", 0x20: "BLOCKDATA", 0x21: "ADDNODE", 0x22: "REMOVENODE", 0x27: "INVENTORY", 0x29: "TIME_OF_DAY",
+NAMES = {0x02: "HELLO", 0x04: "ACCEPT_SUDO_MODE", 0x05: "DENY_SUDO_MODE", 0x0a: "ACCESS_DENIED", 0x2b: "PLAYER_SPEED", 0x2c: "MEDIA_PUSH", 0x36: "FOV",
+         0x38: "MEDIA", 0x40: "STOP_SOUND", 0x48: "CAMERA", 0x4f: "SET_SKY", 0x50: "OVERRIDE_DAY_NIGHT_RATIO", 0x52: "EYE_OFFSET",
+         0x53: "DELETE_PARTICLESPAWNER", 0x55: "FADE_SOUND", 0x57: "MODCHANNEL_MSG", 0x58: "MODCHANNEL_SIGNAL", 0x5a: "SET_SUN", 0x5b: "SET_MOON",
+         0x5c: "SET_STARS", 0x5d: "MOVE_PLAYER_REL", 0x03: "AUTH_ACCEPT", 0x20: "BLOCKDATA", 0x21: "ADDNODE", 0x22: "REMOVENODE", 0x27: "INVENTORY", 0x29: "TIME_OF_DAY",
          0x2a: "CSM_RESTRICTION_FLAGS", 0x2f: "CHAT_MESSAGE", 0x31: "ACTIVE_OBJECT_REMOVE_ADD", 0x32: "ACTIVE_OBJECT_MESSAGES", 0x33: "HP",
          0x34: "MOVE_PLAYER", 0x3a: "NODEDEF", 0x3c: "ANNOUNCE_MEDIA", 0x3d: "ITEMDEF", 0x3f: "PLAY_SOUND", 0x41: "PRIVILEGES",
          0x42: "INVENTORY_FORMSPEC", 0x43: "DETACHED_INVENTORY", 0x44: "SHOW_FORMSPEC", 0x45: "MOVEMENT", 0x47: "ADD_PARTICLESPAWNER",
@@ -198,18 +216,21 @@ NAMES = {0x02: "HELLO", 0x03: "AUTH_ACCEPT", 0x20: "BLOCKDATA", 0x21: "ADDNODE",
          0x62: "MINIMAP_MODES", 0x63: "SET_LIGHTING", 0x64: "SPAWN_PARTICLE_BATCH"}
 READERS = {
     0x03: lambda r: {"position": r.take("3f"), "seed": r.take("Q"), "step": round(r.take("f"), 5), "ways": r.take("I")},
-    0x27: lambda r: lists(r.rest()),
+    0x27: lambda r: {**lists(r.long()), "hand stays still": r.take("B")},
     0x29: lambda r: {"time": r.take("H"), "speed": r.take("f")},
     0x2f: lambda r: {"head": r.take("BB"), "sender": r.wide(), "text": re.sub(r"max lag: [\d.e-]+s", "max lag: *", r.wide()), "clock": r.take("Q")},
     0x34: lambda r: {"position": r.take("3f"), "look": r.take("2f")},
     0x3a: node_definitions, 0x3c: media, 0x3d: item_definitions,
     0x41: lambda r: sorted(r.text() for _ in range(r.take("H"))),
-    0x43: lambda r: {"name": r.text(), "kept": r.take("B"), "size": r.take("H"), "lists": lists(r.rest())},
+    0x43: lambda r: {"name": r.text(), "kept": r.take("B"), **({"size": r.take("H"), "lists": lists(r.rest())} if r.left() else {})},
+    0x38: lambda r: {"part": r.take("2H"), "files": {r.text(): zstd.decompress(r.long()).hex() for _ in range(r.take("I"))}},
     0x59: lambda r: metadata(Reader(zlib.decompress(r.long())), True),
+    0x2c: lambda r: {"hash": r.text().encode("latin1").hex(), "name": r.text(), "kept": r.take("B"), "token": r.take("I")},
+    0x64: particles,
     0x44: lambda r: {"form": r.long().decode("latin1"), "name": r.text()},
 }
 # Different from run to run also with the same server. So is the "max lag" in the server's status, which `READERS` blanks.
-VARIES = {(0x29, "time"), (0x2f, "clock"), (0x34, "position"), (0x34, "look")}
+VARIES = {(0x29, "time"), (0x2c, "token"), (0x2f, "clock")}
 
 
 def show(v):
@@ -314,9 +335,10 @@ def unfold_inventories(side):
     known, out = {}, []
     for lane, data in side.get(0x27, []):
         v = understand(0x27, data)
+        still = v.pop("hand stays still")
         for name, lines in v.items():
             if lines == ["KeepList " + name]: v[name] = known.get(name, "never sent")
-        if v != known: out.append((lane, v))
+        if v != known: out.append((lane, {**v, "hand stays still": still}))
         known = v
     if out: side[0x27] = out
 
@@ -339,6 +361,8 @@ def objects(side):
         return True
     def said(message):
         cmd, rest = message[0], message[1:]
+        # Groups come in the order of a hash table.
+        if cmd == 5: return [COMMANDS[cmd], (lambda g: {g.text(): g.take("H") for _ in range(g.take("H"))})(Reader(rest))]
         return [COMMANDS[cmd], (properties(Reader(rest)) if cmd == 0 else rest.hex())] if cmd != 1 else None
     for _, cmd, data in side:
         r = Reader(data)
@@ -361,6 +385,14 @@ def objects(side):
             for m in all: news(i, m)
             known[i] = [["appears", kind, player, own == i, hp, [round(c / 10) for c in place] if player else None], *all]
             out.setdefault(name, []).append(known[i])
+    for lives in out.values(): lives[:] = [bones_in_order(life) for life in lives]
+    return out
+
+
+def bones_in_order(life):
+    """Bones that change in one step come in the order of a C++ hash table in Luanti, so those next to each other are sorted."""
+    out = []
+    for is_bone, group in itertools.groupby(life, lambda m: m[0] == "bone"): out += sorted(group) if is_bone else group
     return out
 
 

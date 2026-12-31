@@ -80,6 +80,8 @@ pub struct Audience {
 pub const NODE_ADDED: i32 = 0
 pub const NODE_SWAPPED: i32 = 1
 pub const NODE_REMOVED: i32 = 2
+/// Not a node: all of a block changed. `param1` is 1 when clients may get it a little later.
+priv const BLOCK_CHANGED: i32 = 3
 
 fn length(v: [f32; 3]) -> f32 { std.f32.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) }
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
@@ -240,10 +242,16 @@ pub fn Viewer.lacks(mut v: Viewer, p: Pos, dense: Option<i32>) {
     v.nearest = std.num.min(v.nearest, d)
 }
 
-/// All clients need this block again.
+/// All clients need this block again. They still hear of the nodes that changed before it in this step, because they had
+/// the block then.
 pub fn Live.outdate(mut w: Live, p: Pos, can_wait: bool) {
-    let dense: Option<i32> = if can_wait { .Some(w.audience.manners.far_dense) } else { .None }
-    for i in 0..w.audience.viewers.len() { w.audience.viewers[i].lacks(p, dense) }
+    if w.audience.edits.is_empty() { w.audience.all_lack(p, can_wait) } else {
+        w.audience.edits.push(Edit { at: p, kind: BLOCK_CHANGED, id: 0, param1: if can_wait { 1 } else { 0 }, param2: 0, from: 0, to: 0 })
+    }
+}
+priv fn Audience.all_lack(mut a: Audience, p: Pos, can_wait: bool) {
+    let dense: Option<i32> = if can_wait { .Some(a.manners.far_dense) } else { .None }
+    for i in 0..a.viewers.len() { a.viewers[i].lacks(p, dense) }
 }
 
 /// Remembers a changed node until [[Live.tell_edits]]. The blocks it changed are added with [[Audience.edited_too]].
@@ -264,8 +272,12 @@ pub fn Live.tell_edits(mut w: Live, mut out: Vec<Letter>) {
     let edits = std.mem.take(mut w.audience.edits)
     let edited = std.mem.take(mut w.audience.edited)
     // When much changes at once, clients that are not close get whole blocks.
-    let near: f32 = if edits.len() >= 4 { 50.0 } else { 300.0 }
+    let near: f32 = if edits.count({ e => e.kind != BLOCK_CHANGED }) >= 4 { 50.0 } else { 300.0 }
     for e in edits {
+        if e.kind == BLOCK_CHANGED {
+            w.audience.all_lack(e.at, e.param1 == 1)
+            continue
+        }
         let at = [e.at.x.to_f32() * 10.0, e.at.y.to_f32() * 10.0, e.at.z.to_f32() * 10.0]
         let to: Vec<u16> = []
         for i in 0..w.audience.viewers.len() {
