@@ -1,0 +1,244 @@
+/// Which blocks are awake: those near players and those that mods keep loaded. Objects, timers and everything else that
+/// happens by itself only happen there.
+namespace bluanti
+
+pub struct Active {
+    /// Awake blocks in order of x, y, z.
+    pub list: Vec<Pos> = []
+    /// Blocks that mods keep awake, in the same order.
+    pub forced: Vec<Pos> = []
+    /// Blocks that fell asleep or woke up in the last update and still have to hear about it.
+    pub slept: Vec<Pos> = []
+    pub woken: Vec<Pos> = []
+    /// How far the current pass over all blocks has come.
+    pub at: u64 = 0
+}
+
+/// How long a block may be awake before its time is written to disk, in seconds.
+priv const RESAVE: u32 = 60
+
+@inline
+priv fn key(p: Pos) -> u64 { ((p.x + 32768).to_u64() << 32) | ((p.y + 32768).to_u64() << 16) | (p.z + 32768).to_u64() }
+
+/// Where `p` is in an ordered list, or where it belongs.
+priv fn place_in(list: [Pos], p: Pos) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = list.len()
+    let k = key(p)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if key(list[mid]) < k { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < list.len() && list[lo] == p)
+}
+
+priv fn put_in(mut list: Vec<Pos>, p: Pos) {
+    let (at, there) = place_in(list, p)
+    if !there { list.insert(at, p) ?? () }
+}
+
+priv fn take_from(mut list: Vec<Pos>, p: Pos) {
+    let (at, there) = place_in(list, p)
+    if there { let _ = list.remove(at) ?? p }
+}
+
+pub fn Active.has(a: Active, block: Pos) -> bool {
+    let (_, there) = place_in(a.list, block)
+    there
+}
+
+pub fn Active.force(mut a: Active, block: Pos, on: bool) { if on { put_in(mut a.forced, block) } else { take_from(mut a.forced, block) } }
+
+/// Those of the ordered list `a` that are not in the ordered list `b`.
+priv fn without(a: [Pos], b: [Pos]) -> Vec<Pos> {
+    let out: Vec<Pos> = []
+    let j: u64 = 0
+    for p in a {
+        while j < b.len() && key(b[j]) < key(p) { j += 1 }
+        if j == b.len() || b[j] != p { out.push(p) }
+    }
+    out
+}
+
+/// Works out anew which blocks are awake, with `range` blocks around each of the players' blocks.
+pub fn Active.update(mut a: Active, players: [Pos], range: i32) {
+    let keys: Vec<u64> = []
+    for p in a.forced { keys.push(key(p)) }
+    for p in players {
+        for dx in -range..range + 1 { for dy in -range..range + 1 { for dz in -range..range + 1 {
+            let q = Pos.at(p.x + dx, p.y + dy, p.z + dz)
+            // Luanti rounds the distance down.
+            if dx * dx + dy * dy + dz * dz < (range + 1) * (range + 1) && !beyond(q, 32767) { keys.push(key(q)) }
+        } } }
+    }
+    keys.sort()
+    let new: Vec<Pos> = []
+    let last: u64 = 0xffff_ffff_ffff_ffff
+    for k in keys {
+        if k != last { new.push(Pos.at((k >> 32).to_i32() - 32768, (k >> 16 & 0xffff).to_i32() - 32768, (k & 0xffff).to_i32() - 32768)) }
+        last = k
+    }
+    a.slept = without(a.list, new)
+    a.woken = without(new, a.list)
+    a.list = new
+    a.at = 0
+}
+
+/// Tells the blocks that fell asleep when that was.
+pub fn Live.note_slept(mut w: Live, now: u32) {
+    for p in std.mem.take(mut w.active.slept) {
+        let slot = w.map.find(p)
+        if slot == NOWHERE { continue }
+        w.map.blocks[slot.to_u64()].stamp = now
+        w.map.blocks[slot.to_u64()].stale = true
+    }
+}
+
+/// A block that just woke up, with its objects still asleep.
+pub struct Woken { pub at: Pos, pub stamp: u32, pub away: u32, pub sleepers: Vec<Sleeper> }
+
+/// The next block to wake up. Those that are not in memory are requested and stay asleep.
+pub fn Live.wake_next(mut w: Live, now: u32, cleared: u32) -> Option<Woken> {
+    while w.active.at < w.active.woken.len() {
+        let p = w.active.woken[w.active.at]
+        w.active.at += 1
+        let slot = w.map.find(p)
+        if slot == NOWHERE {
+            take_from(mut w.active.list, p)
+            w.wanted.push(Wanted { at: p, ticket: 0 })
+            continue
+        }
+        let s = slot.to_u64()
+        let stamp = w.map.blocks[s].stamp
+        let known = stamp != 0xffff_ffff
+        if known && stamp < cleared { w.map.blocks[s].sleepers.clear() }
+        w.map.blocks[s].stamp = now
+        return .Some(Woken { at: p, stamp, away: if known && now > stamp { now - stamp } else { 0 }, sleepers: w.take_sleepers(s) })
+    }
+    .None
+}
+
+/// Takes the objects out of a block, to be brought to life.
+priv fn Live.take_sleepers(mut w: Live, s: u64) -> Vec<Sleeper> {
+    if w.map.blocks[s].sleepers.len() > w.crowd {
+        w.trouble_soft = .Some("suspiciously large amount of objects detected: ${w.map.blocks[s].sleepers.len()} in (${w.map.places[s].x},${w.map.places[s].y},${w.map.places[s].z}); removing all of them.")
+        w.map.blocks[s].sleepers.clear()
+        w.map.blocks[s].dirty = true
+    }
+    std.mem.take(mut w.map.blocks[s].sleepers)
+}
+
+/// A timer that ended, in the node at `at`.
+@derive(Copy)
+pub struct Rung { pub at: Pos, pub timeout: f32, pub elapsed: f32 }
+
+/// Lets the clock of a block run and collects the timers that end, first to last.
+pub fn Block.run_clock(mut b: Block, place: Pos, seconds: f32, mut out: Vec<Rung>) {
+    b.clock += seconds.to_f64()
+    if b.timers.is_empty() || b.clock < b.next_due { return }
+    let left: Vec<NodeTimer> = []
+    let ended: Vec<NodeTimer> = []
+    let next = 1.0e300
+    for t in b.timers {
+        if t.due <= b.clock { ended.push(t) } else {
+            next = std.num.min(next, t.due)
+            left.push(t)
+        }
+    }
+    // Stable, so timers that end at the same moment keep their order.
+    ended.sort_by({ x, y => if x.due < y.due { .Less } else if x.due > y.due { .Greater } else { .Equal } })
+    b.timers = left
+    b.next_due = next
+    for t in ended { out.push(Rung { at: node_in(place, t.at.to_u64()), timeout: t.timeout.to_f32(), elapsed: t.timeout.to_f32() + (b.clock - t.due).to_f32() }) }
+}
+
+/// Lets the clocks run in the awake blocks from the current one on, up to a block where timers end.
+pub fn Live.next_timers(mut w: Live, now: u32, seconds: f32) -> Vec<Rung> {
+    let out: Vec<Rung> = []
+    while w.active.at < w.active.list.len() && out.is_empty() {
+        let p = w.active.list[w.active.at]
+        w.active.at += 1
+        let slot = w.map.find(p)
+        if slot == NOWHERE { continue }
+        let s = slot.to_u64()
+        w.map.blocks[s].stamp = now
+        if w.map.blocks[s].saved_stamp == 0xffff_ffff || now > w.map.blocks[s].saved_stamp + RESAVE { w.map.blocks[s].stale = true }
+        w.map.blocks[s].run_clock(p, seconds, mut out)
+    }
+    out
+}
+
+// How blocks remember the objects in them ------------------------------------------------------------------------------
+
+/// Whether an awake object `id` is written down in the block at `p`; see [[Block.awake]].
+priv fn Block.find_awake(b: Block, id: u32) -> Option<u64> {
+    for i in 0..b.awake.len() { if b.awake[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Writes down an object that is awake, so that it survives a crash.
+pub fn Live.remember(mut w: Live, p: Pos, id: u32, move o: Sleeper, changed: bool) -> bool needs { std.sys.Fs } {
+    if beyond(p, WORLD_END / 16) { return false }
+    let s = w.fetch_or_make(p).to_u64()
+    match w.map.blocks[s].find_awake(id) {
+        .Some(i) => w.map.blocks[s].awake[i].body = o
+        .None => w.map.blocks[s].awake.push(Awake { id, body: o })
+    }
+    if changed { w.map.blocks[s].dirty = true }
+    true
+}
+
+/// Strikes out an object that is awake. With `load` its block is read from disk for that.
+pub fn Live.strike(mut w: Live, p: Pos, id: u32, load: bool) -> bool needs { std.sys.Fs } {
+    let slot = if load { w.fetch(p) } else { w.map.find(p) }
+    if slot == NOWHERE { return false }
+    let s = slot.to_u64()
+    w.map.blocks[s].awake.retain { a => a.id != id }
+    w.map.blocks[s].dirty = true
+    true
+}
+
+/// Puts an object to sleep in the block at `to`. When it was written down in the block at `from`, that goes away.
+pub fn Live.lay_down(mut w: Live, from: Option<Pos>, to: Pos, id: u32, move o: Sleeper) -> bool needs { std.sys.Fs } {
+    let changed = true
+    if from is .Some(p) {
+        let slot = w.fetch(p)
+        if slot != NOWHERE {
+            let b: view Block = w.map.blocks[slot.to_u64()]
+            if b.find_awake(id) is .Some(i) {
+                let old: view Sleeper = b.awake[i].body
+                let dx = old.pos[0] - o.pos[0]
+                let dy = old.pos[1] - o.pos[1]
+                let dz = old.pos[2] - o.pos[2]
+                // A tenth of a node is not worth saving.
+                if p == to && old.data == o.data && dx * dx + dy * dy + dz * dz < 1.0 { changed = false }
+            }
+        }
+        if slot != NOWHERE {
+            w.map.blocks[slot.to_u64()].awake.retain { a => a.id != id }
+            if changed { w.map.blocks[slot.to_u64()].dirty = true }
+        }
+    }
+    if beyond(to, WORLD_END / 16) { return false }
+    let s = w.fetch_or_make(to).to_u64()
+    if w.map.blocks[s].sleepers.len() >= w.crowd { return false }
+    w.map.blocks[s].sleepers.push(o)
+    if changed { w.map.blocks[s].dirty = true }
+    true
+}
+
+/// Removes the objects from a block that is only on disk. Returns how many there were.
+pub fn Live.clear_on_disk(mut w: Live, p: Pos) -> u64 needs { std.sys.Fs } {
+    let slot = w.load(p)
+    if slot == NOWHERE { return 0 }
+    let s = slot.to_u64()
+    let had = w.map.blocks[s].sleepers.len()
+    if had > 0 {
+        w.map.blocks[s].sleepers.clear()
+        w.map.blocks[s].dirty = true
+        return had
+    }
+    // Nothing to change, so it need not stay in memory.
+    let _ = w.map.take(slot)
+    0
+}

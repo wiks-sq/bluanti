@@ -12,6 +12,7 @@ pub extern service LuaVm {
     fn mail(text: [u8]) = "lu_mail"
     fn show_block(slot: u32, ids: [u16], light: [u8], param2: [u8]) -> i32 = "lu_show_block"
     fn show_table(keys: [u64], slots: [u32], version: u32) = "lu_show_table"
+    fn show_bodies(list: [Body]) = "lu_show_bodies"
     fn mail_length() -> u64 = "lu_mail_length"
     fn mail_copy(mut out: [u8]) = "lu_mail_copy"
 }

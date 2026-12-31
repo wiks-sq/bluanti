@@ -1,0 +1,291 @@
+/// How objects move and what stops them, ported from Luanti's `collision.cpp` with all its corners, because games
+/// are tuned to them. All numbers are single precision, in tenths of a node.
+namespace bluanti
+
+/// A box in the way of a moving object.
+@derive(Copy)
+pub struct Obstacle {
+    pub box: Box
+    /// Where the node is, or the number of the object in `x`.
+    pub at: Pos
+    pub bounce: u8
+    pub is_object: bool
+    /// Nobody knows what is there, so nothing gets in.
+    pub unknown: bool
+    pub climbed: bool
+}
+
+/// One collision, as mods hear of it.
+@derive(Copy)
+pub struct Bump { pub axis: u32, pub is_object: bool, pub at: Pos, pub pos: [f32; 3], pub old_speed: [f32; 3], pub speed: [f32; 3] }
+
+pub struct Moved { pub on_ground: bool = false, pub on_object: bool = false, pub bumps: Vec<Bump> = [] }
+
+priv const STILL: [f32; 3] = [0.0; 3]
+/// The longest step Luanti simulates, in seconds.
+priv const LONGEST: f32 = 2.5
+
+/// Cuts a speed to its limits and to whole ten-thousandths. The way over whole numbers loses the sign of zero, as it does in
+/// Luanti, which is compiled with -ffast-math.
+@inline
+priv fn cut(v: f32) -> f32 { (std.num.max(std.num.min(v, 5000.0), -5000.0) * 10000.0).to_i32().to_f32() / 10000.0 }
+@inline
+priv fn cut3(v: [f32; 3]) -> [f32; 3] { [cut(v[0]), cut(v[1]), cut(v[2])] }
+/// `v` plus `t` times `d`.
+@inline
+priv fn along(v: [f32; 3], d: [f32; 3], t: f32) -> [f32; 3] { [v[0] + d[0] * t, v[1] + d[1] * t, v[2] + d[2] * t] }
+/// Speed in the middle of a step of `t` seconds.
+@inline
+priv fn average(speed: [f32; 3], pull: [f32; 3], t: f32) -> [f32; 3] {
+    [speed[0] + pull[0] * 0.5 * t, speed[1] + pull[1] * 0.5 * t, speed[2] + pull[2] * 0.5 * t]
+}
+@inline
+priv fn Box.shifted(b: Box, p: [f32; 3]) -> Box {
+    Box { lo: [b.lo[0] + p[0], b.lo[1] + p[1], b.lo[2] + p[2]], hi: [b.hi[0] + p[0], b.hi[1] + p[1], b.hi[2] + p[2]] }
+}
+
+/// The node at a position, with 16 bits as in Luanti.
+@inline
+@overflow(wrap)
+pub fn node_near(v: f32) -> i32 {
+    let n = ((if v > 0.0 { v + 5.0 } else { v - 5.0 }) / 10.0).to_i32()
+    n << 16 >> 16
+}
+
+priv const NO_AXIS: u32 = 3
+
+/// The axis along which a moving box hits a resting one and after how many seconds, if that is before `limit`.
+@inline
+priv fn first_touch(still: Box, moving: Box, speed: [f32; 3], limit: f32) -> (u32, f32) {
+    let sizes: [f32; 3] = [0.0; 3]
+    let time = limit
+    for i in 0..3u64 { sizes[i] = (moving.hi[i] - moving.lo[i]) + (still.hi[i] - still.lo[i]) }
+    for (a, b, c) in [(1u64, 0u64, 2u64), (0u64, 1u64, 2u64), (2u64, 0u64, 1u64)] {
+        if speed[a] == 0.0 { continue }
+        let gap = (std.num.max(moving.hi[a], still.hi[a]) - std.num.min(moving.lo[a], still.lo[a])) - sizes[a]
+        time = gap / std.f32.abs(speed[a])
+        if !(time <= limit) { return (NO_AXIS, time) }
+        let t = std.num.max(time, 0.0)
+        let margin = std.num.max(-0.5 * (still.hi[a] - still.lo[a]), -2.0)
+        if !((speed[a] > 0.0 && still.lo[a] - moving.hi[a] > margin) || (speed[a] < 0.0 && moving.lo[a] - still.hi[a] > margin)) { continue }
+        if std.num.max(moving.hi[b] + speed[b] * t, still.hi[b]) - std.num.min(moving.lo[b] + speed[b] * t, still.lo[b]) - sizes[b] < 0.0
+            && std.num.max(moving.hi[c] + speed[c] * t, still.hi[c]) - std.num.min(moving.lo[c] + speed[c] * t, still.lo[c]) - sizes[c] < 0.0 {
+            return (a.to_u32(), time)
+        }
+    }
+    (NO_AXIS, time)
+}
+
+/// Whether there is no room to lift a box by `rise`.
+priv fn hits_ceiling(near: [Obstacle], b: Box, rise: f32) -> bool {
+    for o in near {
+        let s = o.box
+        if b.hi[1] <= s.lo[1] && b.hi[1] + rise > s.lo[1] && b.lo[0] < s.hi[0] && b.hi[0] > s.lo[0] && b.lo[2] < s.hi[2] && b.hi[2] > s.lo[2] { return true }
+    }
+    false
+}
+
+@inline
+priv fn cube_at(p: Pos) -> Box {
+    let x = p.x.to_f32() * 10.0
+    let y = p.y.to_f32() * 10.0
+    let z = p.z.to_f32() * 10.0
+    Box { lo: [x - 5.0, y - 5.0, z - 5.0], hi: [x + 5.0, y + 5.0, z + 5.0] }
+}
+
+/// Collects the boxes of all nodes between two corners. False when nothing there is in memory.
+@overflow(wrap)
+priv fn gather_nodes(m: WorldMap, shapes: Shapes, lo: Pos, hi: Pos, mut boxes: Vec<Box>, mut out: Vec<Obstacle>) -> bool {
+    let known = false
+    for z in lo.z..hi.z + 1 { for y in lo.y..hi.y + 1 {
+        let x = lo.x
+        while x <= hi.x {
+            let block = Pos.at(x >> 4, y >> 4, z >> 4)
+            let slot = m.find(block)
+            let last = std.num.min(block.x * 16 + 15, hi.x)
+            if slot == NOWHERE {
+                let a = cube_at(Pos.at(x, y, z))
+                a.hi[0] = cube_at(Pos.at(block.x * 16 + 15, y, z)).hi[0]
+                out.push(Obstacle { box: a, at: Pos.at(x, y, z), bounce: 0, is_object: false, unknown: true, climbed: false })
+                x = last + 1
+                continue
+            }
+            let b: view Block = m.blocks[slot.to_u64()]
+            let i = within(Pos.at(x, y, z))
+            while x <= last {
+                let id = b.ids[i]
+                let at = Pos.at(x, y, z)
+                let which = shapes.which[id.to_u64()]
+                if id == IGNORE {
+                    out.push(Obstacle { box: cube_at(at), at, bounce: 0, is_object: false, unknown: true, climbed: false })
+                } else {
+                    known = true
+                    if which == CUBE {
+                        out.push(Obstacle { box: cube_at(at), at, bounce: 0, is_object: false, unknown: false, climbed: false })
+                    } else if which != PASSABLE { gather_form(m, shapes, at, id, b.param2[i], mut boxes, mut out) }
+                }
+                x += 1
+                i += 1
+            }
+        }
+    } }
+    known
+}
+
+/// The bits of the sides on which a node connects to its neighbours.
+pub fn joined_sides(m: WorldMap, shapes: Shapes, at: Pos, id: u16) -> u8 {
+    let near: u8 = 0
+    let bit: u8 = 1
+    for d in [Pos.at(0, 1, 0), Pos.at(0, -1, 0), Pos.at(0, 0, -1), Pos.at(-1, 0, 0), Pos.at(0, 0, 1), Pos.at(1, 0, 0)] {
+        let p = at.plus(d)
+        let slot = m.find(block_of(p))
+        let other = if slot == NOWHERE { IGNORE } else { m.blocks[slot.to_u64()].ids[within(p)] }
+        let param2: u8 = if slot == NOWHERE { 0 } else { m.blocks[slot.to_u64()].param2[within(p)] }
+        if shapes.connects(id, other, param2, bit) { near = near | bit }
+        bit = bit << 1
+    }
+    near
+}
+
+priv fn gather_form(m: WorldMap, shapes: Shapes, at: Pos, id: u16, param2: u8, mut boxes: Vec<Box>, mut out: Vec<Obstacle>) {
+    let f: view Form = shapes.form(shapes.which[id.to_u64()])
+    if !f.walkable { return }
+    boxes.clear()
+    f.boxes(param2, if f.joins { joined_sides(m, shapes, at, id) } else { 0 }, mut boxes)
+    let middle = [at.x.to_f32() * 10.0, at.y.to_f32() * 10.0, at.z.to_f32() * 10.0]
+    for b in boxes { out.push(Obstacle { box: b.shifted(middle), at, bounce: f.bounce, is_object: false, unknown: false, climbed: false }) }
+}
+
+/// Collects the boxes of objects that `id` can bump into on its way.
+priv fn gather_objects(bodies: Bodies, id: u32, b: Box, pos: [f32; 3], way: [f32; 3], mut out: Vec<Obstacle>) {
+    let lo: [f32; 3] = [0.0; 3]
+    let hi: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        lo[i] = pos[i] + b.lo[i] - 15.0 + std.num.min(way[i], 0.0)
+        hi[i] = pos[i] + b.hi[i] + 15.0 + std.num.max(way[i], 0.0)
+    }
+    for other in bodies.within(lo, hi) {
+        let o: view Body = bodies.list[other.to_u64()]
+        // Not itself, and not what is attached to it.
+        if other == id || o.parent == id || o.flags & (BUMPS | PHYSICAL) != BUMPS | PHYSICAL { continue }
+        let c = Box { lo: o.box_lo, hi: o.box_hi }
+        for i in 0..3u64 {
+            c.lo[i] = c.lo[i] * 10.0 + o.pos[i]
+            c.hi[i] = c.hi[i] * 10.0 + o.pos[i]
+        }
+        out.push(Obstacle { box: c, at: Pos.at(other.to_i32(), 0, 0), bounce: 0, is_object: true, unknown: false, climbed: false })
+    }
+}
+
+/// An object on the move.
+@derive(Copy)
+pub struct Mover { pub id: u32, pub box: Box, pub step_height: f32, pub step_mode: u32, pub meets_objects: bool, pub pos: [f32; 3], pub speed: [f32; 3] }
+
+/// Moves an object for `time` seconds with the given acceleration.
+pub fn move_object(m: WorldMap, shapes: Shapes, mut bodies: Bodies, mut o: Mover, pull0: [f32; 3], time: f32, mut result: Moved) {
+    result.on_ground = false
+    result.on_object = false
+    result.bumps.clear()
+    if o.speed == STILL && pull0 == STILL { return }
+    let dtime = std.num.min(time, LONGEST)
+    let pull = pull0
+    // Rising and then falling is done in two steps.
+    let peak: f32 = 1.0e30
+    for i in 0..3u64 { if pull[i] * o.speed[i] < -0.01 { peak = std.num.min(peak, -o.speed[i] / pull[i]) } }
+    if peak < dtime {
+        move_object(m, shapes, mut bodies, mut o, pull, peak, mut result)
+        dtime -= peak
+    }
+    let going = cut3(average(o.speed, pull, dtime))
+    let near = std.mem.take(mut bodies.near)
+    let boxes = std.mem.take(mut bodies.boxes)
+    near.clear()
+    let goal = along(o.pos, going, dtime)
+    let lo = Pos.at(node_near(std.num.min(o.pos[0], goal[0]) + o.box.lo[0]) - 1, node_near(std.num.min(o.pos[1], goal[1]) + 0.01 * 10.0 + o.box.lo[1]) - 1, node_near(std.num.min(o.pos[2], goal[2]) + o.box.lo[2]) - 1)
+    let hi = Pos.at(node_near(std.num.max(o.pos[0], goal[0]) + o.box.hi[0]) + 1, node_near(std.num.max(o.pos[1], goal[1]) + o.box.hi[1]) + 1, node_near(std.num.max(o.pos[2], goal[2]) + o.box.hi[2]) + 1)
+    let known = gather_nodes(m, shapes, lo, hi, mut boxes, mut near)
+    if known {
+        if o.meets_objects && bodies.count > 1 { gather_objects(bodies, o.id, o.box, o.pos, [going[0] * dtime, going[1] * dtime, going[2] * dtime], mut near) }
+        slide(mut near, mut o, pull, going, dtime, mut result)
+    } else { o.speed = STILL }
+    bodies.near = move near
+    bodies.boxes = move boxes
+}
+
+priv fn slide(mut near: Vec<Obstacle>, mut o: Mover, pull0: [f32; 3], going0: [f32; 3], time: f32, mut result: Moved) {
+    let dtime = time
+    let pull = pull0
+    let going = going0
+    // Luanti gives up after 100 collisions too.
+    for _ in 0..100 {
+        let moving = o.box.shifted(o.pos)
+        let axis = NO_AXIS
+        let soonest = dtime
+        let hit: u64 = 0
+        for i in 0..near.len() {
+            if near[i].climbed { continue }
+            let (a, t) = first_touch(near[i].box, moving, going, soonest)
+            if a == NO_AXIS || t >= soonest { continue }
+            soonest = t
+            axis = a
+            hit = i
+        }
+        if axis == NO_AXIS {
+            o.pos = along(o.pos, going, dtime)
+            o.speed = cut3(along(o.speed, pull, dtime))
+            break
+        }
+        let there = near[hit]
+        let climbs = false
+        if axis != 1 {
+            // A step is looked at from a little further on.
+            let ahead = soonest + 0.1 * std.f32.abs(dtime - soonest)
+            let b = moving
+            for i in [0u64, 2u64] {
+                b.lo[i] += going[i] * ahead
+                b.hi[i] += going[i] * ahead
+            }
+            climbs = moving.lo[1] < there.box.hi[1] && moving.lo[1] + o.step_height > there.box.hi[1] && !hits_ceiling(near, b, there.box.hi[1] - moving.lo[1])
+        }
+        if soonest > 0.0 {
+            going = average(o.speed, pull, soonest)
+            o.pos = along(o.pos, going, soonest)
+            o.speed = cut3(along(o.speed, pull, soonest))
+            dtime -= soonest
+        }
+        let old_speed = o.speed
+        let i = axis.to_u64()
+        if climbs && (o.step_mode == 0 || o.step_mode == 1 && o.speed[1] <= 0.0 || o.step_mode == 2 && o.speed[1] == 0.0) {
+            near[hit].climbed = true
+        } else {
+            let bounce = -(there.bounce.to_f32()) / 100.0
+            let v = if o.speed[i] != 0.0 { o.speed[i] } else { going[i] }
+            if v != 0.0 { o.pos[i] = if v < 0.0 { there.box.hi[i] - o.box.lo[i] } else { there.box.lo[i] - o.box.hi[i] } }
+            if bounce < -0.0001 && std.f32.abs(v) > 30.0 { o.speed[i] *= bounce } else {
+                o.speed[i] = 0.0
+                pull[i] = 0.0
+            }
+            if axis == 1 && pull[1] == 0.0 && going[1] < 0.0 {
+                result.on_ground = true
+                result.on_object = there.is_object
+            }
+        }
+        if !there.unknown && !climbs { result.bumps.push(Bump { axis, is_object: there.is_object, at: there.at, pos: o.pos, old_speed, speed: o.speed }) }
+        if dtime < 10.0 * 0.0000000001 { break }
+        going = cut3(average(o.speed, pull, dtime))
+    }
+    let b = o.box.shifted(o.pos)
+    for n in near {
+        let s = n.box
+        if s.hi[0] > b.lo[0] && s.lo[0] < b.hi[0] && s.hi[2] > b.lo[2] && s.lo[2] < b.hi[2] {
+            if n.climbed && s.hi[1] > b.lo[1] {
+                o.pos[1] = s.hi[1] - o.box.lo[1]
+                b = o.box.shifted(o.pos)
+            }
+            if std.f32.abs(s.hi[1] - b.lo[1]) < 0.05 {
+                result.on_ground = true
+                result.on_object = n.is_object
+            }
+        }
+    }
+}

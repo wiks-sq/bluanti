@@ -1,0 +1,277 @@
+/// The boxes that nodes consist of, for everything that bumps into them.
+namespace bluanti
+
+/// A box in tenths of a node, the unit Luanti calculates in.
+@derive(Copy)
+pub struct Box { pub lo: [f32; 3], pub hi: [f32; 3] }
+
+@derive(Copy, Eq)
+pub enum BoxKind { Regular, Fixed, Leveled, Wallmounted, Connected }
+
+/// Names of the lists in a connected box, in the order they are joined: those with a neighbour first.
+priv const SIDES: [str; 6] = ["top", "bottom", "front", "left", "back", "right"]
+
+pub struct NodeBox {
+    pub kind: BoxKind = .Regular
+    pub fixed: Vec<Box> = []
+    pub top: Box = Box { lo: [-5.0, 4.375, -5.0], hi: [5.0, 5.0, 5.0] }
+    pub bottom: Box = Box { lo: [-5.0, -5.0, -5.0], hi: [5.0, -4.375, 5.0] }
+    pub side: Box = Box { lo: [-5.0, -5.0, -5.0], hi: [-4.375, 5.0, 5.0] }
+    /// Boxes for each of the six sides, used where a neighbour connects.
+    pub joined: Vec<Vec<Box>> = []
+    /// Boxes for each side without such a neighbour.
+    pub apart: Vec<Vec<Box>> = []
+    pub alone: Vec<Box> = []
+    pub no_sides: Vec<Box> = []
+}
+
+/// What else matters for the shape of a node.
+pub struct Form {
+    /// The boxes that stop objects.
+    pub solid: NodeBox
+    pub walkable: bool = true
+    /// Reaches out to its neighbours.
+    pub joins: bool = false
+    pub joins_with: Vec<u16> = []
+    /// Sides where others may connect, or 0 for all.
+    pub sides: u8 = 0
+    pub turn: Turn = .None
+    /// Stands on the floor when `param2` does not say which wall it is on.
+    pub on_floor: bool = false
+    /// How `param2` tells the level: 1 for sources, 2 for flowing liquids, 4 for other nodes with levels.
+    pub level_kind: u8 = 0
+    pub level: u8 = 0
+    /// How strongly things bounce off it, in percent.
+    pub bounce: u8 = 0
+}
+
+/// Numbers in [[Shapes.which]] that need no [[Form]].
+pub const PASSABLE: u16 = 0
+pub const CUBE: u16 = 1
+
+pub struct Shapes {
+    /// [[PASSABLE]], [[CUBE]], or 2 and more for an entry in `forms`, by node id.
+    pub which: Vec<u16>
+    pub forms: Vec<Form>
+}
+
+pub fn Shapes.new() -> Shapes {
+    let s = Shapes { which: Vec.filled(65536, CUBE), forms: [] }
+    s.which[AIR.to_u64()] = PASSABLE
+    s
+}
+
+priv fn read_box(v: view Value) -> Box {
+    let b = Box { lo: [0.0; 3], hi: [0.0; 3] }
+    let n = v.items()
+    for i in 0..3u64 {
+        // Luanti scales in single precision after reading.
+        if i < n.len() { b.lo[i] = (n[i].number(0.0) * 10.0).to_f32() }
+        if i + 3 < n.len() { b.hi[i] = (n[i + 3].number(0.0) * 10.0).to_f32() }
+    }
+    b
+}
+
+/// One box or a list of them.
+priv fn read_boxes(v: view Value) -> Vec<Box> {
+    let items = v.items()
+    if items.len() == 6 && items.view_of().all({ x => x is .Num(_) }) { return [read_box(v)] }
+    let out: Vec<Box> = []
+    for x in items { out.push(read_box(x)) }
+    out
+}
+
+pub fn NodeBox.read(v: view Value) -> NodeBox {
+    let b = NodeBox {}
+    if !(v is .Table(_)) { return b }
+    b.kind = match v.get("type").text("regular") {
+        "fixed" => .Fixed
+        "leveled" => .Leveled
+        "wallmounted" => .Wallmounted
+        "connected" => .Connected
+        _ => .Regular
+    }
+    b.fixed = read_boxes(v.get("fixed"))
+    if v.get("wall_top") is .Table(_) { b.top = read_box(v.get("wall_top")) }
+    if v.get("wall_bottom") is .Table(_) { b.bottom = read_box(v.get("wall_bottom")) }
+    if v.get("wall_side") is .Table(_) { b.side = read_box(v.get("wall_side")) }
+    if b.kind == .Connected {
+        for side in SIDES {
+            b.joined.push(read_boxes(v.get("connect_${side}")))
+            b.apart.push(read_boxes(v.get("disconnected_${side}")))
+        }
+        b.alone = read_boxes(v.get("disconnected"))
+        b.no_sides = read_boxes(v.get("disconnected_sides"))
+    }
+    b
+}
+
+/// Reads the shape of a node. `joins_with` is filled in later, when all nodes are known.
+pub fn Form.read(def: Value, turn: Turn) -> Form {
+    let drawn = def.get("drawtype").text("normal")
+    let liquid = def.get("liquidtype").text("none")
+    let kind = def.get("paramtype2").text("none")
+    let own = NodeBox.read(def.get("node_box"))
+    let solid = NodeBox.read(def.get("collision_box"))
+    let sides: u8 = 0
+    for side in def.get("connect_sides").names() {
+        // Seen from the neighbour, so each side stands for the opposite one.
+        sides = sides | match side {
+            "top" => 2
+            "bottom" => 1
+            "front" => 16
+            "left" => 32
+            "back" => 4
+            "right" => 8
+            _ => 0
+        }
+    }
+    let level_kind: u8 = if liquid == "source" { 1 } else if liquid == "flowing" || kind == "flowingliquid" { 2 } else if kind == "leveled" { 4 } else { 0 }
+    let bounce = std.num.clamp(def.get("groups").get("bouncy").int(0).to_i64(), -100_000, 100_000)
+    Form {
+        joins: drawn == "nodebox" && own.kind == .Connected, solid: if solid.fixed.is_empty() { own } else { solid }
+        walkable: def.get("walkable").flag(true), sides, turn, level_kind
+        on_floor: drawn == "signlike" || drawn == "torchlike" || drawn == "plantlike" || drawn == "plantlike_rooted"
+        level: std.num.clamp(std.num.min(def.get("leveled").int(0), def.get("leveled_max").int(127)), 0, 127).to_u8()
+        bounce: (std.num.max(bounce, -bounce) & 255).to_u8()
+    }
+}
+
+priv fn Form.is_cube(f: Form) -> bool { f.walkable && f.solid.kind == .Regular && f.bounce == 0 && !f.joins && f.sides == 0 }
+
+pub fn Shapes.define(mut s: Shapes, id: u16, move f: Form) {
+    s.which[id.to_u64()] = if f.is_cube() { CUBE } else if !f.walkable && !f.joins && f.sides == 0 { PASSABLE } else {
+        s.forms.push(f)
+        s.forms.len().to_u16() + 1
+    }
+}
+
+/// Tells which nodes the node `id` reaches out to.
+pub fn Shapes.join(mut s: Shapes, id: u16, move others: Vec<u16>) { s.forms[s.which[id.to_u64()].to_u64() - 2].joins_with = others }
+
+/// The form of a node that is neither a plain cube nor always passable.
+@inline
+pub fn Shapes.form(s: Shapes, which: u16) -> view Form from { s } { s.forms[which.to_u64() - 2] }
+
+/// Which way the four horizontal sides of a node face after turning it 0 to 3 times.
+priv const TURNED: [[u8; 4]; 4] = [[4, 32, 16, 8], [8, 4, 32, 16], [16, 8, 4, 32], [32, 16, 8, 4]]
+
+/// Whether the node `from`, which reaches out, connects to `to`. `face` is the bit of the side.
+pub fn Shapes.connects(s: Shapes, from: u16, to: u16, param2: u8, face: u8) -> bool {
+    let f: view Form = s.form(s.which[from.to_u64()])
+    if !f.joins_with.contains(to) { return false }
+    let other = s.which[to.to_u64()]
+    if other < 2 { return true }
+    let t: view Form = s.form(other)
+    if t.joins { return t.joins_with.contains(from) }
+    if t.sides == 0 { return true }
+    if (t.turn == .Facedir || t.turn == .FourDir) && face >= 4 {
+        return t.sides & TURNED[(face.trailing_zeros() - 2).to_u64()][(param2 & 3).to_u64()] != 0
+    }
+    t.sides & face != 0
+}
+
+// Cosines and sines that Luanti's quarter turns work with. They are not exact, and neither are its boxes.
+priv const COS_90: f64 = 6.123233995736766e-17
+priv const SIN_180: f64 = 1.2246467991473532e-16
+
+@inline
+priv fn spun(p: [f32; 3], a: u64, b: u64, cos: f64, sin: f64) -> [f32; 3] {
+    let out = p
+    out[a] = (p[a].to_f64() * cos - p[b].to_f64() * sin).to_f32()
+    out[b] = (p[a].to_f64() * sin + p[b].to_f64() * cos).to_f32()
+    out
+}
+
+/// Turns both corners of a box in the plane of two axes, by quarter turns from -1 to 2.
+priv fn Box.spin(b: Box, x: u64, y: u64, quarters: i32) -> Box {
+    let cos = if quarters == 2 { -1.0 } else { COS_90 }
+    let sin = match quarters {
+        2 => SIN_180
+        -2 => -SIN_180
+        -1 => -1.0
+        _ => 1.0
+    }
+    if quarters == -2 { cos = -1.0 }
+    Box { lo: spun(b.lo, x, y, cos, sin), hi: spun(b.hi, x, y, cos, sin) }
+}
+
+/// Puts the smaller coordinates into the first corner.
+priv fn Box.repaired(b: Box) -> Box {
+    let out = b
+    for i in 0..3u64 {
+        if b.lo[i] > b.hi[i] {
+            out.lo[i] = b.hi[i]
+            out.hi[i] = b.lo[i]
+        }
+    }
+    out
+}
+
+/// The facedir value that each wallmounted one amounts to.
+priv const WALL_FACES: [u8; 8] = [20, 0, 17, 15, 8, 6, 21, 1]
+
+/// Adds the boxes of a node with the given form. `near` has a bit for each side where a neighbour connects.
+pub fn Form.boxes(f: Form, param2: u8, near: u8, mut out: Vec<Box>) {
+    match f.solid.kind {
+        .Regular => out.push(Box { lo: [-5.0; 3], hi: [5.0; 3] })
+        .Fixed | .Leveled => {
+            let face = match f.turn {
+                .Facedir => (param2 & 31) % 24
+                .FourDir => param2 & 3
+                .Wallmounted => WALL_FACES[(param2 & 7).to_u64()]
+                .None => 0
+            }
+            for b in f.solid.fixed {
+                let c = b
+                if f.solid.kind == .Leveled { c.hi[1] = (-0.5 + f.level_of(param2).to_f32() / 64.0) * 10.0 }
+                c = match face & 3 {
+                    1 => c.spin(0, 2, -1)
+                    2 => c.spin(0, 2, 2)
+                    3 => c.spin(0, 2, 1)
+                    _ => c
+                }
+                c = match face >> 2 {
+                    1 => c.spin(1, 2, 1)
+                    2 => c.spin(1, 2, -1)
+                    3 => c.spin(0, 1, -1)
+                    4 => c.spin(0, 1, 1)
+                    5 => c.spin(0, 1, -2)
+                    _ => c
+                }
+                out.push(c.repaired())
+            }
+        }
+        .Wallmounted => {
+            let wall = if f.turn == .Wallmounted { param2 & 7 } else if f.on_floor { 1 } else { 0 }
+            match wall {
+                0 => out.push(f.solid.top)
+                1 => out.push(f.solid.bottom)
+                6 => out.push(f.solid.top.spin(0, 2, 1).repaired())
+                7 => out.push(f.solid.bottom.spin(0, 2, -1).repaired())
+                2 => out.push(f.solid.side.spin(0, 2, 2).repaired())
+                4 => out.push(f.solid.side.spin(0, 2, -1).repaired())
+                5 => out.push(f.solid.side.spin(0, 2, 1).repaired())
+                _ => out.push(f.solid.side.repaired())
+            }
+        }
+        .Connected => {
+            for b in f.solid.fixed { out.push(b) }
+            for i in 0..6u64 {
+                let list: view Vec<Box> = if near >> i.to_u8() & 1 != 0 { f.solid.joined[i] } else { f.solid.apart[i] }
+                for b in list { out.push(b) }
+            }
+            if near == 0 { for b in f.solid.alone { out.push(b) } }
+            if near < 4 { for b in f.solid.no_sides { out.push(b) } }
+        }
+    }
+}
+
+priv fn Form.level_of(f: Form, param2: u8) -> u8 {
+    match f.level_kind {
+        1 => 8
+        2 => param2 & 7
+        4 => if param2 & 127 != 0 { param2 & 127 } else { f.level }
+        _ => f.level
+    }
+}

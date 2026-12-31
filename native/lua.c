@@ -18,7 +18,7 @@ void lu_mail(const uint8_t *p, size_t n) { mail.p = p; mail.n = n; }
 /* The blocks in memory, as Lua sees them: where the nodes of each slot are, and the table that finds a slot by position.
    Lua reads it directly, so blocks must be shown here before any call that changed them returns to Lua. */
 struct page { const uint16_t *ids; const uint8_t *light; const uint8_t *param2; };
-static struct { struct page *pages; const uint64_t *keys; const uint32_t *slots; uint32_t mask, version; } view;
+static struct { struct page *pages; const uint64_t *keys; const uint32_t *slots; uint32_t mask, version; const void *bodies; } view;
 static size_t page_count;
 int32_t lu_show_block(uint32_t slot, const uint16_t *ids, size_t n1, const uint8_t *light, size_t n2, const uint8_t *param2, size_t n3) {
 	if (n1 != 4096 || n2 != 4096 || n3 != 4096) return 0;
@@ -39,6 +39,9 @@ void lu_show_table(const uint64_t *keys, size_t n, const uint32_t *slots, size_t
 	view.mask = (uint32_t)(n < n2 ? n : n2) - 1;
 	view.version = version;
 }
+
+/* The objects, in the layout of the struct Body in bodies.blood. */
+void lu_show_bodies(const void *list, size_t n) { (void)n; view.bodies = list; }
 
 static char dispatch_key;
 

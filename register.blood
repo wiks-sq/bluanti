@@ -4,6 +4,9 @@ namespace bluanti
 /// Collects descriptions. Names are looked up once every node is known, in `finish`.
 pub struct Registry {
     pub nodes: Nodes
+    priv shapes: Shapes
+    /// Nodes that reach out to others, and the names of those.
+    priv joins: Vec<(u16, Value)>
     /// Group memberships as `group/name`, for lookups such as `group:soil`.
     priv members: Map<str, Vec<u16>>
     priv biomes: Vec<Value>
@@ -11,10 +14,15 @@ pub struct Registry {
     priv decorations: Vec<Value>
 }
 
-pub fn Registry.new() -> Registry { Registry { nodes: Nodes.new(), members: Map.new(), biomes: [], ores: [], decorations: [] } }
+pub fn Registry.new() -> Registry { Registry { nodes: Nodes.new(), shapes: Shapes.new(), joins: [], members: Map.new(), biomes: [], ores: [], decorations: [] } }
 
 pub fn Registry.node(mut r: Registry, id: u16, name: str, def: Value) {
-    if id != UNKNOWN && id != AIR && id != IGNORE { r.nodes.define(name, id, node_flags(def), node_glow(def), node_turn(def)) }
+    if id != UNKNOWN && id != AIR && id != IGNORE {
+        r.nodes.define(name, id, node_flags(def), node_glow(def), node_turn(def))
+        let form = Form.read(def, node_turn(def))
+        if form.joins { r.joins.push((id, def.get("connects_to"))) }
+        r.shapes.define(id, move form)
+    }
     let groups = def.get("groups")
     for group in groups.keys() {
         if groups.get(group).number(0.0) == 0.0 { continue }
@@ -204,10 +212,11 @@ pub fn Registry.finish(move r: Registry, seed: i32, move v7: V7) -> World {
     let decorations: Vec<Decoration> = []
     for d in r.decorations { decorations.push(r.make_decoration(d, list)) }
     let water = r.lookup(.Nil, "mapgen_water_source", AIR)
+    for (id, names) in std.mem.take(mut r.joins) { r.shapes.join(id, r.lookup_all(names)) }
     World {
         seed, biomes: Biomes.new(list), ores, decorations, v7, stone: r.lookup(.Nil, "mapgen_stone", AIR), water
         river_water: r.lookup(.Nil, "mapgen_river_water_source", water), lava: r.lookup(.Nil, "mapgen_lava_source", water)
-        cobble: r.nodes.id("mapgen_cobble"), single: r.lookup(.Nil, "mapgen_singlenode", AIR), nodes: r.nodes
+        cobble: r.nodes.id("mapgen_cobble"), single: r.lookup(.Nil, "mapgen_singlenode", AIR), nodes: r.nodes, shapes: r.shapes
     }
 }
 

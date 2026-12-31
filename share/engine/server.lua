@@ -134,9 +134,7 @@ end
 
 -- Events from the engine. The numbers are those in host.blood.
 local events = {}
-events[1] = function(dtime)
-	E.step_clock(dtime)
-	E.uptime = (E.uptime or 0) + dtime
+local function step_mods(dtime)
 	core.run_callbacks(core.registered_globalsteps, 0, dtime)
 	local ready = jobs
 	jobs = {}
@@ -144,11 +142,16 @@ events[1] = function(dtime)
 		core.set_last_run_mod(job.mod)
 		core.async_event_handler(job.id, pack(job.f(unpack(job.args, 1, job.args.n))))
 	end
+end
+events[1] = function(dtime)
+	E.uptime = (E.uptime or 0) + dtime
+	E.step_world(dtime, step_mods)
 	return E.shutdown and 1 or 0
 end
 events[2] = function()
 	core.run_callbacks(core.registered_on_shutdown, 0)
-	return E.save_world() and 0 or 1
+	E.close_environment()
+	return E.save_world(true) and 0 or 1
 end
 events[3] = function()
 	E.chunk_made()

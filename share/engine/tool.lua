@@ -30,15 +30,68 @@ local function read_caps(t)
 			for rating, time in pairs(type(cap.times) == "table" and cap.times or {}) do
 				own.times[whole(number(rating, 1))] = f32(number(time, 1))
 			end
-			caps.groupcaps[text(group, 1)] = own
+			caps.groupcaps[E.text_key(group)] = own
 		end
 	end
 	for group, damage in pairs(type(t.damage_groups) == "table" and t.damage_groups or {}) do
-		caps.damage_groups[text(group, 1)] = whole(number(damage, 1)) % 65536
+		caps.damage_groups[E.text_key(group)] = whole(number(damage, 1)) % 65536
 	end
 	return caps
 end
 E.read_caps = read_caps
+
+-- How many hit points a punch takes and how much it wears the tool down.
+function E.hit_params(armor, caps, time, wear)
+	local part = f32(time / caps.full_punch_interval)
+	part = part < 0 and 0 or part > 1 and 1 or part
+	local damage, used = 0, 0
+	for group, strength in pairs(caps.damage_groups) do
+		if strength >= 32768 then strength = strength - 65536 end
+		damage = whole(damage + f32(f32(strength * part) * E.wrap(armor[group] or 0, 16, true)) / 100) + 0
+	end
+	if caps.punch_attack_uses > 0 then used = floor(f32(E.wear_per_use(caps.punch_attack_uses, wear) * part)) end
+	return damage < -65535 and -65535 or damage > 65535 and 65535 or damage, used
+end
+function E.read_groups(t)
+	local groups = {}
+	if t == nil then return groups end
+	if type(t) ~= "table" then error("bad argument #1 (table expected, got " .. type(t) .. ")", 3) end
+	for name, rating in pairs(t) do
+		rating = E.wrap(number(rating, 1, 3), 32, true)
+		name = E.text_key(name)
+		if rating ~= 0 then groups[name] = rating end
+	end
+	return groups
+end
+function core.get_hit_params(groups, caps, time, wear)
+	groups = E.read_groups(groups)
+	if type(caps) ~= "table" then error("bad argument #2 to 'get_hit_params' (table expected, got " .. (caps == nil and "no value" or type(caps)) .. ")", 2) end
+	caps = read_caps(caps)
+	local hp, used = E.hit_params(groups, caps, time == nil and 1000000 or f32(number(time, 3)), wear == nil and 0 or E.wrap(number(wear, 4), 16))
+	return { hp = hp, wear = used }
+end
+
+-- How long a tool needs for a node with these groups, and how much that wears it down.
+function core.get_dig_params(groups, caps, wear)
+	groups = E.read_groups(groups)
+	if type(caps) ~= "table" then error("bad argument #2 to 'get_dig_params' (table expected, got " .. (caps == nil and "no value" or type(caps)) .. ")", 2) end
+	caps, wear = read_caps(caps), wear == nil and 0 or E.wrap(number(wear, 3), 16)
+	if not caps.groupcaps.dig_immediate then
+		if groups.dig_immediate == 2 then return { diggable = true, time = 0.5, wear = 0 } end
+		if groups.dig_immediate == 3 then return { diggable = true, time = 0, wear = 0 } end
+	end
+	local best = { diggable = false, time = 0, wear = 0 }
+	for group, cap in pairs(caps.groupcaps) do
+		local over, time = cap.maxlevel - (groups.level or 0), cap.times[groups[group] or 0]
+		if over >= 0 and time then
+			if over > 1 then time = f32(time / over) end
+			if not best.diggable or time < best.time then
+				best = { diggable = true, time = time, wear = floor(E.wear_per_use(floor(math.min(cap.uses * 3 ^ over, 65535)), wear)) }
+			end
+		end
+	end
+	return best
+end
 
 -- Capabilities kept in a stack's metadata are JSON, where `times` is a list from level 0 up.
 local function caps_from_json(s)

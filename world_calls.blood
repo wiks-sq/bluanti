@@ -2,7 +2,7 @@
 namespace bluanti
 
 /// Lets Lua read the blocks that came into memory. Has to happen before Lua runs again, because it reads them directly.
-priv fn Live.show(mut w: Live) needs { LuaVm, std.Unsafe } {
+fn Live.show(mut w: Live) needs { LuaVm, std.Unsafe } {
     if w.map.version == w.shown { return }
     for slot in std.mem.take(mut w.map.fresh) {
         let b: view Block = w.map.blocks[slot.to_u64()]
@@ -13,7 +13,7 @@ priv fn Live.show(mut w: Live) needs { LuaVm, std.Unsafe } {
     w.shown = w.map.version
 }
 
-priv fn Live.answer(mut w: Live, move text: Vec<u8>) -> i64 needs { LuaVm, std.Unsafe } {
+fn Live.answer(mut w: Live, move text: Vec<u8>) -> i64 needs { LuaVm, std.Unsafe } {
     w.reply = text
     LuaVm.mail(w.reply)
     w.reply.len().to_i64()
@@ -307,10 +307,10 @@ pub fn bl_made_chunk(world: u64, maker: i32) -> i64 {
 
 /// Writes changed blocks to disk. Returns 0 when that failed; the server stops then.
 @c_fn("bl_save")
-pub fn bl_save(world: u64) -> i32 {
+pub fn bl_save(world: u64, all: i32) -> i32 {
     provide { std.Unsafe, std.sys.SystemFs } {
         std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
-            let done = try w.save()
+            let done = try w.save(all != 0)
             if done is .Err(BadWorld { why }) {
                 w.trouble = .Some(why.clone())
                 return 0

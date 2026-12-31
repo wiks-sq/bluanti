@@ -9,9 +9,10 @@ The order is by what a playable, compatible server needs next. "Done" means chec
 - [x] Luanti's `builtin` and two games load: 43,589 values of their definitions are the same as in Luanti
 - [x] Item stacks, inventories, crafting, tools, settings, schematics, JSON, colours, checked by calling them in both servers
 - [x] The world as mods see it: nodes, light after every change, metadata, timers, searches, VoxelManip, noise and random
-  numbers. With the line above, 20,540 calls give Luanti's results
-- [ ] Entities and dropped items; placing schematics and trees; pass devtest's unit tests
-  (next: `share/engine/object.lua` only has references to nobody; port `luaentity_sao.cpp`, `unit_sao.cpp`, `collision.cpp`)
+  numbers
+- [x] Entities, dropped items, collisions, attachments, active blocks and node timers. With the two lines above, 36,783 calls
+  give Luanti's results; 260 entities on an obstacle course are in the same place to the last bit for 45 steps
+- [ ] Raycasts, placing schematics and trees, path finding; pass devtest's unit tests
 - [x] The map's own settings (`map_meta.txt`), also when mods change them
 - [ ] Mod storage on disk, scripts for map generator threads
 - [x] Block format 29, zstd, `map.sqlite`: every block of the four reference worlds is unchanged after bluanti rewrites it

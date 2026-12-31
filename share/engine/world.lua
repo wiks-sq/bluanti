@@ -47,6 +47,14 @@ local function exact_pos(pos)
 	return strict(x, "x", true), strict(y, "y", true), strict(z, "z", true)
 end
 E.strict_pos, E.exact_pos = strict_pos, exact_pos
+function E.exact_pair(v)
+	local x, y = E.read_vector2(v)
+	return strict(x, "x", true), strict(y, "y", true)
+end
+function E.loose_pos(pos)
+	local x, y, z = E.read_vector(pos)
+	return loose(x, "x"), loose(y, "y"), loose(z, "z")
+end
 
 -- Two corners in order.
 local function sorted(x1, y1, z1, x2, y2, z2)
@@ -731,6 +739,7 @@ end
 
 -- What the world remembers besides its blocks. Values this server does not use are kept.
 local state, state_order = {}, {}
+E.env_state = state
 local function load_state()
 	E.set_time(tonumber(core.settings:get("world_start_time")) or 6125)
 	clock.days = 0
@@ -767,7 +776,7 @@ function E.write_whole(path, text)
 end
 
 -- Hands everything Lua knows to the engine and has it saved.
-function E.save_world()
+function E.save_world(all)
 	E.flush_metadata()
 	local function put(name, value)
 		if state[name] == nil then state_order[#state_order + 1] = name end
@@ -784,7 +793,7 @@ function E.save_world()
 	lines[#lines + 1] = "EnvArgsEnd\n"
 	local ok, problem = E.write_whole(E.world .. "/env_meta.txt", table.concat(lines))
 	if not ok then error("Couldn't save env meta: " .. tostring(problem), 0) end
-	return E.bl_save(world) == 1
+	return E.bl_save(world, all and 1 or 0) == 1
 end
 
 function E.open_world()
@@ -801,4 +810,6 @@ function E.open_world()
 	E.seed_number = E.bl_world_seed(world)
 	E.apply_gen_notify()
 	load_state()
+	E.open_objects(world)
+	E.open_environment(world)
 end

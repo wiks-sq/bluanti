@@ -45,7 +45,7 @@ end
 
 local core = {}
 E.core = core
-for _, file in ipairs({ "sandbox", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "players", "server", "object", "world", "meta", "voxel", "random", "missing" }) do
+for _, file in ipairs({ "sandbox", "util", "color", "settings", "item", "tool", "inventory", "craft", "schematic", "mapgen", "media", "players", "server", "properties", "object", "world", "environment", "meta", "voxel", "random", "missing" }) do
 	assert(loadfile(E.share .. "/engine/" .. file .. ".lua"))(E, core)
 end
 E.close_sandbox()

@@ -1,0 +1,157 @@
+/// Players and entities as physics sees them: where they are, how they move, and who is near.
+namespace bluanti
+
+pub const PRESENT: u32 = 1
+/// Marked for removal, so nothing notices it any more.
+pub const GONE: u32 = 2
+pub const PHYSICAL: u32 = 4
+pub const BUMPS: u32 = 8
+/// Turns to where it moves.
+pub const FACES: u32 = 16
+/// Is written down in the block at `home`.
+pub const HOME: u32 = 128
+/// May be written down.
+pub const KEPT: u32 = 256
+/// How it climbs steps: 0 for legacy, 1 for floaty, 2 for rigid.
+pub const STEP_MODE: u32 = 5
+
+/// Lua reads and writes these directly, see `object.lua`. Positions and speeds are in tenths of a node, angles in degrees.
+@repr(C)
+pub struct Body {
+    pub pos: [f32; 3]
+    pub speed: [f32; 3]
+    pub pull: [f32; 3]
+    pub turned: [f32; 3]
+    pub box_lo: [f32; 3]
+    pub box_hi: [f32; 3]
+    pub step_height: f32
+    pub face_offset: f32
+    pub face_speed: f32
+    pub spin: f32
+    /// How far it has spun by itself.
+    pub spun: f32
+    pub flags: u32
+    pub parent: u32
+    /// The next and previous body in the same part of the world.
+    pub next: u32
+    pub before: u32
+    pub place: u32
+    pub home: [i32; 3]
+}
+
+priv const BUCKETS: u64 = 4096
+/// Parts of the world are cubes of 8 nodes.
+priv const PART: f32 = 80.0
+/// Marks the end of a list. No body has this number.
+priv const NOBODY: u32 = 0
+
+pub struct Bodies {
+    pub list: Vec<Body>
+    /// First body in each part of the world, by hash.
+    priv heads: Vec<u32>
+    pub count: u64 = 0
+    /// Boxes near the object being moved, kept between calls.
+    pub near: Vec<Obstacle> = []
+    pub boxes: Vec<Box> = []
+}
+
+pub fn Bodies.new() -> Bodies { Bodies { list: [], heads: Vec.filled(BUCKETS, NOBODY) } }
+
+@inline
+priv fn part_of(p: [f32; 3]) -> Pos {
+    Pos.at(std.f32.floor(p[0] / PART).to_i32(), std.f32.floor(p[1] / PART).to_i32(), std.f32.floor(p[2] / PART).to_i32())
+}
+
+@inline
+@overflow(wrap)
+priv fn bucket_of(p: Pos) -> u32 {
+    let h = p.x.cast_unsigned() * 73856093 ^ p.y.cast_unsigned() * 19349663 ^ p.z.cast_unsigned() * 83492791
+    (h ^ h >> 15) & (BUCKETS - 1).to_u32()
+}
+
+/// Makes room for the body numbered `id` and clears it.
+pub fn Bodies.add(mut b: Bodies, id: u32, pos: [f32; 3]) {
+    while b.list.len() <= id.to_u64() { b.list.push(blank_body()) }
+    let new = blank_body()
+    new.pos = pos
+    new.flags = PRESENT
+    b.list[id.to_u64()] = new
+    b.count += 1
+    b.enter(id)
+}
+
+priv fn blank_body() -> Body {
+    let none: [f32; 3] = [0.0; 3]
+    Body {
+        pos: none, speed: none, pull: none, turned: none, box_lo: [-0.5; 3], box_hi: [0.5; 3], step_height: 0.0, face_offset: 0.0, face_speed: -1.0
+        spin: 0.0, spun: 0.0, flags: 0, parent: NOBODY, next: NOBODY, before: NOBODY, place: 0, home: [0; 3]
+    }
+}
+
+pub fn Bodies.has(b: Bodies, id: u32) -> bool { id.to_u64() < b.list.len() && b.list[id.to_u64()].flags & PRESENT != 0 }
+
+priv fn Bodies.enter(mut b: Bodies, id: u32) {
+    let i = id.to_u64()
+    let place = bucket_of(part_of(b.list[i].pos))
+    let first = b.heads[place.to_u64()]
+    b.list[i].place = place
+    b.list[i].before = NOBODY
+    b.list[i].next = first
+    if first != NOBODY { b.list[first.to_u64()].before = id }
+    b.heads[place.to_u64()] = id
+}
+
+priv fn Bodies.leave(mut b: Bodies, id: u32) {
+    let next = b.list[id.to_u64()].next
+    let before = b.list[id.to_u64()].before
+    if before != NOBODY { b.list[before.to_u64()].next = next } else { b.heads[b.list[id.to_u64()].place.to_u64()] = next }
+    if next != NOBODY { b.list[next.to_u64()].before = before }
+}
+
+/// Has to follow every change of a body's position.
+@inline
+pub fn Bodies.moved(mut b: Bodies, id: u32) {
+    if bucket_of(part_of(b.list[id.to_u64()].pos)) == b.list[id.to_u64()].place { return }
+    b.leave(id)
+    b.enter(id)
+}
+
+pub fn Bodies.remove(mut b: Bodies, id: u32) {
+    if !b.has(id) { return }
+    b.leave(id)
+    b.list[id.to_u64()].flags = 0
+    b.count -= 1
+}
+
+@inline
+priv fn between(p: [f32; 3], lo: [f32; 3], hi: [f32; 3]) -> bool {
+    !(p[0] < lo[0] || p[0] > hi[0] || p[1] < lo[1] || p[1] > hi[1] || p[2] < lo[2] || p[2] > hi[2])
+}
+
+/// Numbers of the bodies whose position lies between two corners, lowest first. Those that are gone do not count. A corner
+/// that is not a number sets no limit, as in Luanti.
+pub fn Bodies.within(b: Bodies, lo: [f32; 3], hi: [f32; 3]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if b.count == 0 { return out }
+    let parts: f32 = 1.0
+    for i in 0..3u64 { parts *= (hi[i] - lo[i]) / PART + 1.0 }
+    // Written so that boxes that are not numbers are looked at one by one.
+    if !(parts <= std.num.min(b.count.to_f32(), 4096.0) && lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) {
+        for i in 1..b.list.len() { if b.list[i].flags & (PRESENT | GONE) == PRESENT && between(b.list[i].pos, lo, hi) { out.push(i.to_u32()) } }
+        return out
+    }
+    let from = part_of(lo)
+    let to = part_of(hi)
+    for x in from.x..to.x + 1 { for y in from.y..to.y + 1 { for z in from.z..to.z + 1 {
+        let part = Pos.at(x, y, z)
+        let id = b.heads[bucket_of(part).to_u64()]
+        while id != NOBODY {
+            let c: view Body = b.list[id.to_u64()]
+            // Other parts can share the bucket.
+            if c.flags & GONE == 0 && between(c.pos, lo, hi) && part_of(c.pos) == part { out.push(id) }
+            id = c.next
+        }
+    } } }
+    out.sort()
+    out
+}

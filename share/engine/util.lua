@@ -18,6 +18,11 @@ function E.number(value, n, level)
 	error(("bad argument #%d (number expected, got %s)"):format(n, value == nil and "no value" or type(value)), (level or 2) + 1)
 end
 local text = E.text
+-- A key that has to be text. Luanti fails for numbers, because reading one as text confuses its walk through the table.
+function E.text_key(key)
+	if type(key) == "number" then error("invalid key to 'next'", 0) end
+	return E.text(key, 1, 3)
+end
 function E.copy_table(t)
 	local out = {}
 	for k, v in pairs(t) do out[k] = type(v) == "table" and E.copy_table(v) or v end

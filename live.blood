@@ -26,6 +26,12 @@ pub struct Live {
     pub limit: i32
     /// What went wrong with the world's files. The server stops when this is set.
     pub trouble: Option<str> = .None
+    /// Something for the log that does not stop the server.
+    pub trouble_soft: Option<str> = .None
+    pub bodies: Bodies
+    pub active: Active = Active {}
+    /// How many sleeping objects a block may hold.
+    pub crowd: u64 = 256
     /// Version of the map that Lua was last shown.
     priv shown: u32 = 0xffff_ffff
     /// Keeps the last text given to Lua alive while Lua reads it.
@@ -44,7 +50,7 @@ pub fn Live.open(dir: str, move world: World, chunk: Pos, limit: i32) -> Live ne
         }
     }
     let maker = Maker.new(chunk.x * 16, chunk.y * 16, chunk.z * 16)
-    Live { map: WorldMap.new(), file, packer: Packer.new(), world, makers: [move maker], day: Relight.new(), night: Relight.new(), flowing: [], chunk, limit }
+    Live { map: WorldMap.new(), file, packer: Packer.new(), world, makers: [move maker], day: Relight.new(), night: Relight.new(), flowing: [], bodies: Bodies.new(), chunk, limit }
 }
 
 pub fn Live.close(move w: Live) needs { std.sys.Fs } { MapFile.close(std.hot.box_into_inner<MapFile>(w.file)) }
@@ -56,7 +62,7 @@ pub fn Live.fetch(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
 }
 
 @cold
-priv fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
+fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     let file = std.hot.box_take<MapFile>(w.file)
     let found = try file.load(p)
     std.hot.box_put<MapFile>(w.file, move file)
@@ -128,7 +134,7 @@ pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8) -> bo
     true
 }
 
-priv fn beyond(p: Pos, limit: i32) -> bool { p.x < -limit || p.x > limit || p.y < -limit || p.y > limit || p.z < -limit || p.z > limit }
+fn beyond(p: Pos, limit: i32) -> bool { p.x < -limit || p.x > limit || p.y < -limit || p.y > limit || p.z < -limit || p.z > limit }
 
 /// The first block of the chunk that `block` belongs to.
 pub fn Live.chunk_of(w: Live, block: Pos) -> Pos {
@@ -257,20 +263,27 @@ pub fn Live.copy_in(mut w: Live, area: Box3, ids: [u16], mut light: [u8], param2
     }
 }
 
-/// Saves every changed block.
-pub fn Live.save(mut w: Live) needs { std.sys.Fs } fails { BadWorld } {
+/// Saves every changed block, and with `all` also those where only the time changed.
+pub fn Live.save(mut w: Live, all: bool) needs { std.sys.Fs } fails { BadWorld } {
     let out: Vec<(Pos, Vec<u8>)> = []
     let slots = w.map.all()
     for slot in slots {
         let s = slot.to_u64()
-        if w.map.blocks[s].dirty { out.push((w.map.places[s], w.packer.pack(w.map.blocks[s], .Some(w.world.nodes)))) }
+        if w.map.blocks[s].dirty || all && w.map.blocks[s].stale { out.push((w.map.places[s], w.packer.pack(w.map.blocks[s], .Some(w.world.nodes)))) }
     }
     if out.is_empty() { return }
     let file = std.hot.box_take<MapFile>(w.file)
     let saved = try file.save(out)
     std.hot.box_put<MapFile>(w.file, move file)
     match saved {
-        .Ok(_) => for slot in slots { w.map.blocks[slot.to_u64()].dirty = false }
+        .Ok(_) => for slot in slots {
+            let s = slot.to_u64()
+            if w.map.blocks[s].dirty || all && w.map.blocks[s].stale {
+                w.map.blocks[s].dirty = false
+                w.map.blocks[s].stale = false
+                w.map.blocks[s].saved_stamp = w.map.blocks[s].stamp
+            }
+        }
         .Err(problem) => fail problem
     }
 }

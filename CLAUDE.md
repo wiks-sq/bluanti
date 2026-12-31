@@ -17,6 +17,8 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `volume.blood`, `map.blood` | The box of nodes being generated, and the blocks in memory |
 | `live.blood`, `world_calls.blood` | The running world: loading, generating, changing and saving blocks; the functions Lua calls on it |
 | `relight.blood` | Light after changes, ported from `voxelalgorithms.cpp` |
+| `bodies.blood`, `shapes.blood`, `collide.blood` | Where objects are and how they move, boxes of nodes, collisions from `collision.cpp` |
+| `active.blood`, `object_calls.blood` | Awake blocks, node timers, objects saved in blocks; what Lua calls for all of these |
 | `block.blood`, `wire.blood`, `storage.blood` | One block and its disk and network formats, big-endian reading and writing, `map.sqlite` |
 | `mapgen.blood` | v7 stages in order: terrain, heights, biomes, dust |
 | `biome.blood`, `caves.blood`, `ores.blood`, `dungeon.blood`, `decorations.blood`, `light.blood` | The other stages |
@@ -33,6 +35,10 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 
 - Files in `share/engine` are trusted and see `ffi`. Nothing they hand to mods may lead back to it: objects are tables
   with a class from `E.class`, or plain structs without pointers. Check arguments, because mods pass anything.
+- Objects: `object.lua` keeps the state of an object in a private table by reference. Its place and speed are in the struct
+  `Body`, which is declared twice, in `bodies.blood` and `object.lua`. Call `bl_body_moved` after changing a position.
+- `environment.lua` has the order of a step. The probe replays Luanti's step lengths (`replay_steps`), so movement can be
+  compared exactly.
 - A new API function: read its C++ source, write it, add calls to `tools/reference/probe`, run `./dev api`. The probe
   runs in the real Luanti too, so it says what the right result is.
 - `missing.lua` turns functions that do not exist yet into errors that name them.

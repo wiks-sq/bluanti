@@ -1,0 +1,331 @@
+/// What Lua calls for players and entities. Each has a number from 1 to 65535 that Lua gives it, and a [[Body]] that Lua
+/// reads and writes directly.
+namespace bluanti
+
+/// Makes the body of a new object.
+@c_fn("bl_body_add")
+pub fn bl_body_add(world: u64, id: u32, x: f32, y: f32, z: f32) {
+    provide { std.Unsafe, LuaVm } {
+        let w = std.hot.box_take<Live>(world)
+        if id > 0 && id < 65536 && !w.bodies.has(id) {
+            w.bodies.add(id, [x, y, z])
+            LuaVm.show_bodies(w.bodies.list)
+        }
+        std.hot.box_put<Live>(world, move w)
+    }
+}
+
+/// Has to follow when Lua changed a body's position.
+@c_fn("bl_body_moved")
+pub fn bl_body_moved(world: u64, id: u32) {
+    let w = std.hot.box_take<Live>(world)
+    if w.bodies.has(id) { w.bodies.moved(id) }
+    std.hot.box_put<Live>(world, move w)
+}
+
+@c_fn("bl_body_remove")
+pub fn bl_body_remove(world: u64, id: u32) {
+    let w = std.hot.box_take<Live>(world)
+    w.bodies.remove(id)
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// Leaves the numbers of the objects between two corners in the mailbox. With a radius, only those that close to the middle.
+@c_fn("bl_bodies_in")
+pub fn bl_bodies_in(world: u64, x1: f32, y1: f32, z1: f32, x2: f32, y2: f32, z2: f32, radius: f32) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let round = radius >= 0.0
+            let lo = if round { [x1 - radius, y1 - radius, z1 - radius] } else { [x1, y1, z1] }
+            let hi = if round { [x1 + radius, y1 + radius, z1 + radius] } else { [x2, y2, z2] }
+            let out: Vec<u8> = []
+            for id in w.bodies.within(lo, hi) {
+                let p = w.bodies.list[id.to_u64()].pos
+                let dx = p[0] - x1
+                let dy = p[1] - y1
+                let dz = p[2] - z1
+                if !round || dx * dx + dy * dy + dz * dz <= radius * radius { push_number(mut out, id.to_u64()) }
+            }
+            w.answer(out)
+        }) ?? 0
+    }
+}
+
+priv fn push_float(mut out: Vec<u8>, x: f32) { push_number(mut out, x.to_bits().to_u64()) }
+
+/// Moves an object for one step, without callbacks. Returns -1 when nothing can stop it. Otherwise bit 0 says that it stands
+/// on something, bit 1 on an object, and the rest is the number of collisions, which are in the mailbox: axis, whether it is
+/// an object, node or number, and position, old and new speed.
+@c_fn("bl_body_step")
+pub fn bl_body_step(world: u64, id: u32, dtime: f32) -> i32 {
+    provide { std.Unsafe, LuaVm } {
+        let w = std.hot.box_take<Live>(world)
+        let result = if w.bodies.has(id) { w.step_body(id, dtime) } else { -1 }
+        std.hot.box_put<Live>(world, move w)
+        result
+    }
+}
+
+priv const DEGREES: f32 = 57.295776
+
+@inline
+priv fn turned_by(angle: f32) -> f32 {
+    let a = angle % 360.0
+    if a < 0.0 { a + 360.0 } else { a }
+}
+
+/// Turns `angle` towards `goal` the shorter way, by at most `most` degrees.
+priv fn approach(angle: f32, goal: f32, most: f32) -> f32 {
+    let delta = goal - angle
+    if delta < 0.0 { delta += 360.0 }
+    if !(delta > most && 360.0 - delta > most) { return goal }
+    let new = angle + (if delta < 180.0 { most } else { -most })
+    if new >= 360.0 { new - 360.0 } else { new }
+}
+
+priv fn Live.step_body(mut w: Live, id: u32, dtime: f32) -> i32 needs { LuaVm, std.Unsafe } {
+    let i = id.to_u64()
+    let b = w.bodies.list[i].clone()
+    let result = -1
+    if b.parent != 0 && w.bodies.has(b.parent) {
+        w.bodies.list[i].pos = w.bodies.list[b.parent.to_u64()].pos
+        w.bodies.list[i].speed = [0.0; 3]
+        w.bodies.list[i].pull = [0.0; 3]
+        w.bodies.moved(id)
+    } else {
+        if b.flags & PHYSICAL != 0 {
+            let box = Box { lo: b.box_lo, hi: b.box_hi }
+            for k in 0..3u64 {
+                box.lo[k] = box.lo[k] * 10.0
+                box.hi[k] = box.hi[k] * 10.0
+            }
+            let o = Mover { id, box, step_height: b.step_height, step_mode: b.flags >> STEP_MODE & 3, meets_objects: b.flags & BUMPS != 0, pos: b.pos, speed: b.speed }
+            let moved = Moved {}
+            move_object(w.map, w.world.shapes, mut w.bodies, mut o, b.pull, dtime, mut moved)
+            b.pos = o.pos
+            b.speed = o.speed
+            result = (if moved.on_ground { 1 } else { 0 }) | (if moved.on_object { 2 } else { 0 }) | moved.bumps.len().to_i32() << 2
+            if !moved.bumps.is_empty() {
+                let out: Vec<u8> = []
+                for c in moved.bumps {
+                    for n in [c.axis, if c.is_object { 1u32 } else { 0u32 }, c.at.x.cast_unsigned(), c.at.y.cast_unsigned(), c.at.z.cast_unsigned()] { push_number(mut out, n.to_u64()) }
+                    for v in [c.pos, c.old_speed, c.speed] { for x in v { push_float(mut out, x) } }
+                }
+                let _ = w.answer(out)
+            }
+        } else {
+            for k in 0..3u64 {
+                b.pos[k] = b.pos[k] + (b.speed[k] + b.pull[k] * 0.5 * dtime) * dtime
+                b.speed[k] = b.speed[k] + dtime * b.pull[k]
+            }
+        }
+        if b.flags & FACES != 0 && (std.f32.abs(b.speed[2]).to_f64() > 0.001 || std.f32.abs(b.speed[0]).to_f64() > 0.001) {
+            let goal = std.f64.atan2(b.speed[2].to_f64(), b.speed[0].to_f64()) * 180.0 / 3.14159265358979323846 + b.face_offset.to_f64()
+            b.turned[1] = if b.face_speed > 0.0 { approach(turned_by(b.turned[1]), goal.to_f32(), dtime * b.face_speed) } else { goal.to_f32() }
+        }
+        w.bodies.list[i].pos = b.pos
+        w.bodies.list[i].speed = b.speed
+        w.bodies.list[i].turned = b.turned
+        w.bodies.moved(id)
+    }
+    if std.f32.abs(b.spin) > 0.001 { w.bodies.list[i].spun = (b.spun + dtime * DEGREES * b.spin) % 360.0 }
+    result
+}
+
+// Objects in blocks ----------------------------------------------------------------------------------------------------
+
+priv fn home_of(b: Body) -> Option<Pos> { if b.flags & HOME != 0 { .Some(Pos.at(b.home[0], b.home[1], b.home[2])) } else { .None } }
+
+priv fn Body.block(b: Body) -> Pos { block_of(Pos.at(node_near(b.pos[0]), node_near(b.pos[1]), node_near(b.pos[2]))) }
+
+priv fn Bodies.set_home(mut b: Bodies, id: u32, home: Option<Pos>) {
+    let i = id.to_u64()
+    if home is .Some(p) {
+        b.list[i].home = [p.x, p.y, p.z]
+        b.list[i].flags = b.list[i].flags | HOME
+    } else { b.list[i].flags = b.list[i].flags & ~HOME }
+}
+
+/// Writes an awake object down in the block it is in, or in its old one with `there`. Returns 0 when that is impossible.
+@c_fn("bl_body_keep")
+pub fn bl_body_keep(world: u64, id: u32, kind: u8, there: i32, data: [u8]) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            if !w.bodies.has(id) { return 0 }
+            let b = w.bodies.list[id.to_u64()].clone()
+            let p = if there != 0 { home_of(b) ?? b.block() } else { b.block() }
+            let ok = w.remember(p, id, Sleeper { kind, pos: b.pos, data: data.to_vec() }, there == 0)
+            w.bodies.set_home(id, if ok { .Some(p) } else { .None })
+            w.show()
+            if ok { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// Strikes out what was written down about an object.
+@c_fn("bl_body_strike")
+pub fn bl_body_strike(world: u64, id: u32, load: i32) {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        let w = std.hot.box_take<Live>(world)
+        if w.bodies.has(id) && home_of(w.bodies.list[id.to_u64()]) is .Some(p) {
+            if w.strike(p, id, load != 0) { w.bodies.set_home(id, .None) }
+            w.show()
+        }
+        std.hot.box_put<Live>(world, move w)
+    }
+}
+
+/// Puts an object to sleep in the block it is in.
+@c_fn("bl_body_sleep")
+pub fn bl_body_sleep(world: u64, id: u32, kind: u8, data: [u8]) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            if !w.bodies.has(id) { return 0 }
+            let b = w.bodies.list[id.to_u64()].clone()
+            let ok = w.lay_down(home_of(b), b.block(), id, Sleeper { kind, pos: b.pos, data: data.to_vec() })
+            w.bodies.set_home(id, .None)
+            w.show()
+            if ok { 1 } else { 0 }
+        }) ?? 0
+    }
+}
+
+/// What should happen to an object now that other blocks are awake: 0 nothing, 1 write it down in another block, 2 sleep.
+@c_fn("bl_body_stray")
+pub fn bl_body_stray(world: u64, id: u32) -> i32 {
+    std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        if !w.bodies.has(id) { return 0 }
+        let b = w.bodies.list[id.to_u64()].clone()
+        let here = b.block()
+        if b.flags & KEPT == 0 { return if w.map.find(here) != NOWHERE { 0 } else { 2 } }
+        if !w.active.has(here) { return 2 }
+        if home_of(b) is .Some(p) {
+            let d = Pos.at(p.x - here.x, p.y - here.y, p.z - here.z)
+            if !w.active.has(p) || d.x * d.x + d.y * d.y + d.z * d.z >= 9 { return 1 }
+        }
+        0
+    }) ?? 0
+}
+
+/// Forgets all sleeping objects, in the blocks in memory or everywhere.
+@c_fn("bl_clear_objects")
+pub fn bl_clear_objects(world: u64, everywhere: i32) -> i32 {
+    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let n: u64 = 0
+            if everywhere != 0 { for p in w.saved() { if w.map.find(p) == NOWHERE { n += w.clear_on_disk(p) } } }
+            for slot in w.map.all() {
+                let s = slot.to_u64()
+                let had = w.map.blocks[s].sleepers.len() + w.map.blocks[s].awake.len()
+                if had == 0 { continue }
+                w.map.blocks[s].sleepers.clear()
+                w.map.blocks[s].awake.clear()
+                w.map.blocks[s].dirty = true
+                n += had
+            }
+            n.to_i32()
+        }) ?? 0
+    }
+}
+
+// Awake blocks ---------------------------------------------------------------------------------------------------------
+
+/// Keeps a block awake, or no longer.
+@c_fn("bl_force")
+pub fn bl_force(world: u64, x: i32, y: i32, z: i32, on: i32) {
+    let w = std.hot.box_take<Live>(world)
+    w.active.force(Pos.at(x, y, z), on != 0)
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// Works out which blocks are awake. `players` has the blocks of the players, three numbers each.
+@c_fn("bl_update_active")
+pub fn bl_update_active(world: u64, players: [i32], range: i32) {
+    let w = std.hot.box_take<Live>(world)
+    let places: Vec<Pos> = []
+    for i in 0..players.len() / 3 { places.push(Pos.at(players[3 * i], players[3 * i + 1], players[3 * i + 2])) }
+    w.active.update(places, std.num.clamp(range, 0, 64))
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// Leaves the awake blocks in the mailbox.
+@c_fn("bl_active_blocks")
+pub fn bl_active_blocks(world: u64) -> i64 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            let out: Vec<u8> = []
+            for p in w.active.list { push_place(mut out, p) }
+            w.answer(out)
+        }) ?? 0
+    }
+}
+
+/// How awake a block is: 0 not in memory, 1 on its way, 2 in memory, 3 awake.
+@c_fn("bl_block_status")
+pub fn bl_block_status(world: u64, x: i32, y: i32, z: i32) -> i32 {
+    std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+        let p = Pos.at(x, y, z)
+        if w.active.has(p) { return 3 }
+        if w.map.find(p) != NOWHERE { return 2 }
+        for i in w.next_wanted..w.wanted.len() { if w.wanted[i].at == p { return 1 } }
+        0
+    }) ?? 0
+}
+
+/// Goes to the next block that wakes up and takes its objects out. Leaves in the mailbox: position, time it was last awake,
+/// seconds since then, and the objects with kind, position and data. Returns -1 when all are awake.
+@c_fn("bl_wake_next")
+pub fn bl_wake_next(world: u64, now: u32, cleared: u32) -> i64 {
+    provide { std.Unsafe, LuaVm, std.sys.Clock.Live, std.sys.SystemStdio } {
+        std.hot.try_with_box_mut<Live, i64>(world, |mut w: Live| -> i64 {
+            w.note_slept(now)
+            let .Some(b) = w.wake_next(now, cleared) else { return -1 }
+            if std.mem.take(mut w.trouble_soft) is .Some(why) { say_log(1, why) }
+            let out: Vec<u8> = []
+            for n in [b.at.x.cast_unsigned(), b.at.y.cast_unsigned(), b.at.z.cast_unsigned(), b.stamp, b.away, b.sleepers.len().to_u32()] { push_number(mut out, n.to_u64()) }
+            for s in b.sleepers {
+                push_number(mut out, s.kind.to_u64())
+                for x in s.pos { push_float(mut out, x) }
+                push_number(mut out, s.data.len())
+                out.push_bytes(s.data)
+            }
+            w.answer(out)
+        }) ?? -1
+    }
+}
+
+/// Gives a block a sleeping object back that Lua cannot wake.
+@c_fn("bl_sleeper_back")
+pub fn bl_sleeper_back(world: u64, x: i32, y: i32, z: i32, kind: u8, px: f32, py: f32, pz: f32, data: [u8]) {
+    let w = std.hot.box_take<Live>(world)
+    let slot = w.map.find(Pos.at(x, y, z))
+    if slot != NOWHERE { w.map.blocks[slot.to_u64()].sleepers.push(Sleeper { kind, pos: [px, py, pz], data: data.to_vec() }) }
+    std.hot.box_put<Live>(world, move w)
+}
+
+/// Lets the clocks of nodes run, in the block at a position or (with `all` 1 to begin, 2 to go on) in awake blocks. Leaves
+/// the timers that ended in the mailbox: position, timeout, elapsed time. Returns their number, 0 at the end.
+@c_fn("bl_run_timers")
+pub fn bl_run_timers(world: u64, all: i32, x: i32, y: i32, z: i32, now: u32, seconds: f32) -> i32 {
+    provide { std.Unsafe, LuaVm } {
+        std.hot.try_with_box_mut<Live, i32>(world, |mut w: Live| -> i32 {
+            let rung: Vec<Rung> = []
+            if all != 0 {
+                if all == 1 { w.active.at = 0 }
+                rung = w.next_timers(now, seconds)
+            } else {
+                let slot = w.map.find(Pos.at(x, y, z))
+                if slot != NOWHERE { w.map.blocks[slot.to_u64()].run_clock(Pos.at(x, y, z), seconds, mut rung) }
+            }
+            if rung.is_empty() { return 0 }
+            let out: Vec<u8> = []
+            for r in rung {
+                for n in [r.at.x, r.at.y, r.at.z] { push_number(mut out, n.cast_unsigned().to_u64()) }
+                push_float(mut out, r.timeout)
+                push_float(mut out, r.elapsed)
+            }
+            let _ = w.answer(out)
+            rung.len().to_i32()
+        }) ?? 0
+    }
+}

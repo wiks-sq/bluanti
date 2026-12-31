@@ -25,7 +25,9 @@ priv fn full_block() -> Block {
     ], inventory })
     b.meta.push(NodeMeta { at: 4095, vars: [], inventory: std.bytes.of_str("EndInventory\n") })
     b.set_timer(11, 5.0, -0.25)
-    b.sleepers.push(Sleeper { kind: 7, x: -1500, y: 20, z: 3_000_000, data: [1, 2, 3] })
+    b.sleepers.push(Sleeper { kind: 7, pos: [-1.5, 0.25, 3000.0], data: [1, 2, 3] })
+    b.awake.push(Awake { id: 9, body: Sleeper { kind: 7, pos: [1.0, 2.0, 3.0], data: [9] } })
+    b.awake.push(Awake { id: 2, body: Sleeper { kind: 7, pos: [1.0, 2.0, 3.0], data: [2] } })
     b
 }
 
@@ -40,7 +42,9 @@ test "a block with metadata, timers and objects survives storage" {
     assert c.meta.len() == 2 && c.meta[0].vars.len() == 2 && c.meta[0].vars[1].hidden
     assert c.meta[0].inventory == b.meta[0].inventory && c.meta[0].vars[0].value == b.meta[0].vars[0].value
     assert c.timers.len() == 1 && c.timers[0].timeout == 5.0 && c.timers[0].due == 5.25
-    assert c.sleepers.len() == 1 && c.sleepers[0].x == -1500 && c.sleepers[0].data == b.sleepers[0].data
+    assert c.sleepers.len() == 3 && c.sleepers[0].pos == b.sleepers[0].pos && c.sleepers[0].data == b.sleepers[0].data
+    // Those that were awake follow by number.
+    assert c.sleepers[1].data == [2] && c.sleepers[2].data == [9]
     assert p.pack(c, .Some(nodes)) == data
 }
 

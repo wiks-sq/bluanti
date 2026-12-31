@@ -15,8 +15,11 @@ pub struct MetaVar { pub name: Vec<u8>, pub value: Vec<u8>, pub hidden: bool }
 /// The text and inventory attached to one node. `inventory` is kept in Luanti's text form.
 pub struct NodeMeta { pub at: u16, pub vars: Vec<MetaVar>, pub inventory: Vec<u8> }
 
-/// An object that waits in the block until someone comes near. Positions are in thousandths of a unit.
-pub struct Sleeper { pub kind: u8, pub x: i32, pub y: i32, pub z: i32, pub data: Vec<u8> }
+/// An object that waits in the block until someone comes near. Its position is in tenths of a node.
+pub struct Sleeper { pub kind: u8, pub pos: [f32; 3], pub data: Vec<u8> }
+
+/// An object that is awake, as it was when it was last written down.
+pub struct Awake { pub id: u32, pub body: Sleeper }
 
 pub struct Block {
     pub ids: Vec<u16>
@@ -29,14 +32,19 @@ pub struct Block {
     /// When the first timer ends, or later.
     pub next_due: f64 = 0.0
     pub sleepers: Vec<Sleeper> = []
+    pub awake: Vec<Awake> = []
     /// Whether the chunk this block belongs to was generated, not just reached by a neighbour.
     pub generated: bool = false
     pub underground: bool = false
     pub light_done: u16 = 0xffff
     /// Game time in seconds when the block was last active.
     pub stamp: u32 = 0xffff_ffff
+    /// The same on disk.
+    pub saved_stamp: u32 = 0xffff_ffff
     /// Changed since it was last saved.
     pub dirty: bool = true
+    /// Only its time changed, which can wait until the server stops.
+    pub stale: bool = false
     /// Listed among the blocks whose light changed.
     pub touched: bool = false
     /// Goes up with every change clients must hear about.
@@ -65,6 +73,34 @@ pub fn Block.drop_timer(mut b: Block, at: u16) {
 pub fn Block.timer(b: Block, at: u16) -> Option<NodeTimer> {
     for t in b.timers { if t.at == at { return .Some(t) } }
     .None
+}
+
+/// Like Luanti: in single precision, cut to thousandths, and within its limits.
+priv fn fixed(x: f32) -> u32 { (std.num.max(std.num.min(x, 2147483.0), -2147483.0) * 1000.0).to_i32().cast_unsigned() }
+
+/// Whether an object can be stored at all.
+priv fn fits(s: Sleeper) -> bool { s.data.len() <= 0xffff }
+
+priv fn put_object(mut out: Vec<u8>, s: Sleeper) {
+    out.push_byte(s.kind)
+    for x in s.pos { out.push_u32_be(fixed(x)) }
+    put_short(mut out, s.data)
+}
+
+/// Writes the objects of a block: those that sleep, then those that are awake by their numbers.
+priv fn put_objects(mut out: Vec<u8>, b: Block) {
+    let order: Vec<(u32, u64)> = []
+    for i in 0..b.awake.len() { if fits(b.awake[i].body) { order.push((b.awake[i].id, i)) } }
+    order.sort()
+    let asleep: u64 = 0
+    for s in b.sleepers { if fits(s) { asleep += 1 } }
+    if asleep + order.len() > 0xffff {
+        out.push_u16_be(0)
+        return
+    }
+    out.push_u16_be((asleep + order.len()).to_u16())
+    for s in b.sleepers { if fits(s) { put_object(mut out, s) } }
+    for (_, i) in order { put_object(mut out, b.awake[i].body) }
 }
 
 priv fn thousandths(x: f64) -> u32 { std.f64.round(std.num.clamp(x, -2_000_000.0, 2_000_000.0) * 1000.0).to_i32().cast_unsigned() }
@@ -186,14 +222,7 @@ pub fn Packer.flatten(mut p: Packer, b: Block, names: Option<view Nodes>) {
     put_meta(mut out, b.meta, disk)
     if disk {
         out.push_byte(0)
-        out.push_u16_be(b.sleepers.len().to_u16())
-        for s in b.sleepers {
-            out.push_byte(s.kind)
-            out.push_u32_be(s.x.cast_unsigned())
-            out.push_u32_be(s.y.cast_unsigned())
-            out.push_u32_be(s.z.cast_unsigned())
-            put_short(mut out, s.data)
-        }
+        put_objects(mut out, b)
         out.push_byte(10)
         out.push_u16_be(b.timers.len().to_u16())
         for t in b.timers {
@@ -287,6 +316,7 @@ pub fn Packer.unpack(mut p: Packer, data: [u8], nodes: Nodes) -> Block fails { B
     b.generated = flags & 8 == 0
     b.light_done = r.u16(raw)
     b.stamp = r.u32(raw)
+    b.saved_stamp = b.stamp
     if r.u8(raw) != 0 { fail BadBlock.Truncated }
     let missing = false
     let count = r.u16(raw).to_u64()
@@ -321,7 +351,7 @@ pub fn Packer.unpack(mut p: Packer, data: [u8], nodes: Nodes) -> Block fails { B
         let x = r.i32(raw)
         let y = r.i32(raw)
         let z = r.i32(raw)
-        b.sleepers.push(Sleeper { kind, x, y, z, data: r.short(raw) })
+        b.sleepers.push(Sleeper { kind, pos: [x.to_f32() / 1000.0, y.to_f32() / 1000.0, z.to_f32() / 1000.0], data: r.short(raw) })
         if r.failed { fail BadBlock.Truncated }
     }
     if r.u8(raw) != 10 { fail BadBlock.Truncated }

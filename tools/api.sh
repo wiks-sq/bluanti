@@ -21,10 +21,11 @@ luanti() {
 bluanti() {
   timeout 60 ./bin/bluanti serve tools/reference/probe "$tmp/bluanti/world" share "$tmp/bluanti/conf" > "$tmp/bluanti/log" 2>&1
 }
-luanti & one=$!; bluanti & two=$!
 failed=0
-wait $one || { echo "Luanti failed:"; tail -n 20 "$tmp/luanti/log"; failed=1; }
-wait $two || { echo "bluanti failed:"; tail -n 20 "$tmp/bluanti/log"; failed=1; }
+luanti || { echo "Luanti failed:"; tail -n 20 "$tmp/luanti/log"; failed=1; }
+# Repeats the steps that Luanti took while things moved.
+cp "$tmp/luanti/world/steps.txt" "$tmp/bluanti/world/" || failed=1
+bluanti || { echo "bluanti failed:"; tail -n 20 "$tmp/bluanti/log"; failed=1; }
 for side in luanti bluanti; do cp "$tmp/$side/log" "$keep/$side.log"; cp "$tmp/$side/world/probe.txt" "$keep/$side.txt" || failed=1; cp "$tmp/$side/world/problems.txt" "$keep/$side-problems.txt" || failed=1; done
 ((failed == 0)) || exit 1
 python3 -I tools/same_calls.py "$keep/luanti.txt" "$keep/bluanti.txt"

@@ -50,6 +50,7 @@ pub struct V7 {
 pub struct World {
     pub seed: i32
     pub nodes: Nodes
+    pub shapes: Shapes
     pub biomes: Biomes
     pub ores: Vec<Ore>
     pub decorations: Vec<Decoration>

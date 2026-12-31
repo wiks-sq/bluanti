@@ -16,8 +16,7 @@ local function take_log()
 	return all
 end
 
--- Drops nothing, because dropped items are entities, which bluanti does not have yet.
-core.register_node("probe:solid", { drop = "", groups = { hard = 1, both = 2 } })
+core.register_node("probe:solid", { groups = { hard = 1, both = 2 } })
 core.register_node("probe:glass", { paramtype = "light", sunlight_propagates = true, groups = { clear = 1, both = 1 } })
 core.register_node("probe:leaves", { paramtype = "light", groups = { clear = 1 } })
 core.register_node("probe:lamp", { paramtype = "light", light_source = 14 })
@@ -29,7 +28,7 @@ core.register_node("probe:flowing", { paramtype = "light", drawtype = "flowingli
 core.register_node("probe:snow", { paramtype2 = "leveled", leveled = 5, leveled_max = 64, drawtype = "nodebox", node_box = { type = "leveled", fixed = { 0, 0, 0, 1, 1, 1 } } })
 core.register_node("probe:hooked", { on_construct = noted("construct"), on_destruct = noted("destruct"), after_destruct = noted("after"),
 	on_punch = noted("punch"), on_dig = function(...) noted("dig")(...) return false end, on_place = noted("place") })
-core.register_node("probe:quiet", { drop = "", on_dig = noted("dig") })
+core.register_node("probe:quiet", { on_dig = noted("dig") })
 core.register_alias("probe:old_glass", "probe:glass")
 
 local NAMES = { "air", "air", "air", "probe:solid", "probe:solid", "probe:glass", "probe:leaves", "probe:lamp", "probe:torch", "probe:ember", "probe:water",

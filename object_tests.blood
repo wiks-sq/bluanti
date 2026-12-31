@@ -1,0 +1,83 @@
+/// Objects, the search for those near a place, and which blocks are awake.
+namespace bluanti
+
+priv fn somewhere(mut r: Pcg) -> [f32; 3] { [r.range(-2000, 2000).to_f32() / 3.0, r.range(-500, 500).to_f32() / 3.0, r.range(-2000, 2000).to_f32() / 3.0] }
+
+/// The numbers of all bodies between two corners, looked at one by one.
+priv fn slowly(b: Bodies, lo: [f32; 3], hi: [f32; 3]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 1..b.list.len() {
+        let p = b.list[i].pos
+        let ok = b.list[i].flags & (PRESENT | GONE) == PRESENT
+        for k in 0..3u64 { if p[k] < lo[k] || p[k] > hi[k] { ok = false } }
+        if ok { out.push(i.to_u32()) }
+    }
+    out
+}
+
+test "searching for objects finds the same as looking at each one" {
+    let b = Bodies.new()
+    let r = Pcg.new(5)
+    for id in 1..400u32 { b.add(id, somewhere(mut r)) }
+    for round in 0..200u32 {
+        let id = r.range(1, 399).cast_unsigned()
+        match round % 3 {
+            0 => b.remove(id)
+            1 => if b.has(id) {
+                b.list[id.to_u64()].pos = somewhere(mut r)
+                b.moved(id)
+            }
+            _ => if b.has(id) { b.list[id.to_u64()].flags = b.list[id.to_u64()].flags | GONE }
+        }
+        let lo = somewhere(mut r)
+        let size = r.range(0, 400).to_f32()
+        let hi = [lo[0] + size, lo[1] + size, lo[2] + size]
+        assert b.within(lo, hi) == slowly(b, lo, hi)
+    }
+}
+
+test "an object falls onto the ground and stays there" {
+    let m = WorldMap.new()
+    let floor = Block.blank()
+    for i in 0..BLOCK { floor.ids[i] = if i.to_u32() >> 4 & 15 == 0 { 200 } else { AIR } }
+    let _ = m.insert(Pos {}, move floor)
+    let shapes = Shapes.new()
+    let bodies = Bodies.new()
+    let o = Mover { id: 1, box: Box { lo: [-3.0; 3], hi: [3.0; 3] }, step_height: 0.0, step_mode: 0, meets_objects: true, pos: [80.0, 60.0, 80.0], speed: [0.0; 3] }
+    let moved = Moved {}
+    let landed = false
+    for _ in 0..40 {
+        move_object(m, shapes, mut bodies, mut o, [0.0, -98.1, 0.0], 0.09, mut moved)
+        if !moved.bumps.is_empty() { landed = true }
+    }
+    // The node at height 0 ends half a node above it.
+    assert landed && moved.on_ground && o.pos == [80.0, 8.0, 80.0] && o.speed == [0.0; 3]
+    assert moved.bumps[0].at == Pos.at(8, 0, 8) && moved.bumps[0].axis == 1
+}
+
+test "blocks wake up near players and fall asleep behind them" {
+    let a = Active {}
+    a.force(Pos.at(100, 0, 0), true)
+    a.update([Pos {}], 1)
+    // Luanti's distances are cut to whole numbers, so corners count too.
+    assert a.list.len() == 28 && a.woken.len() == 28 && a.slept.is_empty()
+    assert a.has(Pos.at(1, 1, 1)) && a.has(Pos.at(100, 0, 0)) && !a.has(Pos.at(2, 0, 0))
+    a.update([Pos.at(1, 0, 0)], 1)
+    assert a.woken.len() == 9 && a.slept.len() == 9
+    a.force(Pos.at(100, 0, 0), false)
+    a.update([], 1)
+    assert a.list.is_empty() && a.slept.len() == 28
+}
+
+test "node timers end in the order of their time" {
+    let b = Block.blank()
+    b.set_timer(5, 2.0, 0.0)
+    b.set_timer(6, 1.0, 0.0)
+    b.set_timer(7, 9.0, 0.0)
+    let out: Vec<Rung> = []
+    b.run_clock(Pos {}, 0.5, mut out)
+    assert out.is_empty()
+    b.run_clock(Pos {}, 2.0, mut out)
+    assert out.len() == 2 && out[0].at == Pos.at(6, 0, 0) && out[1].at == Pos.at(5, 0, 0)
+    assert out[0].timeout == 1.0 && out[0].elapsed == 2.5 && out[1].elapsed == 2.5 && b.timers.len() == 1
+}
