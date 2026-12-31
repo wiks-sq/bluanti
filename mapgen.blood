@@ -107,6 +107,7 @@ pub struct Maker {
     pub customs: Vec<(Vec<u8>, Vec<u8>)> = []
     /// The same nodes as in `vol` as blocks, for the way from and to the map.
     pub cubes: Vec<Cube> = []
+    pub desk: Block = Block.blank()
 }
 
 /// A maker for chunks of `cx` by `cy` by `cz` nodes.

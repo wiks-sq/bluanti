@@ -2,17 +2,24 @@
 /// needs.
 namespace bluanti
 
-/// Blocks as they were at one moment, and the names of all nodes when they changed.
-priv struct Batch { blocks: Vec<(Pos, Block)>, names: Option<Vec<str>> }
+/// A block that is being saved: where its nodes are, and a copy of everything else. The nodes are read while the world goes
+/// on, so when the block changes in the meantime, it is copied before anything is written. See [[Live.heed]].
+pub struct Loan { at: Pos, slot: u32, edition: u32, nodes: Lent, rest: Block }
+
+/// Blocks to save, and the names of all nodes when they changed.
+priv struct Batch { blocks: Vec<Loan>, names: Option<Vec<str>> }
+
+/// Copies of the blocks in a batch that changed while it was packed, in the same order.
+pub struct Patches { blocks: Vec<(Pos, Block)> = [], names: Option<Vec<str>> = .None }
 
 /// The blocks of a batch are packed first. Then the thread borrows the open [[MapFile]] and writes them.
-priv enum Chore { Pack(Batch), Write(u64), Tidy }
+priv enum Chore { Pack(Batch), Write { file: u64, patches: Patches }, Tidy }
 
 /// Gives memory that was freed back to the system. See `native/lua.c`.
 pub shareable extern service Tidiness { fn tidy() = "lu_tidy" }
-/// What the thread has done. The file is back after `Written`, and the memory of the copies after `Packed`. After `Refused`
-/// the file is back too, but another program has it locked, and the thread still has the batch.
-priv enum Report { Packed(Vec<(Pos, Block)>), Written(Option<str>), Refused }
+/// What the thread has done. After `Packed` it does not read the blocks any more. The file is back after `Written`. After
+/// `Refused` the file is back too, but another program has it locked, and the thread still has the batch.
+priv enum Report { Packed(Vec<Loan>), Written(Option<str>), Refused }
 
 priv linear struct KeeperKit { chores: std.sync.Receiver<Chore>, reports: std.sync.Sink<Report> }
 
@@ -35,8 +42,10 @@ pub struct Saving {
     pub kept: u32 = 0
     /// Blocks that are still to be saved in this round.
     pub round: Vec<Pos> = []
-    /// Copies whose memory can be used again.
-    pub spare: Vec<(Pos, Block)> = []
+    /// For each batch that is packed and not written, what changed in the meantime.
+    pub patches: Vec<Patches> = []
+    /// How many blocks have changed while they were packed.
+    pub mended: u64 = 0
     /// How many nodes had names when the thread last heard of them.
     pub names: u64 = 0
     /// How many blocks left memory since it was given back, and for how many seconds none did.
@@ -54,10 +63,8 @@ pub struct Saving {
 
 /// Writing one takes about 30 ms, of which 9 ms are waiting for the disk.
 priv const BATCH: u64 = 2000
-/// Copies take 16 kB for each block, so not too many are made ahead.
+/// How many batches the thread has at a time.
 priv const AHEAD: u32 = 2
-/// How many copies to keep for the next round: 8 MB.
-priv const SPARE: u64 = 500
 /// From this many blocks on, other processors help to pack them.
 priv const MANY: u64 = 256
 /// How many of them a processor takes in one go.
@@ -73,7 +80,7 @@ priv const REMIND: u64 = 30_000_000_000
 /// How long a server that is about to stop waits for the file.
 priv const LAST_CHANCE: u64 = 60_000_000_000
 
-priv fn Keeper.start() -> Keeper needs { Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
+priv fn Keeper.start() -> Keeper needs { Lending, Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
     let chores: std.sync.Channel<Chore> = std.sync.Channel.unbounded()
     let reports: std.sync.Channel<Report> = std.sync.Channel.unbounded()
     let kit = KeeperKit { chores: chores.with_receiver(|r| r.share()), reports: reports.sink() }
@@ -105,7 +112,7 @@ priv fn Keeper.dismiss(move k: Keeper) {
 }
 
 /// The work of the thread, until there is none left.
-priv fn keep(move kit: KeeperKit) needs { Tidiness, std.sys.Fs, std.tasks.Tasks } {
+priv fn keep(move kit: KeeperKit) needs { Lending, Tidiness, std.sys.Fs, std.tasks.Tasks } {
     let KeeperKit { chores, reports } = move kit
     let names: Vec<str> = []
     let ready: Vec<Vec<Stored>> = []
@@ -120,9 +127,11 @@ priv fn keep(move kit: KeeperKit) needs { Tidiness, std.sys.Fs, std.tasks.Tasks 
                 ready.push(pack_all(blocks, names))
                 .Packed(blocks)
             }
-            .Write(handle) => {
-                let file = std.hot.box_take<MapFile>(handle)
+            .Write { file: handle, patches: Patches { blocks, names: news } } => {
+                if news is .Some(newer) { names = newer }
                 if ready.is_empty() { ready.push([]) }
+                mend(mut ready[0], blocks, names)
+                let file = std.hot.box_take<MapFile>(handle)
                 let done = try file.save(ready[0], TRY_MS)
                 std.hot.box_put<MapFile>(handle, move file)
                 if done is .Ok(false) { .Refused } else {
@@ -140,22 +149,39 @@ priv fn keep(move kit: KeeperKit) needs { Tidiness, std.sys.Fs, std.tasks.Tasks 
 
 priv fn Packer.stored(mut p: Packer, b: view (Pos, Block), names: view Vec<str>) -> Stored { Stored { at: b.0, data: p.pack(b.1, names), known: b.1.stored } }
 
-/// The blocks as they go to disk.
-priv fn pack_all(blocks: [(Pos, Block)], names: view Vec<str>) -> Vec<Stored> needs { std.tasks.Tasks } {
-    let out: Vec<Stored> = []
-    if blocks.len() <= MANY {
-        let p = Packer.new()
-        for i in 0..blocks.len() { out.push(p.stored(blocks[i], names)) }
-        return out
+/// Puts copies in the place of what was packed while it changed.
+priv fn mend(mut packed: Vec<Stored>, blocks: view Vec<(Pos, Block)>, names: view Vec<str>) {
+    if blocks.is_empty() { return }
+    let p = Packer.new()
+    let at: u64 = 0
+    for i in 0..blocks.len() {
+        while at < packed.len() && packed[at].at != blocks[i].0 { at += 1 }
+        let stored = p.stored(blocks[i], names)
+        if at < packed.len() { packed[at] = stored } else { packed.push(stored) }
     }
+}
+
+/// Packs some of the blocks.
+priv fn pack_some(blocks: [Loan], names: view Vec<str>) -> Vec<Stored> needs { Lending } {
+    let out: Vec<Stored> = []
+    let p = Packer.new()
+    let desk = Block.blank()
+    for i in 0..blocks.len() {
+        let loan: view Loan = blocks[i]
+        loan.nodes.read(mut desk)
+        loan.rest.copy_rest(mut desk)
+        out.push(Stored { at: loan.at, data: p.pack(desk, names), known: loan.rest.stored })
+    }
+    out
+}
+
+/// The blocks as they go to disk.
+priv fn pack_all(blocks: [Loan], names: view Vec<str>) -> Vec<Stored> needs { Lending, std.tasks.Tasks } {
+    let out: Vec<Stored> = []
+    if blocks.len() <= MANY { return pack_some(blocks, names) }
     let portions: Vec<u64> = []
     for i in 0..(blocks.len() + PORTION - 1) / PORTION { portions.push(i * PORTION) }
-    let packed = std.tasks.par_map_dynamic(portions, 1, { from =>
-        let p = Packer.new()
-        let part: Vec<Stored> = []
-        for i in from..std.num.min(from + PORTION, blocks.len()) { part.push(p.stored(blocks[i], names)) }
-        part
-    })
+    let packed = std.tasks.par_map_dynamic(portions, 1, { from => pack_some(blocks[from..std.num.min(from + PORTION, blocks.len())], names) })
     std.Vec.drain_with(packed, { move part => out.append_move(part) })
     out
 }
@@ -163,7 +189,7 @@ priv fn pack_all(blocks: [(Pos, Block)], names: view Vec<str>) -> Vec<Stored> ne
 // The side of the world ------------------------------------------------------------------------------------------------
 
 /// Starts the thread if it is not there yet.
-priv fn Live.hire_keeper(mut w: Live) needs { Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
+priv fn Live.hire_keeper(mut w: Live) needs { Lending, Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
     if w.saving.keeper != 0 { return }
     match std.hot.try_box_new<Keeper>(Keeper.start()?) {
         .Ok(handle) => w.saving.keeper = handle
@@ -184,14 +210,23 @@ pub fn Live.dismiss_keeper(mut w: Live) {
 /// Notes what the thread has done.
 priv fn Live.heed(mut w: Live, move r: Report) {
     match move r {
-        .Packed(copies) => {
+        .Packed(loans) => {
             w.saving.packed += 1
-            if w.saving.spare.len() < BATCH { w.saving.spare.append_move(copies) }
+            let changed: Vec<(Pos, Block)> = []
+            for i in 0..loans.len() {
+                let (at, s) = (loans[i].at, loans[i].slot.to_u64())
+                // Nobody can have removed it: [[Live.unload]] and [[Live.delete]] wait for the batch.
+                if w.map.places[s] != at { continue }
+                if w.map.blocks[s].dirty || w.map.blocks[s].edition != loans[i].edition { changed.push((at, w.map.blocks[s].snapshot())) }
+            }
+            let names: Option<Vec<str>> = if changed.is_empty() { .None } else { w.new_names() }
+            w.saving.mended += changed.len()
+            w.saving.patches.push(Patches { blocks: changed, names })
         }
         .Written(problem) => {
             w.saving.away = false
             w.saving.kept += 1
-            if w.saving.round.is_empty() && w.saving.kept == w.saving.handed { w.saving.spare.truncate(SPARE) }
+            let _ = w.saving.patches.try_remove(0)
             if problem is .Some(why) { w.trouble = .Some(why.clone()) }
             if w.saving.locked != 0 {
                 let waited = std.perf.now_ns() - w.saving.locked
@@ -215,25 +250,26 @@ priv fn Live.heed(mut w: Live, move r: Report) {
     }
 }
 
-/// Copies the next blocks of the round and gives them to the thread.
-priv fn Live.hand_over(mut w: Live, k: Keeper) {
-    let names: Option<Vec<str>> = .None
-    if w.saving.names != w.world.nodes.ids.len() {
-        w.saving.names = w.world.nodes.ids.len()
-        names = .Some(w.world.nodes.names.clone())
-    }
-    let blocks: Vec<(Pos, Block)> = []
+/// The names of all nodes, if the thread does not know them yet.
+priv fn Live.new_names(mut w: Live) -> Option<Vec<str>> {
+    if w.saving.names == w.world.nodes.ids.len() { return .None }
+    w.saving.names = w.world.nodes.ids.len()
+    .Some(w.world.nodes.names.clone())
+}
+
+/// Gives the next blocks of the round to the thread.
+priv fn Live.hand_over(mut w: Live, k: Keeper) needs { Lending } {
+    let names = w.new_names()
+    let blocks: Vec<Loan> = []
     while blocks.len() < BATCH {
         let .Some(p) = w.saving.round.try_pop() else { break }
         let slot = w.map.find(p)
         if slot == NOWHERE { continue }
         let s = slot.to_u64()
-        let copied = w.saving.spare.try_pop() ?? (p, Block.empty())
-        copied.0 = p
-        w.map.blocks[s].snapshot(mut copied.1)
-        blocks.push(copied)
+        let rest = Block.empty()
+        w.map.blocks[s].copy_rest(mut rest)
+        blocks.push(Loan { at: p, slot, edition: w.map.blocks[s].edition, nodes: w.map.blocks[s].lend(), rest })
         w.map.blocks[s].stored = true
-        w.blanks.remove(p)
         w.map.blocks[s].dirty = false
         w.map.blocks[s].stale = false
         w.map.blocks[s].saved_stamp = w.map.blocks[s].stamp
@@ -245,17 +281,19 @@ priv fn Live.hand_over(mut w: Live, k: Keeper) {
 }
 
 /// Gives the thread what it can do next.
-priv fn Live.supply(mut w: Live, k: Keeper) {
+priv fn Live.supply(mut w: Live, k: Keeper) needs { Lending } {
     if w.trouble is .Some(_) { return }
     if !w.saving.away && w.saving.packed != w.saving.kept && (w.saving.locked == 0 || std.perf.now_ns() >= w.saving.again) {
         w.saving.away = true
-        if k.chores.send(.Write(w.file)) is .Err(_) { w.trouble = .Some("the thread that saves the world is gone") }
+        // What changed while the batch was packed goes with it, once.
+        let patches = if w.saving.patches.is_empty() { Patches {} } else { std.mem.replace(mut w.saving.patches[0], Patches {}) }
+        if k.chores.send(.Write { file: w.file, patches }) is .Err(_) { w.trouble = .Some("the thread that saves the world is gone") }
     }
     while !w.saving.round.is_empty() && w.saving.handed - w.saving.kept < AHEAD && w.trouble is .None { w.hand_over(k) }
 }
 
 /// Keeps saving under way. Something calls this often.
-pub fn Live.tend_keeper(mut w: Live) {
+pub fn Live.tend_keeper(mut w: Live) needs { Lending } {
     if w.saving.handed == w.saving.kept && w.saving.round.is_empty() { return }
     let k = std.hot.box_take<Keeper>(w.saving.keeper)
     let was_away = w.saving.away
@@ -283,7 +321,7 @@ pub fn Live.call_back(mut w: Live) {
 }
 
 /// Waits until everything that is being saved is on disk.
-pub fn Live.finish_saving(mut w: Live) {
+pub fn Live.finish_saving(mut w: Live) needs { Lending } {
     if w.saving.keeper == 0 { return }
     let k = std.hot.box_take<Keeper>(w.saving.keeper)
     let begun = std.perf.now_ns()
@@ -306,15 +344,19 @@ pub fn Live.finish_saving(mut w: Live) {
 
 /// Saves every changed block. The first [[AHEAD]] batches are as of this moment, and when there are more, those follow in
 /// later steps. With `all` it saves also blocks where only the time changed, and returns when everything is on disk.
-pub fn Live.save(mut w: Live, all: bool) needs { Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
+pub fn Live.save(mut w: Live, all: bool) needs { Lending, Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
     if w.file == 0 { return }
     if all { w.finish_saving() }
     // Saving takes longer than the time between two saves.
     if !w.saving.round.is_empty() { return }
+    let order: Vec<u64> = []
     for slot in w.map.all() {
         let b: view Block = w.map.blocks[slot.to_u64()]
-        if b.dirty || all && b.stale { w.saving.round.push(w.map.places[slot.to_u64()]) }
+        if b.dirty || all && b.stale { order.push(place_in_index(w.map.places[slot.to_u64()])) }
     }
+    // The last one goes first.
+    std.slice.sort(mut order)
+    for i in 0..order.len() { w.saving.round.push(at_index(order[order.len() - 1 - i])) }
     if !w.saving.round.is_empty() {
         w.hire_keeper()?
         if all { w.finish_saving() } else { w.tend_keeper() }
@@ -322,10 +364,21 @@ pub fn Live.save(mut w: Live, all: bool) needs { Tidiness, std.sys.Fs, std.sys.T
     if w.trouble is .Some(why) { fail BadWorld { why: why.clone() } }
 }
 
+/// A number that is larger for blocks that come later in the index of the file. Writing neighbours one after another takes
+/// a third less time than writing blocks in any order.
+@overflow(wrap)
+priv fn place_in_index(p: Pos) -> u64 { (p.x + 32768).cast_unsigned().to_u64() << 32 | (p.z + 32768).cast_unsigned().to_u64() << 16 | (p.y + 32768).cast_unsigned().to_u64() }
+@overflow(wrap)
+priv fn at_index(n: u64) -> Pos { Pos.at((n >> 32).to_i32() - 32768, (n & 0xffff).to_i32() - 32768, (n >> 16 & 0xffff).to_i32() - 32768) }
+
+/// Whether chunks are generated faster than they can be saved, and fill the memory. Then no new one is begun until the round
+/// is on its way to the disk.
+pub fn Live.is_swamped(w: Live) -> bool { w.map.count > SWAMPED && !w.saving.round.is_empty() }
+
 /// Takes blocks out of memory that nobody has needed for `patience` seconds, and returns where they were. Looks at a part of
 /// the map each time, and at all of it in the time in which Luanti does that once. When there are very many blocks, they go
 /// earlier than in Luanti, which would fill the memory with them.
-pub fn Live.unload(mut w: Live, passed: f64, patience: f64) -> Vec<Pos> needs { Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
+pub fn Live.unload(mut w: Live, passed: f64, patience: f64) -> Vec<Pos> needs { Lending, Tidiness, std.sys.Fs, std.sys.Threads, std.tasks.Tasks } fails { BadWorld } {
     let out: Vec<Pos> = []
     w.map.now += passed
     if w.file == 0 { return out }
@@ -349,9 +402,10 @@ pub fn Live.unload(mut w: Live, passed: f64, patience: f64) -> Vec<Pos> needs { 
             continue
         }
         // Changes have to be on disk first, and liquids that are about to flow stay.
-        if b.dirty || b.batch > w.saving.kept || !b.wet.all({ bits => bits == 0 }) { continue }
+        if b.dirty || b.lent || b.batch > w.saving.kept || !b.wet.all({ bits => bits == 0 }) { continue }
+        if b.stored { w.ledger.note(w.map.places[s], true) }
         out.push(w.map.places[s])
-        let _ = w.map.take(s.to_u32())
+        w.let_go(s.to_u32())
     }
     w.saving.let_go += out.len()
     w.saving.quiet = if out.is_empty() { w.saving.quiet + passed } else { 0.0 }
@@ -370,3 +424,5 @@ priv const WORTH_IT: u64 = 1 << 14
 /// This many blocks take about one gigabyte. From there on, they have to be needed every few seconds.
 priv const CROWDED: u64 = 1 << 16
 priv const HURRY: f64 = 4.0
+/// This many blocks take two gigabytes.
+pub const SWAMPED: u64 = 1 << 17

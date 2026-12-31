@@ -1,0 +1,110 @@
+/// Blocks that change while other threads read them.
+namespace bluanti
+
+/// Fills a block with one kind of node and one number.
+priv fn repaint(mut w: Live, p: Pos, n: u8) {
+    let s = w.map.find(p).to_u64()
+    for i in 0..BLOCK {
+        w.map.blocks[s].ids[i] = if n & 1 == 0 { AIR } else { 200 }
+        w.map.blocks[s].param2[i] = n
+    }
+    w.map.blocks[s].edition += 1
+    w.map.blocks[s].dirty = true
+}
+
+/// What number a block on disk has, if it has only one.
+priv fn painted(mut w: Live, p: Pos) -> Option<u8> needs { std.sys.Fs } {
+    let file = std.hot.box_take<MapFile>(w.file)
+    let found = try file.load(p)
+    std.hot.box_put<MapFile>(w.file, move file)
+    let .Ok(.Some(data)) = found else { return .None }
+    let .Ok(b) = try w.packer.unpack(data, w.world.nodes) else { return .None }
+    let n = b.param2[0]
+    for i in 0..BLOCK { if b.param2[i] != n || b.ids[i] != (if n & 1 == 0 { AIR } else { 200 }) { return .None } }
+    .Some(n)
+}
+
+test "what goes to disk together is as it was at one moment" {
+    provide { Lending, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+        let dir: str = std.os.temp_dir("/tmp", "bluanti_lent")?
+        let w = stored_world(dir)?
+        defer Live.close(move w)
+        // Always two blocks change at once, as when something moves from a chest to another.
+        let pairs: i32 = 700
+        for x in 0..pairs { for side in 0..2i32 {
+            let p = Pos.at(x, 0, 5 * side)
+            let _ = w.map.insert(p, Block.blank())
+            repaint(mut w, p, 0)
+        } }
+        let dice = std.rand.seeded(9)
+        let rounds: u64 = 0
+        while rounds < 12 {
+            w.save(false)?
+            let goal = w.saving.handed
+            while w.saving.kept < goal {
+                let (x, n) = (dice.below(pairs.to_u64()).to_i32(), dice.below(256).to_u8())
+                repaint(mut w, Pos.at(x, 0, 0), n)
+                repaint(mut w, Pos.at(x, 0, 5), n)
+                w.tend_keeper()
+                assert w.trouble is .None
+            }
+            rounds += 1
+            let wrong: u64 = 0
+            for x in 0..pairs {
+                let (a, b) = (painted(mut w, Pos.at(x, 0, 0)), painted(mut w, Pos.at(x, 0, 5)))
+                if a is .None || a != b { wrong += 1 }
+            }
+            w.rest()
+            assert wrong == 0
+        }
+        // Or this has shown nothing.
+        assert w.saving.mended > 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "what happens near a chunk while it is made is not lost" {
+    provide { Lending, LuaGate, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+        let dir: str = std.os.temp_dir("/tmp", "bluanti_near")?
+        let w = stored_world(dir)?
+        defer Live.close(move w)
+        w.hands = 4
+        for n in 0..12i32 {
+            // The block is beside the chunk, so a thread reads it and gives it back.
+            let lo = w.chunk_of(Pos.at(20 * n, 0, 0))
+            let beside = Pos.at(lo.x - 1, lo.y, lo.z)
+            let gone = Pos.at(lo.x - 1, lo.y + 1, lo.z)
+            for p in [beside, gone] {
+                let _ = w.map.insert(p, Block.blank())
+                repaint(mut w, p, 3)
+            }
+            w.wanted.push(Wanted { at: lo, ticket: 0 })
+            let node = node_in(beside, 77)
+            let count: i32 = 0
+            loop {
+                let progress = w.advance()
+                assert w.trouble is .None
+                if progress is .News { .. } { break }
+                // It changes until the chunk is there, but not so often that it can never be made.
+                if count < 2 {
+                    count += 1
+                    assert w.map.blocks[w.map.find(beside).to_u64()].lent
+                    assert w.set_node(node, 200, 0, (100 + count).to_u8(), 0)
+                    // A block that a thread reads can be removed, but its nodes stay where they are.
+                    if count == 1 {
+                        let left = w.graves.len()
+                        w.let_go(w.map.find(gone))
+                        assert w.graves.len() == left + 1
+                    }
+                }
+                w.wait_for_crew(1_000_000_000)
+            }
+            assert count == 2
+            let s = w.map.find(beside).to_u64()
+            assert w.map.blocks[s].param2[77] == 102 && w.map.blocks[s].ids[77] == 200 && !w.map.blocks[s].lent
+            assert w.graves.is_empty()
+            while !(w.advance() is .Idle) { w.wait_for_crew(1_000_000_000) }
+        }
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

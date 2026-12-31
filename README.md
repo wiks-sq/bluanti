@@ -55,23 +55,24 @@ Both sides show the best of several runs. Luanti is 5.18.1 built with `-O3` and 
 
 These numbers cover the C++ part of map generation only: no Lua, no saving, no network. Repeat them with `./dev speed`.
 
-Complete servers with minetest_game, while a mod has 196 chunks next to each other generated, including Lua callbacks and
+Complete servers with minetest_game, while a mod has 400 chunks next to each other generated, including Lua callbacks and
 saving, with liquids flowing on both sides. The first row has the default settings: Luanti then uses one thread for this generator, because with more its
 worlds can have [unfinished slices](https://github.com/luanti-org/luanti/issues/9357). In bluanti the threads never work on
 chunks that touch, and the result is checked to be exactly what one thread makes, so it uses 8 by default.
 
-| Time per chunk | Luanti | bluanti | Faster |
-|---|---|---|---|
-| Default settings | 85 ms | 4.6 ms | 18× |
-| 4 threads each | 23.3 ms | 4.6 ms | 5.1× |
-| 14 threads each | 15.9 ms | 4.6 ms | 3.4× |
+| | Luanti, per chunk | bluanti, per chunk | Faster | Luanti, until all is saved | bluanti | Faster |
+|---|---|---|---|---|---|---|
+| Default settings | 85.5 ms | 3.2 ms | 27× | 35.5 s | 2.7 s | 13× |
+| 4 threads each | 26.0 ms | 4.2 ms | 6.3× | 12.1 s | 3.0 s | 4.0× |
+| 14 threads each | 19.5 ms | 2.8 ms | 7.0× | 9.0 s | 2.6 s | 3.4× |
 
-Generating 1600 chunks with 14 threads each, long enough that both also have to save, took bluanti 6.0 ms per chunk and
-Luanti 19.7 ms. The longest that players would have had to wait was 0.16 s in bluanti and 1.7 to 1.9 s in Luanti. A
-thread writes the world to disk while the server goes on, and blocks that nobody needs leave memory as in Luanti, or
-earlier when there are more than 65,000.
+The times until all is saved include starting and stopping the server. bluanti generates faster than it saves, so in a
+large area saving sets the pace: 1600 chunks with 14 threads each took 5.0 ms per chunk in bluanti and 19.6 ms in Luanti.
+The longest that players would have had to wait was 0.12 s in bluanti and 1.2 to 1.7 s in Luanti. A thread writes the
+world to disk while the server goes on, and blocks that nobody needs leave memory as in Luanti, or earlier when there are
+more than 65,000. From 131,000 on, which take two gigabytes, generating waits for saving.
 
-With many threads bluanti is limited by the speed of the memory, and still far from ten times Luanti. Repeat this with
+With many threads bluanti is limited by the speed of the memory and of SQLite, and still not ten times as fast as Luanti. Repeat this with
 `./dev explore`. Luanti runs in Docker on the same computer.
 
 Players who walk away from each other through a finished world and look around, in processor cores used:

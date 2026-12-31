@@ -279,6 +279,6 @@ pub fn Live.clear_on_disk(mut w: Live, p: Pos) -> u64 needs { std.sys.Fs } {
         return had
     }
     // Nothing to change, so it need not stay in memory.
-    let _ = w.map.take(slot)
+    w.let_go(slot)
     0
 }

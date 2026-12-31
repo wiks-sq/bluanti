@@ -31,7 +31,7 @@ pub struct Crowd { pub chunks: u64 = 0, pub ns: u64 = 0, pub busy: u64 = 0, pub 
 
 /// Generates `side` times `side` chunks with `hands` threads, starting at the first chunk `lo`, like for a mod that asks for
 /// the whole area.
-pub fn time_crowd(world: World, lo: Pos, side: i32, hands: i64, check: bool) -> Crowd needs { LuaGate, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Threads } fails { BadWorld } {
+pub fn time_crowd(world: World, lo: Pos, side: i32, hands: i64, check: bool) -> Crowd needs { Lending, LuaGate, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Threads } fails { BadWorld } {
     let r = Crowd {}
     let w = Live.sketch(world.clone(), Pos.at(5, 5, 5), 31007)
     w.makers.push(Maker.new(80, 80, 80))

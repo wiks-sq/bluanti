@@ -39,6 +39,8 @@ pub linear struct Crew {
     priv plan: Vec<Planned>
     /// Chunks for later.
     priv ahead: Vec<Pos>
+    /// Chunks that were made before anybody heard of it.
+    priv early: Vec<Pos>
 }
 
 /// What came of looking after the wanted blocks.
@@ -61,8 +63,8 @@ pub fn crew_size(wanted: i64) -> u64 needs { std.os.Libc } {
 priv const MOST_HANDS: u64 = 8
 
 /// Starts `size` threads. With an outfit each of them also runs the scripts that mods made for the generator.
-pub fn Crew.start(size: u64, world: World, outfit: Option<Outfit>, definitions: u64) -> Crew needs { LuaGate, std.sys.Threads } fails { BadWorld } {
-    let crew = Crew { hands: Vec.new_linear(), busy: [], knows: [], done: std.sync.Channel.unbounded(), spare: [], plan: [], ahead: [] }
+pub fn Crew.start(size: u64, world: World, outfit: Option<Outfit>, definitions: u64) -> Crew needs { Lending, LuaGate, std.sys.Threads } fails { BadWorld } {
+    let crew = Crew { hands: Vec.new_linear(), busy: [], knows: [], done: std.sync.Channel.unbounded(), spare: [], plan: [], ahead: [], early: [] }
     for who in 0..size {
         let jobs: std.sync.Channel<Work> = std.sync.Channel.unbounded()
         let kit = Kit { who, world: world.clone(), outfit: outfit.clone(), jobs: jobs.with_receiver(|r| r.share()), done: crew.done.sink() }
@@ -92,7 +94,7 @@ priv fn Kit.drop(move kit: Kit) {
 
 /// Lets the threads finish what they are doing and stops them.
 pub fn Crew.dismiss(move crew: Crew) {
-    let Crew { hands, busy: _, knows: _, done, spare: _, plan: _, ahead: _ } = move crew
+    let Crew { hands, busy: _, knows: _, done, spare: _, plan: _, ahead: _, early: _ } = move crew
     for h in hands.view_linear() { std.sync.Channel.close(h.jobs) }
     std.Vec.drain_with(move hands, { move h =>
         let Hand { jobs, thread } = move h
@@ -125,6 +127,13 @@ priv fn Crew.plans(crew: Crew, lo: Pos) -> bool {
     for p in crew.plan { if p.lo == lo { return true } }
     for p in crew.ahead { if p == lo { return true } }
     false
+}
+
+/// Whether a chunk was made before anybody heard of it. The next question gets another answer.
+priv fn Crew.was_early(mut crew: Crew, lo: Pos) -> bool {
+    let .Some(i) = crew.early.find_index({ p => p == lo }) else { return false }
+    let _ = crew.early.try_remove(i)
+    true
 }
 
 /// Whether two chunks share blocks, counting the layer of blocks around each.
@@ -167,26 +176,36 @@ priv fn Live.unsure_around(w: Live, lo: Pos) -> bool {
     false
 }
 
-/// Gives a maker the blocks in and around its chunk. The thread puts them together, because that takes a while.
+/// Lends a maker the blocks in and around its chunk. The thread copies them, because that takes a while.
 @overflow(wrap)
-priv fn Live.hand_out(mut w: Live, mut m: Maker, lo: Pos) needs { std.sys.Fs } {
+priv fn Live.hand_out(mut w: Live, mut m: Maker, lo: Pos) needs { Lending, std.sys.Fs } {
     let i: u64 = 0
     for z in lo.z - 1..=lo.z + w.chunk.z { for y in lo.y - 1..=lo.y + w.chunk.y { for x in lo.x - 1..=lo.x + w.chunk.x {
         if i == m.cubes.len() { m.cubes.push(Cube {}) }
         let slot = w.fetch(Pos.at(x, y, z))
-        m.cubes[i].there = slot != NOWHERE
+        m.cubes[i].from = .None
         if slot != NOWHERE {
-            // It stays until the chunk is done.
             w.map.blocks[slot.to_u64()].used = w.map.now
-            let b: view Block = w.map.blocks[slot.to_u64()]
-            if m.cubes[i].ids.len() == BLOCK {
-                std.slice.copy_from(mut m.cubes[i].ids[..], b.ids)
-                std.slice.copy_from(mut m.cubes[i].light[..], b.light)
-                std.slice.copy_from(mut m.cubes[i].param2[..], b.param2)
-            } else { m.cubes[i] = Cube { ids: b.ids.clone(), light: b.light.clone(), param2: b.param2.clone(), there: true } }
+            w.map.blocks[slot.to_u64()].lent = true
+            m.cubes[i].from = .Some(w.map.blocks[slot.to_u64()].lend())
         }
         i += 1
     } } }
+}
+
+/// Notes that the thread no longer reads the blocks in and around a chunk.
+priv fn Live.take_back(mut w: Live, crew: Crew, lo: Pos) {
+    for x in lo.x - 1..=lo.x + w.chunk.x { for z in lo.z - 1..=lo.z + w.chunk.z { for y in lo.y - 1..=lo.y + w.chunk.y {
+        let slot = w.map.find(Pos.at(x, y, z))
+        if slot != NOWHERE { w.map.blocks[slot.to_u64()].lent = false }
+    } } }
+    if !crew.busy.any({ b => b }) { w.graves.clear() }
+}
+
+/// Removes a block from memory. If a thread may still be reading it, its nodes stay until none does.
+pub fn Live.let_go(mut w: Live, slot: u32) {
+    let b = w.map.take(slot)
+    if b.lent { w.graves.push(b) }
 }
 
 /// Puts what a maker made into the map without copying it. The maker keeps the memory of blocks that were there before.
@@ -195,6 +214,10 @@ priv fn Live.take_over(mut w: Live, mut m: Maker, lo: Pos) needs { std.sys.Fs } 
     let i: u64 = 0
     let last = Pos.at(lo.x + w.chunk.x - 1, lo.y + w.chunk.y - 1, lo.z + w.chunk.z - 1)
     for z in lo.z - 1..=last.z + 1 { for y in lo.y - 1..=last.y + 1 { for x in lo.x - 1..=last.x + 1 {
+        if m.cubes[i].same {
+            i += 1
+            continue
+        }
         let p = Pos.at(x, y, z)
         let slot = w.fetch(p)
         if slot == NOWHERE {
@@ -233,8 +256,36 @@ priv fn Live.at_hand(mut w: Live, p: Pos) -> Option<i32> needs { std.sys.Fs } {
     if w.trouble is .Some(_) || !w.reaches(w.chunk_of(p)) { .Some(EMERGE_CANCELLED) } else { .None }
 }
 
+/// Asks the file about places further down the list, as long as it is here.
+priv fn Live.survey_ahead(mut w: Live) needs { std.sys.Fs } {
+    if w.file == 0 || w.saving.away { return }
+    w.surveyed = std.num.max(w.surveyed, w.next_wanted)
+    let left: u64 = 1024
+    let asked: u64 = 0
+    let last: Option<Pos> = .None
+    while left > 0 && asked < ASKED && w.surveyed < w.wanted.len() && w.surveyed < w.next_wanted + FORESIGHT {
+        let lo = w.chunk_of(w.wanted[w.surveyed].at)
+        w.surveyed += 1
+        left -= 1
+        if last == .Some(lo) || !w.reaches(lo) { continue }
+        last = .Some(lo)
+        // A chunk of the usual size and what is around it is smaller than a cube, so its corners are in all that it touches.
+        for x in [lo.x - 1, lo.x + w.chunk.x] { for y in [lo.y - 1, lo.y + w.chunk.y] { for z in [lo.z - 1, lo.z + w.chunk.z] {
+            let p = Pos.at(x, y, z)
+            if w.ledger.knows(p) { continue }
+            w.survey(p)
+            asked += 1
+        } } }
+    }
+}
+/// How many cubes to ask about at a time. One takes about half a millisecond.
+priv const ASKED: u64 = 8
+/// How many wanted blocks to look at in advance. Saving takes long enough to generate many of them.
+priv const FORESIGHT: u64 = 1 << 15
+
 /// Plans chunks for blocks further down the list, so that every thread has something to do.
 priv fn Live.look_ahead(mut w: Live, mut crew: Crew) needs { std.sys.Fs } {
+    w.survey_ahead()
     w.planned = std.num.max(w.planned, w.next_wanted)
     let left: u64 = 1024
     let scouted: u64 = 0
@@ -281,7 +332,8 @@ priv const SCOUTED: u64 = 8
 priv const VIEW: u64 = 8
 
 /// Hands chunks to threads that have nothing to do. A chunk waits for earlier ones that touch it.
-priv fn Live.set_to_work(mut w: Live, mut crew: Crew) needs { std.sys.Fs } {
+priv fn Live.set_to_work(mut w: Live, mut crew: Crew) needs { Lending, std.sys.Fs } {
+    if w.is_swamped() { return }
     for i in 0..crew.plan.len() {
         let lo = crew.plan[i].lo
         let free = crew.plan[i].stage == .Waiting
@@ -310,6 +362,7 @@ priv fn Live.set_to_work(mut w: Live, mut crew: Crew) needs { std.sys.Fs } {
 priv fn Live.put_down(mut w: Live, mut crew: Crew, i: u64) -> bool needs { std.sys.Fs } {
     let lo = crew.plan[i].lo
     let .Some(maker) = std.mem.replace(mut crew.plan[i].made, .None) else { return false }
+    w.take_back(crew, lo)
     if crew.plan[i].tries < 3 && w.look(lo) != crew.plan[i].seen {
         crew.plan[i].tries += 1
         crew.plan[i].stage = .Waiting
@@ -325,7 +378,7 @@ priv fn Live.put_down(mut w: Live, mut crew: Crew, i: u64) -> bool needs { std.s
 }
 
 /// Starts the threads if they are not there yet.
-pub fn Live.gather_crew(mut w: Live) needs { LuaGate, std.os.Libc, std.sys.Threads } fails { BadWorld } {
+pub fn Live.gather_crew(mut w: Live) needs { Lending, LuaGate, std.os.Libc, std.sys.Threads } fails { BadWorld } {
     if w.crew != 0 { return }
     let crew = Crew.start(crew_size(w.hands), w.world, w.outfit, w.definitions())?
     match std.hot.try_box_new<Crew>(move crew) {
@@ -352,7 +405,7 @@ pub fn Live.wait_for_crew(mut w: Live, ns: u64) {
 }
 
 /// Looks after the next wanted block.
-pub fn Live.advance(mut w: Live) -> Progress needs { LuaGate, std.os.Libc, std.sys.Fs, std.sys.Threads } {
+pub fn Live.advance(mut w: Live) -> Progress needs { Lending, LuaGate, std.os.Libc, std.sys.Fs, std.sys.Threads } {
     w.tend_keeper()
     if w.crew == 0 && w.wanted.is_empty() { return .Idle }
     if (try w.gather_crew()) is .Err(BadWorld { why }) {
@@ -365,7 +418,7 @@ pub fn Live.advance(mut w: Live) -> Progress needs { LuaGate, std.os.Libc, std.s
     progress
 }
 
-priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { std.sys.Fs } {
+priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lending, std.sys.Fs } {
     if crew.collect() is .Some(why) { w.trouble = .Some(why) }
     if w.trouble is .Some(_) { return .Idle }
     let next: Option<Wanted> = .None
@@ -378,8 +431,10 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { std.s
         let viewers = first.ticket == FOR_VIEWERS
         let there = w.at_hand(first.at)
         if there is .None && viewers && !w.audience.may_make(first.at) { there = .Some(EMERGE_CANCELLED) }
-        if there is .Some(how) {
+        if there is .Some(found) {
             w.next_wanted += 1
+            // Luanti tells the first one who wanted a block of a chunk that it was generated.
+            let how = if found == EMERGE_FROM_MEMORY && crew.was_early(w.chunk_of(first.at)) { EMERGE_GENERATED } else { found }
             if !viewers { return .News { made: false, answer: .Some((first, how)) } }
             w.audience.served(first.at)
             if how != EMERGE_CANCELLED { w.outdate(first.at, false) }
@@ -393,6 +448,8 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { std.s
         w.wanted.clear()
         w.next_wanted = 0
         w.planned = 0
+        w.surveyed = 0
+        crew.early.clear()
         if crew.plan.is_empty() && crew.ahead.is_empty() { return .Idle }
     }
     w.set_to_work(mut crew)
@@ -407,14 +464,14 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { std.s
         w.next_wanted += 1
         if first.ticket != FOR_VIEWERS { return .News { made: true, answer: .Some((first, EMERGE_GENERATED)) } }
         w.audience.served(first.at)
-    }
+    } else { crew.early.push(lo) }
     .News { made: true, answer: .None }
 }
 
 // The other side -------------------------------------------------------------------------------------------------------
 
 /// The work of one thread, until there is none left.
-priv fn toil(move kit: Kit) needs { LuaGate } {
+priv fn toil(move kit: Kit) needs { Lending, LuaGate } {
     if kit.outfit is .Some(_) {
         match std.hot.try_box_new_shared<Kit>(move kit) {
             .Ok(handle) => LuaGate.enter(0, handle)
@@ -425,9 +482,9 @@ priv fn toil(move kit: Kit) needs { LuaGate } {
     let Kit { who, world, outfit: _, jobs, done } = move kit
     while (try jobs.recv()) is .Ok(Work { maker, world: news }) {
         if news is .Some(newer) { world = newer }
-        maker.vol.unpack(maker.cubes)
+        maker.vol.unpack(maker.cubes, mut maker.desk)
         maker.make(world)
-        maker.vol.pack(mut maker.cubes)
+        maker.vol.pack(mut maker.cubes, mut maker.desk)
         if done.send(Made { who, maker: .Some(maker), problem: .None }) is .Err(_) { break }
     }
     std.sync.Receiver.release(move jobs)
@@ -440,7 +497,7 @@ pub fn bl_toil(handle: u64) {
     let Kit { who, world, outfit, jobs, done } = std.hot.box_into_inner<Kit>(handle)
     let problem: Option<str> = .None
     if outfit is .Some(o) {
-        problem = provide { std.Unsafe, LuaVm, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemStdio } { toil_with_scripts(who, world, o, jobs, done) }
+        problem = provide { Lending, LuaVm, std.Unsafe, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemStdio } { toil_with_scripts(who, world, o, jobs, done) }
     }
     if problem is .Some(_) { let _ = done.send(Made { who, maker: .None, problem }) }
     std.sync.Receiver.release(move jobs)
@@ -448,7 +505,7 @@ pub fn bl_toil(handle: u64) {
 }
 
 /// Returns why it had to stop.
-priv fn toil_with_scripts(who: u64, world: World, outfit: Outfit, jobs: std.sync.Receiver<Work>, done: std.sync.Sink<Made>) -> Option<str> needs { LuaVm, std.Unsafe, std.sys.Fs } {
+priv fn toil_with_scripts(who: u64, world: World, outfit: Outfit, jobs: std.sync.Receiver<Work>, done: std.sync.Sink<Made>) -> Option<str> needs { Lending, LuaVm, std.Unsafe, std.sys.Fs } {
     let live = std.hot.box_new(Held.new(Live.sketch(world.clone(), outfit.config.chunk_size(), outfit.config.map_int("mapgen_limit"))))
     let lua = match try Lua.start(outfit.engine(live)) {
         .Ok(lua) => lua
@@ -458,7 +515,7 @@ priv fn toil_with_scripts(who: u64, world: World, outfit: Outfit, jobs: std.sync
         while (try jobs.recv()) is .Ok(Work { maker, world: news }) {
             let held = std.hot.box_take<Held>(live)
             if news is .Some(newer) { held.w[0].world = newer }
-            maker.vol.unpack(maker.cubes)
+            maker.vol.unpack(maker.cubes, mut maker.desk)
             maker.make(held.w[0].world)
             held.w[0].makers = [maker]
             std.hot.box_put<Held>(live, move held)
@@ -469,7 +526,7 @@ priv fn toil_with_scripts(who: u64, world: World, outfit: Outfit, jobs: std.sync
             std.hot.box_put<Held>(live, move held)
             let .Some(maker) = made else { fail LuaError { text: "a script lost its chunk" } }
             for p in flows { maker.flowing.push(p) }
-            maker.vol.pack(mut maker.cubes)
+            maker.vol.pack(mut maker.cubes, mut maker.desk)
             if done.send(Made { who, maker: .Some(maker), problem: .None }) is .Err(_) { break }
         }
         let _ = lua.event(2, 0.0, 0.0, [])?

@@ -17,6 +17,8 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 | `volume.blood`, `map.blood` | The box of nodes being generated, and the blocks in memory |
 | `live.blood`, `world_calls.blood` | The running world: loading, generating, changing and saving blocks; the functions Lua calls on it |
 | `keeper.blood` | The thread that saves blocks, and letting go of blocks nobody needs |
+| `ledger.blood` | Which blocks the file of the map has, for when it is away or was never asked |
+| `lend.blood`, `native/lend.c` | How other threads read blocks while the server's thread may change them, and what to check afterwards |
 | `crew.blood` | Threads that generate chunks, and which chunk is next |
 | `jobs.blood` | Lua states on other threads: async jobs, scripts of the generator, values they share |
 | `relight.blood` | Light after changes, ported from `voxelalgorithms.cpp` |
@@ -71,6 +73,8 @@ Luanti 5.18.1 rebuilt in Blood. Read `PROGRESS.md` for what is next.
 
 - `world.lua` reads nodes straight from the engine's memory through `bridge.view`, so the hash in `find_slot` must stay the
   one in `map.blood`. Every Blood function that can load blocks ends with `w.show()`.
+- Whatever changes nodes or light of a block must raise its `edition` or set `dirty`: threads that generate or save read
+  blocks where they are and rely on it. Remove blocks with `w.let_go`, never with `map.take`.
 
 ## Blood notes
 

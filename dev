@@ -116,7 +116,7 @@ threads() {
   for w in mtg-surface mtg-deep dev-surface; do echo "$w:"; ./bin/bluanti crowd "$cache/out/$w/world" "$seed" 6 3 8 || failed=1; done
   return $failed
 }
-explore() { LUANTI_REF=$cache ./tools/explore.sh 14; }
+explore() { LUANTI_REF=$cache ./tools/explore.sh "${@:-20}"; }
 load() { LUANTI_REF=$cache ./tools/load/run.sh 10 40 80; }
 wire() { ./tools/wire/wire.sh "$cache/wire" "$cache/minetest_game" 12 singer "chat hello"; }
 # The player may use commands that give items, as often as it likes.
@@ -155,8 +155,8 @@ together() {
 gate() { setup; together check tests build; together parity resave threads api nature defs; echo "gate: ok"; }
 
 case ${1:-} in
-  regenerate | speed) "$@" ;;
-  setup | check | build | reference | parity | api | nature | defs | resave | threads | explore | load | wire | play | meet | client | service | install | gate) "$1" ;;
+  regenerate | speed | explore) "$@" ;;
+  setup | check | build | reference | parity | api | nature | defs | resave | threads | load | wire | play | meet | client | service | install | gate) "$1" ;;
   test) tests ;;
   *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

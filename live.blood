@@ -11,9 +11,8 @@ pub struct Live {
     pub file: u64 = 0
     /// Writing to it, see `keeper.blood`.
     pub saving: Saving = Saving {}
-    /// Places that are known to have no block on disk, because asking for each one takes longer than anything else about
-    /// a chunk that nobody has been to.
-    pub blanks: Blanks
+    /// Which blocks are on disk, as far as anybody has looked.
+    pub ledger: Ledger
     pub packer: Packer
     /// The clients that look at this world.
     pub audience: Audience = Audience {}
@@ -28,8 +27,12 @@ pub struct Live {
     /// Blocks to load or generate, first come first served.
     pub wanted: Vec<Wanted> = []
     pub next_wanted: u64 = 0
+    /// Blocks that left the map while a thread was reading them.
+    pub graves: Vec<Block> = []
     /// How far down that list chunks were planned.
     pub planned: u64 = 0
+    /// How far down the file was asked which blocks there are.
+    pub surveyed: u64 = 0
     /// The [[Crew]] that generates chunks, once there is one, how many threads it should have, and what those start with
     /// when mods have scripts for them.
     pub crew: u64 = 0
@@ -95,7 +98,7 @@ pub fn Live.open(dir: str, move world: World, chunk: Pos, limit: i32) -> Live ne
 /// A world that is only in memory.
 pub fn Live.sketch(move world: World, chunk: Pos, limit: i32) -> Live {
     let luck = Pcg.new(world.seed.to_i64().cast_unsigned())
-    Live { map: WorldMap.new(), blanks: Blanks.new(), packer: Packer.new(), world, makers: [], day: Relight.new(), night: Relight.new(), bodies: Bodies.new(), luck, chunk, limit }
+    Live { map: WorldMap.new(), ledger: Ledger.new(), packer: Packer.new(), world, makers: [], day: Relight.new(), night: Relight.new(), bodies: Bodies.new(), luck, chunk, limit }
 }
 
 pub fn Live.close(move w: Live) needs { std.sys.Fs } {
@@ -116,7 +119,9 @@ pub fn Live.fetch(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
 
 @cold
 fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
-    if w.file == 0 || w.blanks.has(p) { return NOWHERE }
+    if w.file == 0 { return NOWHERE }
+    if !w.ledger.knows(p) { w.survey(p) }
+    if w.ledger.lacks(p) || w.trouble is .Some(_) { return NOWHERE }
     w.call_back()
     let file = std.hot.box_take<MapFile>(w.file)
     let found = try file.load(p)
@@ -124,7 +129,7 @@ fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     let data = match found {
         .Ok(.Some(data)) => data
         .Ok(.None) => {
-            w.blanks.add(p)
+            w.ledger.note(p, false)
             return NOWHERE
         }
         .Err(BadWorld { why }) => {
@@ -146,8 +151,20 @@ fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     slot
 }
 
-/// Whether nobody can tell at the moment if there is a block at `p`, because the file is being written.
-pub fn Live.unsure(w: Live, p: Pos) -> bool { w.saving.away && w.map.find(p) == NOWHERE && !w.blanks.has(p) }
+/// Asks the file which blocks there are around `p`.
+pub fn Live.survey(mut w: Live, p: Pos) needs { std.sys.Fs } {
+    w.call_back()
+    let file = std.hot.box_take<MapFile>(w.file)
+    let found = try file.cube(p)
+    std.hot.box_put<MapFile>(w.file, move file)
+    match found {
+        .Ok(bits) => w.ledger.learn(p, bits)
+        .Err(BadWorld { why }) => w.trouble = .Some(why)
+    }
+}
+
+/// Whether nobody can get at the block at `p` or tell if there is one, because the file is being written.
+pub fn Live.unsure(w: Live, p: Pos) -> bool { w.saving.away && w.map.find(p) == NOWHERE && !w.ledger.lacks(p) }
 
 /// Like [[Live.fetch]], but makes an empty block where there is none.
 pub fn Live.fetch_or_make(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
@@ -304,7 +321,7 @@ pub fn Live.copy_in(mut w: Live, area: Box3, ids: [u16], mut light: [u8], param2
 }
 
 /// Unlocks the file of the map, or lets it be written. Something calls this after every step.
-pub fn Live.rest(mut w: Live) needs { std.sys.Fs } {
+pub fn Live.rest(mut w: Live) needs { Lending, std.sys.Fs } {
     if w.file == 0 { return }
     w.tend_keeper()
     if w.saving.away { return }
@@ -314,7 +331,7 @@ pub fn Live.rest(mut w: Live) needs { std.sys.Fs } {
 }
 
 /// Where the blocks on disk are.
-pub fn Live.saved(mut w: Live) -> Vec<Pos> needs { std.sys.Fs } {
+pub fn Live.saved(mut w: Live) -> Vec<Pos> needs { Lending, std.sys.Fs } {
     if w.file == 0 { return [] }
     w.finish_saving()
     let file = std.hot.box_take<MapFile>(w.file)
@@ -330,7 +347,7 @@ pub fn Live.saved(mut w: Live) -> Vec<Pos> needs { std.sys.Fs } {
 }
 
 /// Removes a block from memory and from disk.
-pub fn Live.delete(mut w: Live, p: Pos) -> bool needs { std.sys.Fs } {
+pub fn Live.delete(mut w: Live, p: Pos) -> bool needs { Lending, std.sys.Fs } {
     if w.file == 0 { return false }
     w.finish_saving()
     let file = std.hot.box_take<MapFile>(w.file)
@@ -341,7 +358,8 @@ pub fn Live.delete(mut w: Live, p: Pos) -> bool needs { std.sys.Fs } {
         return false
     }
     let slot = w.map.find(p)
-    if slot != NOWHERE { let _ = w.map.take(slot) }
+    if slot != NOWHERE { w.let_go(slot) }
+    w.ledger.note(p, false)
     w.outdate(p, false)
     true
 }

@@ -227,7 +227,7 @@ pub fn bl_body_stray(world: u64, id: u32) -> i32 {
 /// Forgets all sleeping objects, in the blocks in memory or everywhere.
 @c_fn("bl_clear_objects")
 pub fn bl_clear_objects(world: u64, everywhere: i32) -> i32 {
-    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+    provide { Lending, LuaVm, std.Unsafe, std.sys.SystemFs } {
         with_live<i32>(world, |mut w: Live| -> i32 {
             let n: u64 = 0
             if everywhere != 0 { for p in w.saved() { if w.map.find(p) == NOWHERE { n += w.clear_on_disk(p) } } }

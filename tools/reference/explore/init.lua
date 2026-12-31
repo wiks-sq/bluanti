@@ -15,6 +15,8 @@ core.after(0, function()
 		if action == core.EMERGE_GENERATED then made = made + 1 end
 		if left > 0 then return end
 		local ms = (core.get_us_time() - start) / 1000
+		-- Exactly one block of each chunk is said to have been generated.
+		assert(made == side * side, made .. " answers for " .. side * side .. " chunks")
 		core.safe_file_write(core.get_worldpath() .. "/explore.txt", ("%d chunks in %d ms, %.2f ms per chunk, longest step %d ms\n"):format(side * side, ms, ms / side / side, longest / 1000))
 		core.request_shutdown()
 	end)

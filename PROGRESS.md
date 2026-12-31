@@ -69,5 +69,13 @@ The order is by what a playable, compatible server needs next. "Done" means chec
     place every two seconds or so, when a walking player is further away than that, so it cost more than it saved
 - [x] Deployment (`tools/deploy`): systemd services that start again after a crash or a hang, access to their own files
   only, backups while the server runs, restoring, updating and going back. `./dev service` tries it all
-- [ ] Generator with many threads: only 4 times faster than Luanti with 14 threads. It needs less memory traffic
+- [x] Generating goes on while blocks are being saved: `ledger.blood` knows which blocks the file has. Other threads read
+  blocks where they are instead of getting copies (`lend.blood`). 1156 chunks with 8 threads took 9.2 s and take 3.7 s
+- [x] Blocks around a chunk that stay as they were are neither copied back nor saved nor sent again
+- [x] `emerge_area` says of one block of each chunk that it was generated, like Luanti, also with several threads
+- [ ] Generator with many threads: 6 to 7 times faster than Luanti with 4 to 14 threads, 4 times when saving sets the pace.
+  Writing a block takes the SQLite package 20 us, spread over all of its functions; the original needs 7 to 12.
+  A thread spends 7.5 of 12 ms per chunk on generating and 2.4 on getting memory for new blocks from the system
+  - Tried and dropped: another allocator, one arena, huge pages, reusing the memory of blocks that left, larger batches.
+    None made it faster
 - [ ] Further speedups until measurements show none are left

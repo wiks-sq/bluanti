@@ -1,0 +1,30 @@
+/// Lending the nodes of blocks to other threads. Copying them on the server's thread took more than half of its time while
+/// chunks were generated and saved. So the others read them where they are, while the world goes on, and the server's thread
+/// finds out afterwards whether a block has changed in the meantime.
+///
+/// - A block that is lent stays in memory: [[Live.let_go]] keeps what others may still read, and [[Live.unload]] passes over it.
+/// - Every change of nodes or light makes the block's edition go up or marks it as dirty.
+/// - What was read is only used when neither has happened: [[Live.put_down]] has the chunk made again, and [[Live.heed]]
+///   copies the block before it is written.
+namespace bluanti
+
+/// See `native/lend.c`.
+pub shareable extern service Lending {
+    fn lend(bytes: [u8]) -> u64 = "lu_lend"
+    fn lend_ids(ids: [u16]) -> u64 = "lu_lend"
+    fn read(ids: u64, light: u64, param2: u64, mut to_ids: [u16], mut to_light: [u8], mut to_param2: [u8]) -> i32 = "lu_read_lent"
+}
+
+/// Where the nodes of a block are.
+@derive(Copy)
+pub struct Lent { ids: u64 = 0, light: u64 = 0, param2: u64 = 0 }
+
+pub fn Block.lend(b: Block) -> Lent needs { Lending } { Lent { ids: Lending.lend_ids(b.ids), light: Lending.lend(b.light), param2: Lending.lend(b.param2) } }
+
+/// Copies the nodes of a block into `to`, which has room for them. They count only if the block is unchanged afterwards.
+pub fn Lent.read(l: Lent, mut to: Block) needs { Lending } {
+    let read = Lending.read(l.ids, l.light, l.param2, mut to.ids[..], mut to.light[..], mut to.param2[..])
+    // Every block has as many nodes, so it cannot refuse.
+    nodes_were_lent(read)
+}
+priv fn nodes_were_lent(read: i32) requires read == 1 {}

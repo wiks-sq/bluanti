@@ -1,0 +1,74 @@
+/// Which blocks the file of the map has, so that nobody has to ask for one that was never there. The file can be read by
+/// one thread only, and while the [[Keeper]] writes to it this is all that the others know.
+namespace bluanti
+
+/// Cubes of 16 blocks that somebody has asked about, with a bit for each block that is on disk or was when it left memory.
+/// About a block in memory it may be behind.
+pub struct Ledger {
+    /// The cubes, in groups. A cube can only be in the group that its place says.
+    priv keys: Vec<u64>
+    /// 64 for each of them.
+    priv bits: Vec<u64>
+    /// Which one of a group has to go next. Somebody can ask about it again.
+    priv next: Vec<u8>
+}
+
+pub fn Ledger.new() -> Ledger { Ledger { keys: Vec.filled(GROUPS * GROUP, 0), bits: Vec.filled(GROUPS * GROUP * 64, 0), next: Vec.filled(GROUPS, 0) } }
+
+/// 4096 cubes take 2 MB, and are more than 100 players need at a time.
+pub const GROUPS: u64 = 1024
+pub const GROUP: u64 = 4
+
+@inline
+pub fn cube_of(p: Pos) -> Pos { Pos.at(p.x >> 4, p.y >> 4, p.z >> 4) }
+
+/// Where the cube of a block is in the lists.
+@inline
+@overflow(wrap)
+priv fn Ledger.find(l: Ledger, p: Pos) -> Option<u64> {
+    let cube = cube_of(p)
+    let (key, first) = (key_of(cube), (hash_of(cube) & (GROUPS - 1)) * GROUP)
+    for i in first..first + GROUP { if l.keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// Which word of a cube the bit of a block is in, and which bit it is.
+@inline
+@overflow(wrap)
+pub fn bit_in_cube(p: Pos) -> (u64, u64) {
+    let (x, y, z) = ((p.x & 15).cast_unsigned().to_u64(), (p.y & 15).cast_unsigned().to_u64(), (p.z & 15).cast_unsigned().to_u64())
+    (z << 2 | y >> 2, 1u64 << ((y & 3) << 4 | x))
+}
+
+/// Whether somebody has asked about the cube of this block.
+pub fn Ledger.knows(l: Ledger, p: Pos) -> bool { l.find(p) is .Some(_) }
+
+/// Whether there is certainly no such block on disk.
+@overflow(wrap)
+pub fn Ledger.lacks(l: Ledger, p: Pos) -> bool {
+    let .Some(at) = l.find(p) else { return false }
+    let (word, bit) = bit_in_cube(p)
+    l.bits[at * 64 + word] & bit == 0
+}
+
+/// Says which blocks of the cube around `p` the file has.
+@overflow(wrap)
+pub fn Ledger.learn(mut l: Ledger, p: Pos, bits: [u64; 64]) {
+    let at = l.find(p) ?? {
+        let group = hash_of(cube_of(p)) & (GROUPS - 1)
+        let at = group * GROUP + l.next[group].to_u64()
+        l.next[group] = (l.next[group] + 1) % GROUP.to_u8()
+        l.keys[at] = key_of(cube_of(p))
+        at
+    }
+    for i in 0..64u64 { l.bits[at * 64 + i] = bits[i] }
+}
+
+/// Notes that a block is on disk, or that it is not any more. If nobody has asked about its cube, somebody will ask the file.
+@overflow(wrap)
+pub fn Ledger.note(mut l: Ledger, p: Pos, there: bool) {
+    let .Some(at) = l.find(p) else { return }
+    let (word, bit) = bit_in_cube(p)
+    let i = at * 64 + word
+    l.bits[i] = if there { l.bits[i] | bit } else { l.bits[i] & ~bit }
+}

@@ -23,7 +23,7 @@ fn Live.answer(mut w: Live, move text: Vec<u8>) -> i64 needs { LuaVm, std.Unsafe
 /// generator. 0 when that fails, with the reason in the mailbox.
 @c_fn("bl_world_open")
 pub fn bl_world_open(engine: u64, scripts: i32) -> u64 {
-    provide { std.Unsafe, LuaGate, LuaVm, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live } {
+    provide { Lending, LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live } {
         std.hot.try_with_box_mut<Engine, u64>(engine, |mut e: Engine| -> u64 {
             let .Some(registry) = std.mem.replace(mut e.registry, .None) else { return 0 }
             try {
@@ -240,7 +240,7 @@ pub fn bl_timer(world: u64, x: i32, y: i32, z: i32, what: i32, timeout: f32, ela
 /// Positions of blocks as triples of 16-bit numbers: 0 those in memory, 1 those on disk.
 @c_fn("bl_blocks")
 pub fn bl_blocks(world: u64, which: i32) -> i64 {
-    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+    provide { Lending, LuaVm, std.Unsafe, std.sys.SystemFs } {
         with_live<i64>(world, |mut w: Live| -> i64 {
             let list = if which == 0 { w.map.all().map { s => w.map.places[s.to_u64()] } } else { w.saved() }
             let out: Vec<u8> = []
@@ -253,7 +253,7 @@ pub fn bl_blocks(world: u64, which: i32) -> i64 {
 /// Removes a block from memory and disk. Returns 0 when that failed.
 @c_fn("bl_delete_block")
 pub fn bl_delete_block(world: u64, x: i32, y: i32, z: i32) -> i32 {
-    provide { std.Unsafe, LuaVm, std.sys.SystemFs } {
+    provide { Lending, LuaVm, std.Unsafe, std.sys.SystemFs } {
         with_live<i32>(world, |mut w: Live| -> i32 {
             let ok = w.delete(Pos.at(x, y, z))
             w.show()
@@ -341,7 +341,7 @@ priv fn push_packed(mut out: Vec<u8>, text: [u8]) {
 /// Lets go of blocks that nobody has needed for `patience` seconds. Returns their number and answers with their places.
 @c_fn("bl_unload")
 pub fn bl_unload(world: u64, passed: f64, patience: f64) -> i64 {
-    provide { std.Unsafe, LuaVm, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+    provide { Lending, LuaVm, Tidiness, std.Unsafe, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks } {
         with_live<i64>(world, |mut w: Live| -> i64 {
             let gone = match try w.unload(passed, patience) {
                 .Ok(places) => places
@@ -363,7 +363,7 @@ pub fn bl_unload(world: u64, passed: f64, patience: f64) -> i64 {
 /// Writes changed blocks to disk, with `all` right now. Returns 0 when that failed; the server stops then.
 @c_fn("bl_save")
 pub fn bl_save(world: u64, all: i32) -> i32 {
-    provide { std.Unsafe, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+    provide { Lending, Tidiness, std.Unsafe, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks } {
         with_live<i32>(world, |mut w: Live| -> i32 {
             let done = try w.save(all != 0)
             if done is .Err(BadWorld { why }) {
@@ -490,7 +490,7 @@ pub const EMERGE_FROM_DISK: i32 = 3
 pub const EMERGE_GENERATED: i32 = 4
 
 /// Loads or generates the next block that somebody asked for.
-pub fn work_on_wanted(world: u64) -> Progress needs { LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads } {
+pub fn work_on_wanted(world: u64) -> Progress needs { Lending, LuaGate, LuaVm, std.Unsafe, std.os.Libc, std.sys.Fs, std.sys.Threads } {
     let held = std.hot.box_take<Held>(world)
     let progress = held.w[0].advance()
     held.w[0].show()

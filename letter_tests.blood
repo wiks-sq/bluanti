@@ -7,8 +7,7 @@ priv fn all_fresh(mut w: Live, mut fresh: Packer, mut before: Map<u64, Vec<u8>>,
         let p = w.map.places[slot.to_u64()]
         let .Some(got) = w.parcel(p) else { continue }
         // A copy has nothing kept.
-        let copy = Block.blank()
-        w.map.blocks[slot.to_u64()].snapshot(mut copy)
+        let copy = w.map.blocks[slot.to_u64()].snapshot()
         let wanted: Vec<u8> = []
         wanted.push_u16_be(0x20)
         put_pos(mut wanted, p)

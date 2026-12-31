@@ -11,7 +11,7 @@ priv fn marked_block(p: Pos, round: u32) -> Block {
     b
 }
 
-priv fn stored_world(dir: str) -> Live needs { std.sys.Fs } fails { BadWorld } {
+fn stored_world(dir: str) -> Live needs { std.sys.Fs } fails { BadWorld } {
     let world = Registry.new().finish(1, V7 {})
     world.nodes.define("air", AIR, 0, 0, .None)
     world.nodes.define("ignore", IGNORE, 0, 0, .None)
@@ -29,12 +29,14 @@ priv fn is_marked(mut w: Live, p: Pos, round: u32) -> bool needs { std.sys.Fs } 
 }
 
 test "blocks that leave memory are on disk as they were last" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+    provide { Lending, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
         let dir: str = std.os.temp_dir("/tmp", "bluanti_keeper")?
         let w = stored_world(dir)?
         // More than the thread gets at once.
         let places: Vec<Pos> = []
         for x in 0..20i32 { for y in -8..8i32 { for z in 0..16i32 { places.push(Pos.at(x, y, z)) } } }
+        // Somebody has asked about most of them before, and there was nothing.
+        for x in 0..2i32 { for y in -1..1i32 { assert w.fetch(Pos.at(16 * x, 16 * y, 0)) == NOWHERE } }
         for p in places { let _ = w.map.insert(p, marked_block(p, 0)) }
         w.save(false)?
         assert w.saving.handed == 2 && !w.saving.round.is_empty()
@@ -67,8 +69,69 @@ test "blocks that leave memory are on disk as they were last" {
     }
 }
 
+/// Within 40 blocks of the middle.
+priv fn anywhere(mut dice: std.rand.Rng) -> Pos { Pos.at(dice.range_i32(-40, 40), dice.range_i32(-40, 40), dice.range_i32(-40, 40)) }
+
+test "what is known about the file agrees with it" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir: str = std.os.temp_dir("/tmp", "bluanti_ledger")?
+        let file = MapFile.open(dir)?
+        defer MapFile.close(move file)
+        let dice = std.rand.seeded(5)
+        let there: Set<u64> = Set.new()
+        let blocks: Vec<Stored> = []
+        for _ in 0..3000u64 {
+            let p = anywhere(mut dice)
+            if there.insert(key_of(p)) { blocks.push(Stored { at: p, data: [1, 2] }) }
+        }
+        // The ends of the world, where a cube goes on but the world does not.
+        for p in [Pos.at(-2048, -2048, -2048), Pos.at(2047, 2047, 2047)] {
+            there.insert(key_of(p))
+            blocks.push(Stored { at: p, data: [3] })
+        }
+        assert file.save(blocks, 100)?
+        let l = Ledger.new()
+        assert !l.knows(Pos.at(0, 0, 0)) && !l.lacks(Pos.at(0, 0, 0))
+        for x in -3..3i32 { for y in -3..3i32 { for z in -3..3i32 {
+            let p = Pos.at(16 * x + 5, 16 * y + 11, 16 * z)
+            l.learn(p, file.cube(p)?)
+        } } }
+        for x in -48..48i32 { for y in -48..48i32 { for z in -48..48i32 {
+            let p = Pos.at(x, y, z)
+            assert l.knows(p) && l.lacks(p) == !there.contains(key_of(p))
+        } } }
+        for p in [Pos.at(-2048, -2048, -2048), Pos.at(2047, 2047, 2047)] {
+            l.learn(p, file.cube(p)?)
+            assert !l.lacks(p) && l.lacks(Pos.at(p.x ^ 1, p.y, p.z)) && l.lacks(Pos.at(p.x, p.y ^ 1, p.z)) && l.lacks(Pos.at(p.x, p.y, p.z ^ 1))
+        }
+        // Blocks come and go.
+        for _ in 0..3000u64 {
+            let p = anywhere(mut dice)
+            if dice.below(2) == 0 {
+                l.note(p, true)
+                there.insert(key_of(p))
+            } else {
+                l.note(p, false)
+                there.remove(key_of(p))
+            }
+        }
+        for x in -40..40i32 { for y in -40..40i32 { for z in -40..40i32 { assert l.lacks(Pos.at(x, y, z)) == !there.contains(key_of(Pos.at(x, y, z))) } } }
+        // More cubes than it can remember: it forgets some, but is never wrong about the others.
+        for i in 0..20_000i32 { l.learn(Pos.at(16 * (i % 200) - 1600, 16 * (i / 200), 900), [i.to_i64().cast_unsigned(); 64]) }
+        let known: u64 = 0
+        for i in 0..20_000i32 {
+            let p = Pos.at(16 * (i % 200) - 1600, 16 * (i / 200), 900)
+            if !l.knows(p) { continue }
+            known += 1
+            for bit in 0..16i32 { assert l.lacks(Pos.at(p.x + bit, p.y, p.z)) == (i >> bit & 1 == 0) }
+        }
+        assert known > GROUPS * GROUP / 2 && known <= GROUPS * GROUP
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
 test "a block that somebody needs stays in memory" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+    provide { Lending, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
         let dir: str = std.os.temp_dir("/tmp", "bluanti_unload")?
         let w = stored_world(dir)?
         for x in 0..4i32 { let _ = w.map.insert(Pos.at(3 * x, 0, 0), marked_block(Pos.at(3 * x, 0, 0), 0)) }
@@ -85,7 +148,7 @@ test "a block that somebody needs stays in memory" {
 }
 
 test "while another program copies the map, changes wait and nothing is lost" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
+    provide { Lending, std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live, std.tasks.PoolTasks, Tidiness } {
         let dir: str = std.os.temp_dir("/tmp", "bluanti_locked")?
         let w = stored_world(dir)?
         for x in 0..40i32 { let _ = w.map.insert(Pos.at(x, 0, 0), marked_block(Pos.at(x, 0, 0), 0)) }

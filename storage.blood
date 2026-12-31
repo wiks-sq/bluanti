@@ -10,6 +10,7 @@ pub linear struct MapFile {
     priv read: bsqlite.Statement
     priv write: bsqlite.Statement
     priv change: bsqlite.Statement
+    priv strip: bsqlite.Statement
     priv path: str
 }
 
@@ -19,6 +20,9 @@ priv const WRITE: str = "REPLACE INTO `blocks` (`x`, `y`, `z`, `data`) VALUES (?
 
 /// Takes 12 us where replacing takes 21, because the block keeps its number and its entry in the index.
 priv const CHANGE: str = "UPDATE `blocks` SET `data` = ?4 WHERE `x` = ?1 AND `z` = ?3 AND `y` = ?2"
+
+/// Which blocks there are in a strip of a cube. This only needs the index.
+priv const STRIP: str = "SELECT `z`, `y` FROM `blocks` WHERE `x` = ?1 AND `z` BETWEEN ?2 AND ?3 AND `y` BETWEEN ?4 AND ?5"
 
 /// How long to wait while another program has a file of the world locked. Luanti gives up after the same time.
 pub const PATIENCE_MS: i64 = 3000
@@ -49,14 +53,22 @@ pub fn MapFile.open(dir: str) -> MapFile needs { std.sys.Fs } fails { BadWorld }
         bsqlite.Database.close(move db)
         fail trouble(path, "cannot change the table", e)
     } }
-    MapFile { db, read, write, change, path }
+    let strip = try { db.prepare(STRIP)? } catch { e => {
+        retire(move read, mut db)
+        retire(move write, mut db)
+        retire(move change, mut db)
+        bsqlite.Database.close(move db)
+        fail trouble(path, "cannot read the index", e)
+    } }
+    MapFile { db, read, write, change, strip, path }
 }
 
 pub fn MapFile.close(move m: MapFile) needs { std.sys.Fs } {
-    let MapFile { db, read, write, change, path: _ } = move m
+    let MapFile { db, read, write, change, strip, path: _ } = move m
     retire(move read, mut db)
     retire(move write, mut db)
     retire(move change, mut db)
+    retire(move strip, mut db)
     bsqlite.Database.close(move db)
 }
 
@@ -92,6 +104,28 @@ pub fn MapFile.load(mut m: MapFile, p: Pos) -> Option<Vec<u8>> needs { std.sys.F
         m.read.reset(mut m.db)?
         found
     } catch { e => fail trouble(m.path, "cannot read a block", e) }
+}
+
+/// Which blocks of the cube around `p` were ever saved, as [[Ledger]] wants it. Keeps the file locked like [[MapFile.load]].
+@overflow(wrap)
+pub fn MapFile.cube(mut m: MapFile, p: Pos) -> [u64; 64] needs { std.sys.Fs } fails { BadWorld } {
+    let out: [u64; 64] = [0; 64]
+    let lo = Pos.at(p.x & ~15, p.y & ~15, p.z & ~15)
+    try {
+        if !m.db.is_in_transaction() { let _ = m.db.exec("BEGIN")? }
+        for x in lo.x..lo.x + 16 {
+            let bounds = [x, lo.z, lo.z + 15, lo.y, lo.y + 15]
+            for i in 0..5u32 { m.strip.bind(i + 1, .Int(bounds[i.to_u64()].to_i64()))? }
+            while m.strip.step(mut m.db)? is .Row {
+                if m.strip.column(0)? is .Int(z) && m.strip.column(1)? is .Int(y) {
+                    let (word, bit) = bit_in_cube(Pos.at(x, y.to_i32(), z.to_i32()))
+                    out[word] |= bit
+                }
+            }
+            m.strip.reset(mut m.db)?
+        }
+    } catch { e => fail trouble(m.path, "cannot look for blocks", e) }
+    out
 }
 
 /// Lets others write to the file until the next [[MapFile.load]].

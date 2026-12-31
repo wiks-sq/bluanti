@@ -63,6 +63,8 @@ pub struct Block {
     pub stored: bool = false
     /// The batch in which it was last given to the [[Keeper]].
     pub batch: u32 = 0
+    /// Whether a thread that generates a chunk may be reading it. See `lend.blood`.
+    pub lent: bool = false
     /// The block as clients got it the last time, and how it was then. Most blocks go to several clients unchanged.
     priv letter: Vec<u8> = []
     priv letter_of: Option<Look> = .None
@@ -72,17 +74,15 @@ pub struct Block {
 @derive(Copy, Eq)
 priv struct Look { edition: u32, light_done: u16, generated: bool, underground: bool }
 
-/// Makes `to` a copy of what has to be saved of a block, in the memory it has already.
-pub fn Block.snapshot(b: Block, mut to: Block) {
-    if to.ids.len() == BLOCK {
-        std.slice.copy_from(mut to.ids[..], b.ids)
-        std.slice.copy_from(mut to.light[..], b.light)
-        std.slice.copy_from(mut to.param2[..], b.param2)
-    } else {
-        to.ids = b.ids.clone()
-        to.light = b.light.clone()
-        to.param2 = b.param2.clone()
-    }
+/// A copy of what has to be saved of a block.
+pub fn Block.snapshot(b: Block) -> Block {
+    let to = Block { ids: b.ids.clone(), light: b.light.clone(), param2: b.param2.clone() }
+    b.copy_rest(mut to)
+    to
+}
+
+/// Copies what has to be saved of a block, except its nodes.
+pub fn Block.copy_rest(b: Block, mut to: Block) {
     to.meta = b.meta.clone()
     to.timers = b.timers.clone()
     to.clock = b.clock
