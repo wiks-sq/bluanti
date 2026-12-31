@@ -788,6 +788,7 @@ function core.delete_area(pos1, pos2)
 		if E.bl_delete_block(world, x, y, z) == 0 then ok = false end
 		E.forget_block(x, y, z)
 	end end end
+	E.bl_count_blocks(world)
 	return ok
 end
 

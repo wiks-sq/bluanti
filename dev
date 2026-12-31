@@ -18,6 +18,7 @@
 #   wire        join both servers with the same client and compare every message they send
 #   play        the same while the client digs, places, crafts, cooks and fills in forms
 #   meet        the same with two players who fight, and a mod that sends everything a server can send
+#   burst       the same while many things change in one step, near two players and far from them
 #   client      let the official Luanti client join, dig and place on a hidden screen, and take pictures
 #   service     install as a systemd service in a folder of its own; crash, hang, back up and restore it
 #   install     put this build in place as services of the current user
@@ -129,6 +130,12 @@ meet() {
   EXTRA_SETTINGS=$'enable_damage = true\nenable_mod_channels = true\nserver_map_save_interval = 0.5\nenable_weather = false\nchat_message_limit_per_10sec = 0' EXTRA_MODS=stage PASSWORD_AFTER=secret PACE=0.3 TAIL=6.5 \
     ./tools/wire/wire.sh "$cache/meet" "$cache/minetest_game" 100 singer tools/wire/meet.txt
 }
+# What clients hear of the map is compared message by message, act by act. One thread generates, because with more of them
+# the world that Luanti makes is not always the same.
+burst() {
+  EXTRA_SETTINGS=$'enable_weather = false\nchat_message_limit_per_10sec = 0\nnum_emerge_threads = 1' EXTRA_MODS=burst COMPARE=--acts PACE=0.5 TAIL=4 \
+    ./tools/wire/wire.sh "$cache/burst" "$cache/minetest_game" 140 singer tools/wire/burst.txt
+}
 client() { ./tools/client/run.sh "$cache/client" "$cache/minetest_game"; }
 
 service() { ./tools/deploy/check.py "$cache/minetest_game" 31200; }
@@ -156,7 +163,7 @@ gate() { setup; together check tests build; together parity resave threads api n
 
 case ${1:-} in
   regenerate | speed | explore) "$@" ;;
-  setup | check | build | reference | parity | api | nature | defs | resave | threads | load | wire | play | meet | client | service | install | gate) "$1" ;;
+  setup | check | build | reference | parity | api | nature | defs | resave | threads | load | wire | play | meet | burst | client | service | install | gate) "$1" ;;
   test) tests ;;
-  *) sed -n '2,24p' "$0"; exit 2 ;;
+  *) sed -n '2,25p' "$0"; exit 2 ;;
 esac

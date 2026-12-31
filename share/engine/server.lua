@@ -128,7 +128,7 @@ events[1] = function(dtime)
 	E.step_liquids(dtime)
 	E.send_objects()
 	E.send_particles()
-	E.tell_edits()
+	E.tell_changes()
 	E.step_media(dtime)
 	count_down(dtime)
 	return stop.now and 1 or 0

@@ -36,8 +36,9 @@ The order is by what a playable, compatible server needs next. "Done" means chec
   included, when both start from a world that Luanti saved
 - [x] Network: the same while it digs, places, moves items, crafts, cooks and uses forms (`./dev play`)
 - [x] Network: fighting, particles, mod channels, attached objects, several players at once (`./dev meet`)
-- [ ] Network: when four or more things changed in a step, Luanti sends players further than 5 nodes away whole blocks
-  instead of single nodes. It counts changed metadata and blocks too, bluanti only nodes. No test covers this yet
+- [x] Network: when four or more things changed in a step, players further than 5 nodes away get whole blocks instead of
+  single nodes. What counts, and who hears what in which order, is as in Luanti, message by message (`./dev burst`).
+  Different on purpose: Luanti sends most blocks twice that were just loaded or generated, bluanti sends them once
 - [x] The official client joins, walks, digs, places and opens its inventory (`./dev client`)
 - [x] Active and loading block modifiers, liquids, falling nodes: about 27,000 lines of what happens, step by step, are the same
 - [x] Load test against Luanti: players, blocks per second, step time, memory (`./dev load`)

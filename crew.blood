@@ -235,7 +235,7 @@ priv fn Live.take_over(mut w: Live, mut m: Maker, lo: Pos) needs { std.sys.Fs } 
         w.map.blocks[s].dirty = true
         w.map.blocks[s].edition += 1
         w.map.note_opening(p)
-        w.outdate(p, false)
+        w.arrived(p, false)
         if x >= lo.x && x <= last.x && y >= lo.y && y <= last.y && z >= lo.z && z <= last.z {
             w.map.blocks[s].generated = true
             w.map.blocks[s].stamp = w.game_time
@@ -433,11 +433,12 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lendi
         if there is .None && viewers && !w.audience.may_make(first.at) { there = .Some(EMERGE_CANCELLED) }
         if there is .Some(found) {
             w.next_wanted += 1
+            if w.map.find(first.at) != NOWHERE { w.audience.news += 1 }
             // Luanti tells the first one who wanted a block of a chunk that it was generated.
             let how = if found == EMERGE_FROM_MEMORY && crew.was_early(w.chunk_of(first.at)) { EMERGE_GENERATED } else { found }
             if !viewers { return .News { made: false, answer: .Some((first, how)) } }
             w.audience.served(first.at)
-            if how != EMERGE_CANCELLED { w.outdate(first.at, false) }
+            if how != EMERGE_CANCELLED { w.arrived(first.at, false) }
             return .News { made: false, answer: .None }
         }
         next = .Some(first)
@@ -462,6 +463,7 @@ priv fn Live.advance_with(mut w: Live, mut crew: Crew) -> Progress needs { Lendi
     if !down { return .Busy }
     if next is .Some(first) && w.chunk_of(first.at) == lo {
         w.next_wanted += 1
+        w.audience.news += 1
         if first.ticket != FOR_VIEWERS { return .News { made: true, answer: .Some((first, EMERGE_GENERATED)) } }
         w.audience.served(first.at)
     } else { crew.early.push(lo) }

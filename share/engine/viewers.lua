@@ -50,8 +50,9 @@ local function note_look(c, s)
 end
 
 function E.add_viewer(c)
-	E.bl_viewer(world, c.peer, 1)
-	note_look(c, E.object_state(c.player))
+	local s = E.object_state(c.player)
+	E.bl_viewer(world, c.peer, s.id)
+	note_look(c, s)
 end
 function E.remove_viewer(c) if world then E.bl_viewer(world, c.peer, 0) end end
 
@@ -77,20 +78,32 @@ function E.send_block(c, x, y, z)
 	return E.bl_send_block(engine, world, c.peer, x, y, z) == 1
 end
 
--- Places with changed metadata, three numbers each.
-local places, seen = {}, {}
-function E.note_meta(x, y, z)
+-- Places with changed metadata, four numbers each: the last is 1 when there is metadata with nothing in it. And how many
+-- things changed that the engine has not counted. Like Luanti this counts every change, also of hidden fields and of a node
+-- that changed before, because clients far away get whole blocks when there are many.
+local places, seen, news = {}, {}, 0
+function E.note_meta(x, y, z, hidden)
+	local m = E.making
+	if m and x >= m.x1 and y >= m.y1 and z >= m.z1 and x <= m.x2 and y <= m.y2 and z <= m.z2 then return end
+	news = news + 1
+	if hidden then return end
 	local key = (x + 32768) + (y + 32768) * 65536 + (z + 32768) * 4294967296
 	if seen[key] then return end
 	seen[key] = true
 	local n = #places
-	places[n + 1], places[n + 2], places[n + 3] = x, y, z
+	places[n + 1], places[n + 2], places[n + 3], places[n + 4] = x, y, z, 0
 end
--- Tells clients about nodes that changed since the last time.
-function E.tell_edits()
-	local n = #places
-	if n > 0 then E.flush_metadata() end
-	E.bl_tell_edits(engine, world, ffi.new("int32_t[?]", n + 1, places), n)
+-- Tells clients what changed since the last time.
+local none = ffi.new("int32_t[1]")
+function E.tell_changes()
+	local n, list = #places, none
+	if n > 0 then
+		E.flush_metadata()
+		for i = 1, n, 4 do places[i + 3] = E.has_blank_meta(places[i], places[i + 1], places[i + 2]) and 1 or 0 end
+		list = ffi.new("int32_t[?]", n, places)
+	end
+	E.bl_tell_changes(engine, world, list, n, news)
+	news = 0
 	if n > 0 then places, seen = {}, {} end
 end
 

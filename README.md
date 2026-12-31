@@ -149,6 +149,7 @@ Python 3.14.
 ./dev wire         # joins both servers with a test client and compares every message
 ./dev play         # the same while the client digs, places, crafts, cooks and fills in forms
 ./dev meet         # the same with two players and a mod that sends everything a server can send
+./dev burst        # the same while many things change in one step, message by message
 ./dev client       # the official client joins on a hidden screen and takes pictures
 ./dev service      # installs a service in a folder of its own; crashes, hangs, backs up and restores it
 ./dev install      # puts this build in place as services of the current user

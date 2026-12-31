@@ -52,6 +52,15 @@ pub fn bl_flow_result(world: u64, all: i32) -> i64 {
     }
 }
 
+/// Has clients get what the last round changed.
+@c_fn("bl_flow_tell")
+pub fn bl_flow_tell(world: u64) {
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
+        w.flow_tell()
+        true
+    })
+}
+
 /// Gives up the oldest waiting nodes when there have been more and more for `seconds`.
 @c_fn("bl_flow_purge")
 pub fn bl_flow_purge(world: u64, seconds: u32, most: u32) {

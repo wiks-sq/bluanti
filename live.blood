@@ -143,7 +143,9 @@ fn Live.load(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     }
     let slot = w.map.insert(p, move b)
     w.day.joined(mut w.map, w.world.nodes, slot)
-    w.note_changes(true)
+    let relit = w.note_light()
+    if !relit.is_empty() { w.audience.news += 1 }
+    for q in relit { w.arrived(q, true) }
     for q in w.map.scan_flow(w.world.nodes, w.flow.rules, p) { w.wet(q) }
     w.map.blocks[slot.to_u64()].stored = true
     // It is as new as its copy on disk.
@@ -172,24 +174,26 @@ pub fn Live.fetch_or_make(mut w: Live, p: Pos) -> u32 needs { std.sys.Fs } {
     if slot != NOWHERE { slot } else { w.map.insert(p, Block.blank()) }
 }
 
-/// Counts the blocks whose light changed as changed. `can_wait` when clients may get them a little later.
-fn Live.note_changes(mut w: Live, can_wait: bool) {
+/// Counts the blocks whose light changed as changed, and returns their places.
+fn Live.note_light(mut w: Live) -> Vec<Pos> {
+    let out: Vec<Pos> = []
     for list in [std.mem.take(mut w.day.touched), std.mem.take(mut w.night.touched)] {
         for slot in list {
             w.map.blocks[slot.to_u64()].touched = false
             w.map.blocks[slot.to_u64()].edition += 1
-            w.outdate(w.map.places[slot.to_u64()], can_wait)
+            out.push(w.map.places[slot.to_u64()])
         }
     }
+    out
 }
 
 /// Replaces a node and corrects the light around it. False when its block is not in memory. `kind` says what clients hear.
 pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8, kind: i32) -> bool {
     let slot = w.map.find(block_of(p))
+    let told = w.audience.edit(p, kind, id, param1, param2, slot != NOWHERE)
     if slot == NOWHERE { return false }
     // Luanti says that this worked, but leaves the node as it is.
     if id == IGNORE { return true }
-    w.audience.edit(p, kind, id, param1, param2)
     let i = within(p)
     let s = slot.to_u64()
     let old = w.world.nodes.optics[w.map.blocks[s].ids[i].to_u64()]
@@ -208,7 +212,7 @@ pub fn Live.set_node(mut w: Live, p: Pos, id: u16, param1: u8, param2: u8, kind:
         for slot in std.mem.take(mut w.day.touched) {
             w.map.blocks[slot.to_u64()].touched = false
             w.map.blocks[slot.to_u64()].edition += 1
-            w.audience.edited_too(w.map.places[slot.to_u64()])
+            if told { w.audience.edited_too(w.map.places[slot.to_u64()]) }
         }
     }
     // Liquids look in this order. The node itself has to come last.
@@ -246,7 +250,7 @@ pub fn Live.repair(mut w: Live, lo: Pos, hi: Pos) -> bool needs { std.sys.Fs } {
         }
         let _ = w.fetch(p.plus(AROUND[1]))
         repair_light(mut w.day, mut w.night, mut w.map, w.world.nodes, slot)
-        w.note_changes(false)
+        for q in w.note_light() { w.outdate(q, false) }
     } } }
     all
 }
@@ -316,7 +320,7 @@ pub fn Live.copy_in(mut w: Live, area: Box3, ids: [u16], mut light: [u8], param2
     if relight {
         w.day.finish(mut w.map, w.world.nodes, 0, lo, hi)
         w.night.finish(mut w.map, w.world.nodes, 4, lo, hi)
-        w.note_changes(false)
+        for q in w.note_light() { w.outdate(q, false) }
     }
 }
 

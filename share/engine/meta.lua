@@ -138,7 +138,7 @@ end
 local function changed(o, name)
 	local m, metas, key, index = find(o._x, o._y, o._z, false)
 	if not m then return end
-	if not (name and m.private[name]) then E.note_meta(o._x, o._y, o._z) end
+	E.note_meta(o._x, o._y, o._z, name and m.private[name])
 	if next(m.fields) == nil and #inventory(m) == 0 then metas[index] = nil end
 	dirty[key] = true
 end
@@ -215,7 +215,16 @@ function E.inventory_finders.node(ref)
 end
 local before = E.inventory_changed
 function E.inventory_changed(ref)
-	if ref._kind == "node" then changed(ref) else before(ref) end
+	if ref._kind ~= "node" then return before(ref) end
+	E.note_meta(ref._x, ref._y, ref._z)
+	-- Metadata stays when its last list goes, unlike when its last field does.
+	local m, _, key = find(ref._x, ref._y, ref._z, false)
+	if m then dirty[key] = true end
+end
+-- Whether a node has metadata with nothing in it. The engine does not know about that.
+function E.has_blank_meta(x, y, z)
+	local m = find(x, y, z, false)
+	return m ~= nil and next(m.fields) == nil and #inventory(m) == 0
 end
 
 function core.find_nodes_with_meta(pos1, pos2)

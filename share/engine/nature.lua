@@ -109,6 +109,7 @@ function E.step_liquids(dtime)
 	if flow_time < flow_every then return end
 	flow_time = f32(flow_time - flow_every)
 	flow(1)
+	E.bl_flow_tell(world)
 	local patience = tonumber(core.settings:get("liquid_queue_purge_time")) or 0
 	if patience > 0 then E.bl_flow_purge(world, patience, tonumber(core.settings:get("liquid_loop_max")) or 100000) end
 end

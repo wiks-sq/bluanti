@@ -17,12 +17,12 @@ priv fn mail_out(engine: u64, move letters: Vec<Letter>, lane: u8) needs { std.U
     })
 }
 
-/// A client starts to look at the world, or stops.
+/// A client starts to look at the world through a player with this body, or stops when it is 0.
 @c_fn("bl_viewer")
-pub fn bl_viewer(world: u64, peer: i32, there: i32) {
+pub fn bl_viewer(world: u64, peer: i32, body: u32) {
     let _ = with_live<bool>(world, |mut w: Live| -> bool {
         w.audience.viewers.retain { v => v.peer != peer.to_u16() }
-        if there != 0 { w.audience.viewers.push(Viewer { peer: peer.to_u16() }) }
+        if body != 0 { w.audience.viewers.push(Viewer { peer: peer.to_u16(), body }) }
         true
     })
 }
@@ -105,15 +105,33 @@ pub fn bl_send_block(engine: u64, world: u64, peer: i32, x: i32, y: i32, z: i32)
     sent.to_i32()
 }
 
-/// Tells clients about changed nodes, and about changed metadata at the places in `meta`, three numbers each.
-@c_fn("bl_tell_edits")
-pub fn bl_tell_edits(engine: u64, world: u64, meta: [i32]) {
+/// Counts the blocks that were changed or deleted since the last time as one change, and also when there are none.
+@c_fn("bl_count_blocks")
+pub fn bl_count_blocks(world: u64) {
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
+        w.audience.count_blocks(true)
+        true
+    })
+}
+
+/// While `on` is 1, mods hear about the chunk that was just generated, and what they change inside of it does not count.
+@c_fn("bl_hush")
+pub fn bl_hush(world: u64, on: i32) {
+    let _ = with_live<bool>(world, |mut w: Live| -> bool {
+        w.audience.hush = if on != 0 && !w.makers.is_empty() { .Some((w.makers[0].lo, w.makers[0].hi)) } else { .None }
+        true
+    })
+}
+
+/// Tells clients what changed in this step. `meta` has four numbers for each node whose metadata changed: where it is, and
+/// 1 if that has nothing in it. `more` is how many changes Lua has counted.
+@c_fn("bl_tell_changes")
+pub fn bl_tell_changes(engine: u64, world: u64, meta: [i32], more: u32) {
     let letters: Vec<Letter> = []
     let _ = with_live<bool>(world, |mut w: Live| -> bool {
-        w.tell_edits(mut letters)
-        let places: Vec<Pos> = []
-        for i in 0..meta.len() / 3 { places.push(Pos.at(meta[3 * i], meta[3 * i + 1], meta[3 * i + 2])) }
-        w.tell_meta(places, mut letters)
+        let places: Vec<Noted> = []
+        for i in 0..meta.len() / 4 { places.push(Noted { at: Pos.at(meta[4 * i], meta[4 * i + 1], meta[4 * i + 2]), blank: meta[4 * i + 3] != 0 }) }
+        w.tell_changes(places, more.to_u64(), mut letters)
         true
     })
     provide { std.Unsafe } { mail_out(engine, letters, 0) }

@@ -99,7 +99,9 @@ end
 function methods.write_to_map(o, light)
 	local b = box_of(o)
 	need_map("write_to_map")
-	if not E.world_handle or b.n == 0 then return end
+	if not E.world_handle then return end
+	-- Luanti counts this as a change.
+	if b.n == 0 then return E.bl_count_blocks(E.world_handle) end
 	local relight = not b.made and light ~= false
 	E.bl_copy_in(E.world_handle, b.x1 / 16, b.y1 / 16, b.z1 / 16, (b.x1 + b.nx) / 16 - 1, (b.y1 + b.ny) / 16 - 1, (b.z1 + b.nz) / 16 - 1, b.ids, b.n, b.light, b.n, b.param2, b.n, b.gone, b.n, relight and 1 or 0)
 end
@@ -283,7 +285,9 @@ function E.chunk_made()
 		E.work_in(nil)
 		core.vmanip = nil
 	else
+		E.bl_hush(E.world_handle, 1)
 		tell(E.push_vector(x1, y1, z1), E.push_vector(x2, y2, z2), seed)
+		E.bl_hush(E.world_handle, 0)
 	end
 	-- Objects that mods kept stop working, like in Luanti.
 	for _, b in ipairs(made.boxes) do empty(b) end
